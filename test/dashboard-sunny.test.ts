@@ -99,14 +99,17 @@ describe("Sunny Dashboard settings", () => {
   });
 
   it.each([
-    [false, "6ec785926246f37b39123266843e6d25651b89b3d26651326b1fe6eb06c0606e"],
-    [true, "6e692829182e8601f1f7e82dfcc280c61191f6348ee1d3cda2e5db0a20e1da97"],
+    [false, "1a32c370990ff3e71015b7e2dbd029c013d9db0fdbeda0e82f7d1de96c330026"],
+    [true, "5edd0a922907200a7f542225527651a1ef082f1026478865f90885782d395158"],
   ] as const)("keeps the translation aligned with the original prompt (read-only trust=%s)", (trust, hash) => {
     const { en, ru } = previewOriginalInstruction(trust);
     // A change to the upstream wording requires reviewing the matching Russian translation.
     expect(createHash("sha256").update(en).digest("hex")).toBe(hash);
     expect(ru.split("\n")).toHaveLength(en.split("\n").length);
     expect(ru).toContain(trust ? "execution_mode=parallel_read_only" : "execution_mode=exclusive");
+    expect(ru).toContain("Отвечайте на языке, на котором пользователь сейчас ведёт разговор");
+    expect(ru).toContain("Если есть spoken_response, дайте одно подтверждение");
+    expect(ru).not.toContain("дословно");
     for (const text of [en, ru]) {
       expect(text).toContain("[HERMES_LIVE_TASK_EVENT_V1:<скрыто>]");
       expect(text).not.toMatch(/[a-f0-9]{32}/u);

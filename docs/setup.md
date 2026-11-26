@@ -167,7 +167,7 @@ or passed as environment variables. Existing environment variables take preceden
 
 | Setting | Default | Purpose |
 | --- | --- | --- |
-| `SUNNY_PROMPT_MODE` | `original` | Set to `custom` to enable Sunny routing and translated task announcements. |
+| `SUNNY_PROMPT_MODE` | `original` | Set to `custom` to enable Sunny routing and optional Gemini prompt customization. |
 | `SUNNY_PROMPT_FILE` | unset | Optional UTF-8 instruction file appended to Gemini's system instruction in `custom` mode. A configured but unreadable file fails the voice session. |
 | `SUNNY_GEMINI_VOICE` | unset | Optional Gemini voice name, independent of the prompt mode. |
 
@@ -183,17 +183,19 @@ SUNNY_GEMINI_VOICE="Charon"
 The prompt file is not created automatically. A suitable starting text is:
 
 ```txt
-Speak naturally in Russian by default, including after English tool results. Switch languages only when the user explicitly requests it.
 Your spoken name is Sunny (Санни). You are the voice interface of Hermes Agent.
 Do not change the original routing and task-control rules.
 Do not claim an action was completed without a confirmed tool result. Preserve all original task-control, notification, approval and interruption rules.
 ```
 
-The routing and task-announcement rules apply to all providers in `custom`
-mode; the extra prompt file and voice setting apply only to Gemini. Unbound
+Both modes instruct the conversational model to use the user's current language
+unless explicitly asked otherwise, including when conveying tool output. Separate
+out-of-band announcements and local exact speech can still use their source
+language. Sunny routing applies to all providers in `custom` mode: unbound
 conversations can answer general questions directly; selected Hermes chats
-retain their existing routing. Set `SUNNY_PROMPT_MODE` to `original` to restore
-the original instructions without changing the voice. Restart the gateway
+retain their existing routing. The extra prompt file and voice setting apply only
+to Gemini. Set `SUNNY_PROMPT_MODE` to `original` to restore the original routing
+without changing the voice. Restart the gateway
 service after changing configuration. The prompt file is read when each Gemini
 session connects. These are model instructions, not guarantees of model behavior.
 
