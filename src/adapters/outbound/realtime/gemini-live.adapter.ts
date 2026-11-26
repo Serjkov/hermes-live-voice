@@ -1,4 +1,5 @@
 import { GoogleGenAI, Modality } from "@google/genai";
+import { readFile } from "node:fs/promises";
 import { GEMINI_LIVE_INPUT_SAMPLE_RATE, normalizePcm16Audio } from "../../../domain/audio/pcm.js";
 import {
   isSafeGoogleCloudLocation,
@@ -33,16 +34,33 @@ export class GeminiLiveAdapter implements LiveModelAdapter {
   constructor(
     private readonly config: AppConfig["gemini"],
     private readonly closeTimeoutMs = DEFAULT_PROVIDER_CLOSE_TIMEOUT_MS,
+    private readonly sunny?: AppConfig["sunny"],
   ) {}
 
   async connect(params: LiveModelConnectParams): Promise<LiveModelSession> {
     this.assertConfigured();
+    let extraInstruction = "";
+    if (this.sunny?.promptMode === "custom") {
+      if (this.sunny.promptText !== undefined) {
+        extraInstruction = this.sunny.promptText.trim();
+      } else if (this.sunny.promptFile) {
+        try {
+          extraInstruction = (await readFile(this.sunny.promptFile, "utf8")).trim();
+        } catch {
+          throw new Error("Cannot read SUNNY_PROMPT_FILE.");
+        }
+      }
+    }
     const ai = this.createClient();
     const forwardMessage = createGeminiLiveEventForwarder(params.callbacks.onEvent);
     const closeConfirmation = createCloseConfirmation();
     const session: any = await (ai as any).live.connect({
       model: this.config.model,
-      config: buildGeminiLiveConnectConfig(params.systemInstruction, params.availableTools),
+      config: buildGeminiLiveConnectConfig(
+        [params.systemInstruction, ...(extraInstruction ? [extraInstruction] : [])].join("\n"),
+        params.availableTools,
+        this.sunny?.geminiVoice,
+      ),
       callbacks: {
         onopen: () => params.callbacks.onOpen?.(),
         onclose: (event: unknown) => {
@@ -135,6 +153,7 @@ export function createGeminiLiveEventForwarder(onEvent: (event: LiveModelEvent) 
 export function buildGeminiLiveConnectConfig(
   systemInstruction: string,
   availableTools?: LiveModelConnectParams["availableTools"],
+  voice?: string,
 ) {
   const functionDeclarations = selectHermesLiveToolDeclarations(availableTools);
   return {
@@ -142,6 +161,7 @@ export function buildGeminiLiveConnectConfig(
     inputAudioTranscription: {},
     outputAudioTranscription: {},
     systemInstruction,
+    ...(voice ? { speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: voice } } } } : {}),
     ...(functionDeclarations.length > 0 ? { tools: [{ functionDeclarations }] } : {}),
   };
 }

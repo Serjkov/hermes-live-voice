@@ -207,6 +207,7 @@ export class LiveGatewaySession {
             voiceInputPause: this.protocolVersion >= 6,
           },
           this.deps.config.realtime.provider === "local",
+          this.deps.config.sunny?.promptMode === "custom",
         ),
         availableTools: this.availableProviderTools(),
         safetyIdentifier: safetyIdentifierForSessionKey(this.sessionKey),
@@ -1821,6 +1822,7 @@ function publicRealtimeStartupError(error: unknown, readyTimeoutMs: number): str
   const message = errorToMessage(error);
   if (
     message.includes("Realtime provider did not") ||
+    message === "Cannot read SUNNY_PROMPT_FILE." ||
     message === "Realtime provider session closed before ready." ||
     message === "Realtime provider exceeded the safe pre-ready event queue limit."
   ) {

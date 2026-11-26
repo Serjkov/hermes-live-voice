@@ -126,6 +126,76 @@ Common settings:
 
 Use [.env.example](../.env.example) for containers and `hermes-live print-config` to inspect every resolved value with secrets redacted. `HERMES_LIVE_CONFIG_FILE` selects a different managed file.
 
+### Sunny customization
+
+The optional settings below can be stored as JSON strings in the managed config
+or passed as environment variables. Existing environment variables take precedence.
+
+| Setting | Default | Purpose |
+| --- | --- | --- |
+| `SUNNY_PROMPT_MODE` | `original` | Set to `custom` to enable Sunny routing and translated task announcements. |
+| `SUNNY_PROMPT_FILE` | unset | Optional UTF-8 instruction file appended to Gemini's system instruction in `custom` mode. A configured but unreadable file fails the voice session. |
+| `SUNNY_GEMINI_VOICE` | unset | Optional Gemini voice name, independent of the prompt mode. |
+
+For example, add these lines to the managed config, substituting the absolute
+path to your prompt file:
+
+```txt
+SUNNY_PROMPT_MODE="custom"
+SUNNY_PROMPT_FILE="/home/example/.hermes/hermes-live/system-prompt.txt"
+SUNNY_GEMINI_VOICE="Charon"
+```
+
+The prompt file is not created automatically. A suitable starting text is:
+
+```txt
+Speak naturally in Russian by default, including after English tool results. Switch languages only when the user explicitly requests it.
+Your spoken name is Sunny (Санни). You are the voice interface of Hermes Agent.
+Do not change the original routing and task-control rules.
+Do not claim an action was completed without a confirmed tool result. Preserve all original task-control, notification, approval and interruption rules.
+```
+
+The routing and task-announcement rules apply to all providers in `custom`
+mode; the extra prompt file and voice setting apply only to Gemini. Unbound
+conversations can answer general questions directly; selected Hermes chats
+retain their existing routing. Set `SUNNY_PROMPT_MODE` to `original` to restore
+the original instructions without changing the voice. Restart the gateway
+service after changing configuration. The prompt file is read when each Gemini
+session connects. These are model instructions, not guarantees of model behavior.
+
+#### Manage Sunny from Dashboard
+
+On a trusted Hermes Dashboard that shares the local managed Gemini gateway,
+set `HERMES_LIVE_DASHBOARD_SUNNY_CLI` in the **Dashboard process environment**
+to the absolute path of this fork's `hermes-live` executable and restart
+Dashboard. Leave it unset on shared installations: authenticated Dashboard
+users who can access the plugin can edit the gateway-wide settings when enabled.
+No new privileges are needed. The Dashboard and the managed user service must
+run as the same OS user and use the same `HERMES_HOME` and managed config path.
+In a proxied installation, the Dashboard request must retain its original
+scheme and host for saves to pass the same-origin check.
+
+In **Chat → Live Voice → Настройки Sunny**, select a voice, listen to a Google
+demo, or edit the additional instruction. The panel also shows the complete
+original instruction for a saved chat in English and Russian. Demos are loaded
+from Firebase only when requested and do not open a Gemini session.
+
+Saving an edited instruction stores it as `SUNNY_PROMPT_TEXT` in the managed
+config, together with the voice and mode. The text takes precedence over
+`SUNNY_PROMPT_FILE`, even when empty. Saving the voice or mode alone leaves an
+existing file-based instruction in place; remove `SUNNY_PROMPT_TEXT` to return
+to the file. Process environment overrides still take priority.
+The editor shows the existing file's contents when the file belongs to the
+Dashboard user and fits the editor limit. Editing the text does not modify the
+source file.
+
+**Сохранить** leaves the current session and gateway running.
+**Сохранить и перезапустить шлюз** first saves, then restarts the running
+managed user service after confirmation. Reconnect voice afterward; Hermes
+background tasks stay with Hermes. If restart cannot be confirmed, the saved
+values are retained. Restart requires access to the user service manager; on
+Linux, Dashboard must be able to reach the same user's systemd session.
+
 `HERMES_HOME` defaults to `~/.hermes`; named Hermes profiles therefore keep their plugin and Live Voice config together. Setup and the Dashboard plugin share the resolved managed file automatically. If `8788` belongs to another local service, setup selects and saves a free port. An explicitly configured port is never changed silently.
 
 ## Service lifecycle

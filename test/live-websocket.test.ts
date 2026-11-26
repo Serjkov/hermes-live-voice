@@ -1217,6 +1217,22 @@ describe("live gateway WebSocket", () => {
 });
 
 describe("realtime provider lifecycle boundaries", () => {
+  it("reports an unreadable Sunny prompt without exposing the file path", async () => {
+    const server = await startTestServer({
+      config: testConfig(),
+      hermes: new HermesHarness(),
+      provider: new FailingConnectAdapter("Cannot read SUNNY_PROMPT_FILE."),
+    });
+    const client = await connectClient(server.url);
+    send(client.socket, { type: "session.start", id: "sunny_prompt_error", protocolVersion: 3 });
+
+    await expect(client.messages.wait("session.error")).resolves.toMatchObject({
+      code: "session_start_failed",
+      message: "Cannot read SUNNY_PROMPT_FILE.",
+      requestId: "sunny_prompt_error",
+    });
+  });
+
   it("sanitizes Hermes and realtime startup failures with request correlation", async () => {
     const hermesFailure = new HermesHarness();
     hermesFailure.assertError = Object.assign(new Error("HERMES_STARTUP_SECRET"), {

@@ -21,6 +21,7 @@ import {
 import { applyManagedConfigToProcess } from "./cli/managed-config.js";
 import { runServiceAction, type ServiceAction } from "./cli/service-manager.js";
 import { runSetupCommand } from "./cli/setup.js";
+import { runDashboardSunnyCommand } from "./cli/dashboard-sunny.js";
 import { runDoctorCommand } from "./cli/doctor.js";
 import { launchCheckHelp, runLaunchCheckCommand } from "./cli/launch-check.js";
 import { diagnosticsHelp, runDiagnosticsCommand } from "./cli/diagnostics.js";
@@ -82,6 +83,11 @@ async function main(): Promise<void> {
 
   if (command === "service") {
     await runServiceCommand(process.argv.slice(3));
+    return;
+  }
+
+  if (command === "dashboard-sunny") {
+    await runDashboardSunnyCommand(commandArgs);
     return;
   }
 
@@ -217,6 +223,7 @@ async function main(): Promise<void> {
       JSON.stringify(
         {
           ...config,
+          sunny: { ...config.sunny, promptText: redact(config.sunny?.promptText) },
           hermes: {
             ...config.hermes,
             baseUrl: publicBaseUrl(config.hermes.baseUrl),

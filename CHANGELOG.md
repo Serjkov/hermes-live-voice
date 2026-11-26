@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add optional Sunny routing, translated task announcements, a Gemini prompt file, and Gemini voice selection through managed configuration.
+- Add opt-in Sunny settings to the Dashboard Live Voice card, including Gemini voice demos, an English/Russian instruction reference, a preview of any existing Sunny prompt file, and a managed gateway restart option.
+- Keep the Sunny prompt editor collapsed by default, match its colors to the Dashboard, and align the voice preview button with the selector.
+
 ## 1.3.0-rc.2 - 2026-10-09
 
 - Put Live Voice inside Hermes Dashboard Chat using the supported `chat:top` slot and host `Card`, `Button`, and `Badge` components. Remove the separate chat page, transcript, composer, saved-chat picker, stylesheet, and redundant conversation-list relay.

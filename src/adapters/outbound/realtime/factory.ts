@@ -14,6 +14,6 @@ export function createLiveModelAdapter(config: AppConfig): LiveModelAdapter {
     case "openai":
       return new OpenAIRealtimeAdapter(config.openai, config.server.providerReadyTimeoutMs);
     case "gemini":
-      return new GeminiLiveAdapter(config.gemini);
+      return new GeminiLiveAdapter(config.gemini, undefined, config.sunny);
   }
 }

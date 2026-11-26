@@ -11,6 +11,21 @@ import {
 } from "../src/config.js";
 
 describe("config", () => {
+  it("loads and validates Sunny settings without changing defaults", () => {
+    expect(loadConfig({}).sunny).toEqual({ promptMode: "original" });
+    expect(loadConfig({
+      SUNNY_PROMPT_MODE: "custom",
+      SUNNY_PROMPT_FILE: "/home/example/system-prompt.txt",
+      SUNNY_GEMINI_VOICE: " Charon ",
+    }).sunny).toEqual({
+      promptMode: "custom",
+      promptFile: "/home/example/system-prompt.txt",
+      geminiVoice: "Charon",
+    });
+    expect(loadConfig({ SUNNY_GEMINI_VOICE: " " }).sunny?.geminiVoice).toBeUndefined();
+    expect(() => loadConfig({ SUNNY_PROMPT_MODE: "invalid" })).toThrow();
+  });
+
   it("defaults to continuous OpenAI voice", () => {
     const config = loadConfig({});
 

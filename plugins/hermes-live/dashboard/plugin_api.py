@@ -19,7 +19,8 @@ from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
 import httpx
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import JSONResponse
 
 
 log = logging.getLogger(__name__)
@@ -39,6 +40,9 @@ MAX_TOKEN_BYTES = 8_192
 MAX_GATEWAY_URL_CHARS = 2_048
 STATUS_TIMEOUT_SECONDS = 2.5
 MAX_MANAGED_CONFIG_BYTES = 64 * 1024
+MAX_SUNNY_SETTINGS_BYTES = 128 * 1024
+SUNNY_COMMAND_TIMEOUT_SECONDS = 105
+_sunny_settings_lock = asyncio.Lock()
 _MANAGED_GATEWAY_KEYS = {
     "HERMES_LIVE_AUTH_TOKEN",
     "HERMES_LIVE_HOST",
@@ -251,6 +255,67 @@ def _disable_upstream_redirects(connection: Any) -> Any:
     return connection
 
 
+def _sunny_cli() -> str | None:
+    """Opt in only for a trusted Dashboard sharing a local gateway installation."""
+    executable = os.getenv("HERMES_LIVE_DASHBOARD_SUNNY_CLI", "")
+    if not os.path.isabs(executable) or not os.path.isfile(executable) or not os.access(executable, os.X_OK):
+        return None
+    try:
+        hostname = urlsplit(_gateway_url()).hostname
+    except GatewayConfigurationError:
+        return None
+    return executable if hostname in {"localhost", "127.0.0.1", "::1"} else None
+
+
+async def _run_sunny_cli(operation: str, payload: bytes | None = None) -> JSONResponse:
+    executable = _sunny_cli()
+    if executable is None:
+        raise HTTPException(status_code=404, detail="Sunny settings are not enabled.")
+
+    # The browser never supplies the executable, operation, config path, or service name.
+    async with _sunny_settings_lock:
+        try:
+            process = await asyncio.create_subprocess_exec(
+                executable, "dashboard-sunny", operation,
+                stdin=asyncio.subprocess.PIPE if payload is not None else asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
+            )
+            try:
+                output, _ = await asyncio.wait_for(process.communicate(payload), SUNNY_COMMAND_TIMEOUT_SECONDS)
+            except (asyncio.TimeoutError, asyncio.CancelledError):
+                if process.returncode is None:
+                    process.kill()
+                    await process.wait()
+                raise
+            if process.returncode != 0:
+                raise ValueError("Sunny command failed")
+            result = json.loads(output)
+        except (OSError, ValueError, asyncio.TimeoutError) as exc:
+            raise HTTPException(status_code=503, detail="Sunny settings are unavailable. Reload to check saved values.") from exc
+    return JSONResponse(result, headers={"Cache-Control": "no-store"})
+
+
+@router.get("/sunny-settings")
+async def read_sunny_settings() -> JSONResponse:
+    # Hermes authenticates HTTP plugin routes before dispatch.
+    return await _run_sunny_cli("read")
+
+
+@router.post("/sunny-settings")
+async def save_sunny_settings(request: Request) -> JSONResponse:
+    origin = request.headers.get("origin")
+    if origin != f"{request.url.scheme}://{request.url.netloc}":
+        raise HTTPException(status_code=403, detail="Same-origin Dashboard request required.")
+    if request.headers.get("content-type", "").split(";", 1)[0].strip() != "application/json":
+        raise HTTPException(status_code=415, detail="Expected JSON.")
+    payload = bytearray()
+    async for chunk in request.stream():
+        if len(payload) + len(chunk) > MAX_SUNNY_SETTINGS_BYTES:
+            raise HTTPException(status_code=413, detail="Sunny settings are too large.")
+        payload.extend(chunk)
+    return await _run_sunny_cli("save", bytes(payload))
+
+
 @router.get("/status")
 async def gateway_status() -> dict[str, Any]:
     """Return a small, sanitized gateway status summary for the dashboard."""
@@ -315,6 +380,7 @@ async def gateway_status() -> dict[str, Any]:
         "gateway": {"mode": "server-proxied"},
         "protocolVersion": protocol_version,
         "provider": provider,
+        "sunnySettings": not wrong_service and provider in {None, "gemini"} and _sunny_cli() is not None,
         "model": model,
         "audio": audio,
         "tasks": tasks,

@@ -4,6 +4,7 @@ import { z } from "zod/v3";
 
 export const MAX_COMPATIBLE_AUDIO_FRAME_BYTES = 5_900_000;
 export const MAX_COMPATIBLE_TEXT_CHARS = 1_000_000;
+export const MAX_SUNNY_PROMPT_CHARS = 16_384;
 export const DEFAULT_HERMES_STREAM_IDLE_TIMEOUT_MS = 120_000;
 export const DEFAULT_HERMES_CHAT_TIMEOUT_MS = 120_000;
 const MAX_OUTBOUND_BASE_URL_CHARS = 2_048;
@@ -110,6 +111,10 @@ const EnvSchema = z.object({
   GOOGLE_CLOUD_PROJECT: GoogleCloudProjectSchema,
   GOOGLE_CLOUD_LOCATION: GoogleCloudLocationSchema.default("us-central1"),
   GOOGLE_GENAI_API_VERSION: GoogleGenAiApiVersionSchema,
+  SUNNY_PROMPT_MODE: z.enum(["original", "custom"]).default("original"),
+  SUNNY_PROMPT_FILE: z.string().max(MAX_STATE_FILE_PATH_CHARS).optional(),
+  SUNNY_PROMPT_TEXT: z.string().max(MAX_SUNNY_PROMPT_CHARS).optional(),
+  SUNNY_GEMINI_VOICE: z.string().trim().max(128).optional(),
 
   OPENAI_API_KEY: z.string().optional(),
   OPENAI_REALTIME_BASE_URL: OpenAIRealtimeBaseUrlSchema.default("wss://api.openai.com/v1/realtime"),
@@ -126,6 +131,12 @@ const EnvSchema = z.object({
 export type RealtimeProvider = "local" | "gemini" | "openai" | "mock";
 
 export interface AppConfig {
+  sunny?: {
+    promptMode: "original" | "custom";
+    promptFile?: string;
+    promptText?: string;
+    geminiVoice?: string;
+  };
   server: {
     host: string;
     port: number;
@@ -200,6 +211,12 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const realtimeModel = selectedRealtimeModel(parsed.HERMES_LIVE_PROVIDER, parsed.GEMINI_MODEL, parsed.OPENAI_REALTIME_MODEL);
 
   return {
+    sunny: {
+      promptMode: parsed.SUNNY_PROMPT_MODE,
+      ...(parsed.SUNNY_PROMPT_FILE ? { promptFile: parsed.SUNNY_PROMPT_FILE } : {}),
+      ...(parsed.SUNNY_PROMPT_TEXT !== undefined ? { promptText: parsed.SUNNY_PROMPT_TEXT } : {}),
+      ...(parsed.SUNNY_GEMINI_VOICE ? { geminiVoice: parsed.SUNNY_GEMINI_VOICE } : {}),
+    },
     server: {
       host: parsed.HERMES_LIVE_HOST,
       port: parsed.PORT ?? parsed.HERMES_LIVE_PORT,

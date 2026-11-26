@@ -1,4 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { LiveServerMessage } from "@google/genai";
 import {
   buildGeminiClientOptions,
@@ -16,6 +19,47 @@ import {
 } from "../src/adapters/outbound/realtime/gemini-live.adapter.js";
 
 describe("Gemini Live adapter helpers", () => {
+  it("applies the Sunny prompt and voice at connection while keeping original mode", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "hermes-live-sunny-"));
+    const promptFile = join(directory, "prompt.txt");
+    try {
+      await writeFile(promptFile, "  Speak as Sunny.  \n");
+      const connect = vi.fn().mockResolvedValue({});
+      const adapter = new GeminiLiveAdapter(testGeminiConfig(), undefined, {
+        promptMode: "custom", promptFile, geminiVoice: "Charon",
+      });
+      vi.spyOn(adapter as any, "createClient").mockReturnValue({ live: { connect } });
+      await adapter.connect(testConnectParams());
+      expect(connect.mock.calls[0][0].config).toMatchObject({
+        systemInstruction: "test\nSpeak as Sunny.",
+        speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: "Charon" } } },
+      });
+
+      const original = new GeminiLiveAdapter(testGeminiConfig(), undefined, {
+        promptMode: "original", promptFile: join(directory, "missing"), geminiVoice: "Charon",
+      });
+      vi.spyOn(original as any, "createClient").mockReturnValue({ live: { connect } });
+      await original.connect(testConnectParams());
+      expect(connect.mock.calls[1][0].config.systemInstruction).toBe("test");
+      expect(connect.mock.calls[1][0].config.speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName).toBe("Charon");
+
+      const missing = new GeminiLiveAdapter(testGeminiConfig(), undefined, {
+        promptMode: "custom", promptFile: join(directory, "missing"),
+      });
+      await expect(missing.connect(testConnectParams())).rejects.toThrow("Cannot read SUNNY_PROMPT_FILE.");
+
+      const inline = new GeminiLiveAdapter(testGeminiConfig(), undefined, {
+        promptMode: "custom", promptFile: join(directory, "missing"), promptText: "  Speak Russian. ",
+      });
+      vi.spyOn(inline as any, "createClient").mockReturnValue({ live: { connect } });
+      await inline.connect(testConnectParams());
+      expect(connect.mock.calls[2][0].config.systemInstruction).toBe("test\nSpeak Russian.");
+      expect(buildGeminiLiveConnectConfig("test")).not.toHaveProperty("speechConfig");
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
   it("enables input and output audio transcription for live sessions", () => {
     expect(buildGeminiLiveConnectConfig("test instruction")).toMatchObject({
       inputAudioTranscription: {},

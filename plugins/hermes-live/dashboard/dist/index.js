@@ -4,6 +4,41 @@
   const PLUGIN_NAME = "hermes-live";
   const STATUS_ENDPOINT = "/api/plugins/hermes-live/status";
   const LIVE_ENDPOINT = "/api/plugins/hermes-live/live";
+  const SUNNY_SETTINGS_ENDPOINT = "/api/plugins/hermes-live/sunny-settings";
+  const GOOGLE_VOICE_DEMO_BASE = "https://firebase.google.com/static/docs/ai-logic/audio/voices/";
+  // https://firebase.google.com/docs/ai-logic/live-api/configuration#response-voices-list
+  const GEMINI_VOICES = [
+    ["Achernar", "женский, мягкий"],
+    ["Achird", "мужской, дружелюбный"],
+    ["Algenib", "мужской, хрипловатый"],
+    ["Algieba", "мужской, плавный"],
+    ["Alnilam", "мужской, уверенный"],
+    ["Aoede", "женский, лёгкий"],
+    ["Autonoe", "женский, яркий"],
+    ["Callirrhoe", "женский, непринуждённый"],
+    ["Charon", "мужской, информативный"],
+    ["Despina", "женский, плавный"],
+    ["Enceladus", "мужской, с придыханием"],
+    ["Erinome", "женский, чёткий"],
+    ["Fenrir", "мужской, экспрессивный"],
+    ["Gacrux", "женский, зрелый"],
+    ["Iapetus", "мужской, чёткий"],
+    ["Kore", "женский, уверенный"],
+    ["Laomedeia", "женский, бодрый"],
+    ["Leda", "женский, молодой"],
+    ["Orus", "мужской, уверенный"],
+    ["Puck", "мужской, бодрый"],
+    ["Pulcherrima", "женский, напористый"],
+    ["Rasalgethi", "мужской, информативный"],
+    ["Sadachbia", "мужской, живой"],
+    ["Sadaltager", "мужской, знающий"],
+    ["Schedar", "мужской, ровный"],
+    ["Sulafat", "женский, тёплый"],
+    ["Umbriel", "мужской, непринуждённый"],
+    ["Vindemiatrix", "женский, нежный"],
+    ["Zephyr", "женский, яркий"],
+    ["Zubenelgenubi", "мужской, разговорный"],
+  ];
   const MAX_VISIBLE_RECENT_TASKS = 16;
   const MAX_VISIBLE_UNREAD_TASKS = 2_048;
   const ACTIVE_TASK_STATES = new Set([
@@ -315,6 +350,224 @@
     }, props.children);
   }
 
+  const sunnyFieldStyle = {
+    backgroundColor: "var(--background, Canvas)",
+    color: "var(--foreground, CanvasText)",
+    border: "1px solid var(--border, ButtonBorder)",
+    borderRadius: "0.375rem",
+    padding: "0.375rem 0.5rem",
+    font: "inherit",
+    maxWidth: "100%",
+  };
+
+  function SunnySelect({ label, value, options, disabled, onChange }) {
+    const SDK = window.__HERMES_PLUGIN_SDK__;
+    const h = SDK.React.createElement;
+    const { Select, SelectOption } = SDK.components;
+    if (Select && SelectOption) {
+      // The Hermes select renders an empty value as a placeholder.
+      return h(Select, {
+        "aria-label": label, value: value || "__default__", disabled,
+        onValueChange: function (next) { onChange(next === "__default__" ? "" : next); },
+      }, options.map(([key, text]) => h(SelectOption, { key, value: key || "__default__" }, text)));
+    }
+    return h("select", {
+      "aria-label": label, value, disabled, style: sunnyFieldStyle,
+      onChange: function (event) { onChange(event.target.value); },
+    }, options.map(([key, text]) => h("option", { key, value: key, style: sunnyFieldStyle }, text)));
+  }
+
+  function SunnySettings({ onRestart }) {
+    const SDK = window.__HERMES_PLUGIN_SDK__;
+    const h = SDK.React.createElement;
+    const { useEffect, useRef, useState } = SDK.hooks;
+    const [open, setOpen] = useState(false);
+    const [settings, setSettings] = useState(null);
+    const [draft, setDraft] = useState(null);
+    const [language, setLanguage] = useState("ru");
+    const [isBusy, setIsBusy] = useState(false);
+    const [notice, setNotice] = useState(null);
+    const [hasDemoError, setHasDemoError] = useState(false);
+    const audioRef = useRef(null);
+
+    async function loadSettings() {
+      setIsBusy(true);
+      setNotice(null);
+      try {
+        const result = await SDK.fetchJSON(SUNNY_SETTINGS_ENDPOINT);
+        setSettings(result);
+        setDraft({ mode: result.prompt_mode, voice: result.gemini_voice, promptText: result.prompt_text });
+      } catch {
+        setNotice({ isError: true, text: "Не удалось загрузить настройки Sunny." });
+      } finally {
+        setIsBusy(false);
+      }
+    }
+
+    async function saveSettings(restart) {
+      if (restart && !window.confirm("Перезапуск прервёт текущую голосовую сессию. Продолжить?")) return;
+      setIsBusy(true);
+      setNotice(null);
+      try {
+        const promptText = settings.uses_prompt_file && draft.promptText === settings.prompt_text
+          ? null
+          : draft.promptText;
+        const result = await SDK.fetchJSON(SUNNY_SETTINGS_ENDPOINT, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            prompt_mode: draft.mode,
+            gemini_voice: draft.voice,
+            prompt_text: promptText,
+            restart,
+          }),
+        });
+        if (promptText !== null) {
+          setSettings({ ...settings, prompt_text: promptText, uses_prompt_file: false });
+        }
+        const restarted = result.restart_result === "restarted";
+        let text = "Настройки сохранены. Они вступят в силу после перезапуска шлюза.";
+        if (restarted) {
+          text = "Настройки сохранены. Служба шлюза перезапущена. Подключитесь к голосовой сессии заново.";
+        } else if (restart) {
+          text = "Настройки сохранены, но перезапуск шлюза не подтверждён.";
+          if (result.restart_result === "user_bus_unavailable") {
+            text += " Dashboard не может подключиться к пользовательскому systemd.";
+          } else if (result.restart_result === "not_running") {
+            text += " Служба не вышла в рабочее состояние. Проверьте `hermes-live service status`.";
+          } else if (result.restart_result === "unavailable") {
+            text += " Управляемая служба шлюза не найдена.";
+          } else {
+            text += " Проверьте `hermes-live service status` и журнал шлюза.";
+          }
+        }
+        setNotice({ isError: restart && !restarted, text });
+        if (restart) onRestart();
+      } catch (error) {
+        setNotice({
+          isError: true,
+          text: "Не удалось подтвердить сохранение. " + friendlyError(error, "Откройте настройки заново, чтобы проверить значения."),
+        });
+      } finally {
+        setIsBusy(false);
+      }
+    }
+
+    const voice = draft && GEMINI_VOICES.find(([name]) => name === draft.voice);
+    const voiceOptions = [["", "По умолчанию"]];
+    if (draft?.voice && !voice) voiceOptions.push([draft.voice, draft.voice + " — текущий"]);
+    voiceOptions.push(...GEMINI_VOICES.map(([name, description]) => [name, name + " — " + description]));
+
+    useEffect(function () {
+      const audio = audioRef.current;
+      return function () { if (audio) audio.pause(); };
+    }, [voice]);
+
+    async function playDemo() {
+      if (!audioRef.current || !voice) return;
+      setHasDemoError(false);
+      try {
+        await audioRef.current.play();
+      } catch {
+        setHasDemoError(true);
+      }
+    }
+
+    return h("details", {
+      "data-sunny-settings": true,
+      style: { marginTop: "0.75rem" },
+      onToggle: function (event) {
+        if (event.target !== event.currentTarget) return;
+        const nextOpen = event.currentTarget.open;
+        setOpen(nextOpen);
+        if (!nextOpen && audioRef.current) audioRef.current.pause();
+        if (nextOpen && !isBusy) void loadSettings();
+      },
+    },
+      h("summary", { style: { cursor: "pointer" } }, "Настройки Sunny"),
+      open && isBusy && !settings ? h("p", { role: "status" }, "Загрузка…") : null,
+      open && !settings && !isBusy && notice ? h(ControlButton, { onClick: loadSettings }, "Повторить") : null,
+      settings && draft ? h("div", { style: { display: "grid", gap: "0.75rem", marginTop: "0.75rem" } },
+        h("div", null, "Режим ", h(SunnySelect, {
+          label: "Режим",
+          value: draft.mode, disabled: isBusy || !settings.can_edit,
+          options: [["original", "Исходный"], ["custom", "Sunny"]],
+          onChange: function (mode) { setDraft({ ...draft, mode }); },
+        })),
+        h("div", null,
+          h("div", null, "Голос Gemini"),
+          h("div", { style: { display: "flex", alignItems: "center", flexWrap: "wrap", gap: "0.5rem" } },
+            h(SunnySelect, {
+              label: "Голос Gemini", options: voiceOptions,
+              value: draft.voice, disabled: isBusy || !settings.can_edit,
+              onChange: function (nextVoice) {
+                if (audioRef.current) audioRef.current.pause();
+                setHasDemoError(false);
+                setDraft({ ...draft, voice: nextVoice });
+              },
+            }),
+            h(ControlButton, { disabled: !voice, onClick: playDemo, title: "Официальный аудиопример Google" }, "Прослушать"),
+          ),
+          voice ? h("audio", {
+            key: voice[0], ref: audioRef, preload: "none",
+            src: GOOGLE_VOICE_DEMO_BASE + "chirp3-hd-" + voice[0].toLowerCase() + ".wav",
+            onError: function () { setHasDemoError(true); },
+          }) : null,
+          hasDemoError ? h("span", { role: "status" }, "Пример недоступен. Голос всё равно можно сохранить.") : null,
+        ),
+        h("details", null,
+          h("summary", { style: { cursor: "pointer" } }, "Моя инструкция"),
+          h("textarea", {
+            "aria-label": "Моя инструкция",
+            value: draft.promptText ?? "", rows: 6, maxLength: 16_384,
+            disabled: isBusy || !settings.can_edit,
+            style: {
+              ...sunnyFieldStyle,
+              backgroundColor: "transparent",
+              color: "inherit",
+              display: "block",
+              width: "100%",
+              boxSizing: "border-box",
+              marginTop: "0.5rem",
+              resize: "vertical",
+            },
+            onChange: function (event) { setDraft({ ...draft, promptText: event.target.value }); },
+          }),
+          settings.uses_prompt_file ? h("div", null,
+            h("p", null, settings.prompt_text === null
+              ? "Не удалось показать текущую инструкцию из файла. Без изменений в редакторе файл останется источником инструкции."
+              : "Показана инструкция из файла. Если изменить текст, новая версия сохранится в настройках, а файл останется без изменений."),
+            h(ControlButton, { disabled: isBusy || !settings.can_edit, onClick: function () {
+              setDraft({ ...draft, promptText: "" });
+            } }, "Убрать дополнительную инструкцию"),
+          ) : null,
+        ),
+        h("details", null,
+          h("summary", { style: { cursor: "pointer" } }, "Оригинальная инструкция"),
+          h("p", null, "Полная инструкция для выбранного чата Hermes. Перевод справочный; служебный токен скрыт."),
+          h("div", null, "Язык просмотра ", h(SunnySelect, {
+            label: "Язык просмотра", value: language, onChange: setLanguage,
+            options: [["ru", "Русский"], ["en", "Английский"]],
+          })),
+          h("pre", { style: { whiteSpace: "pre-wrap", overflowWrap: "anywhere", maxHeight: "25rem", overflow: "auto" } },
+            settings.original_instruction[language]),
+        ),
+        !settings.can_edit ? h("p", null, "Настройки заданы в окружении сервера. Здесь они доступны только для просмотра.") : null,
+        h("div", { style: { display: "flex", flexWrap: "wrap", gap: "0.5rem" } },
+          h(ControlButton, { disabled: isBusy || !settings.can_edit, onClick: function () { void saveSettings(false); } }, "Сохранить"),
+          h(ControlButton, {
+            disabled: isBusy || !settings.can_edit || !settings.can_restart,
+            onClick: function () { void saveSettings(true); },
+          }, "Сохранить и перезапустить шлюз"),
+        ),
+        settings.can_edit && !settings.can_restart ? h("p", null, settings.restart_block === "user_bus_unavailable"
+          ? "Dashboard не может подключиться к пользовательскому systemd. Настройки можно сохранить без перезапуска."
+          : "Управляемая служба шлюза не найдена. Настройки можно сохранить без перезапуска.") : null,
+      ) : null,
+      notice ? h("p", { role: notice.isError ? "alert" : "status" }, notice.text) : null,
+    );
+  }
+
   function LiveVoiceControls() {
     const SDK = window.__HERMES_PLUGIN_SDK__;
     if (!SDK || !SDK.React || !SDK.hooks) {
@@ -367,9 +620,12 @@
           setGateway({ ...value, loading: false, error: value && value.error ? clampText(value.error, 260) : "" });
         })
         .catch(function (error) {
-          setGateway({
-            loading: false,
-            error: friendlyError(error, "Could not reach the Live Voice dashboard service."),
+          setGateway(function (current) {
+            return {
+              loading: false,
+              sunnySettings: current.sunnySettings,
+              error: friendlyError(error, "Could not reach the Live Voice dashboard service."),
+            };
           });
         });
     }, [SDK]);
@@ -848,6 +1104,7 @@
           ) : null,
         ),
         !chat.sessionId ? h("p", null, "Select a saved chat in Hermes’s conversation list to start voice.") : null,
+        gateway.sunnySettings ? h(SunnySettings, { onRestart: refreshStatus }) : null,
         !connected && !gateway.ready ? h("p", { role: "status" }, gatewayState.detail) : null,
         connected && microphone.active && audioCapabilities.turnDetection === "disabled"
           ? h("p", null, microphoneActiveGuidance("disabled")) : null,

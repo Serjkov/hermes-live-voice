@@ -26,9 +26,17 @@ class _Router:
     def websocket(self, _path: str):
         return lambda function: function
 
+    post = get
+
 
 class _WebSocketDisconnect(Exception):
     pass
+
+
+class _HTTPException(Exception):
+    def __init__(self, status_code: int, detail: str) -> None:
+        super().__init__(detail)
+        self.status_code = status_code
 
 
 class _AsyncClient:
@@ -72,9 +80,14 @@ def _install_import_stubs() -> None:
     except ModuleNotFoundError:
         fastapi = types.ModuleType("fastapi")
         fastapi.APIRouter = _Router
+        fastapi.HTTPException = _HTTPException
+        fastapi.Request = object
         fastapi.WebSocket = object
         fastapi.WebSocketDisconnect = _WebSocketDisconnect
         sys.modules["fastapi"] = fastapi
+        responses = types.ModuleType("fastapi.responses")
+        responses.JSONResponse = object
+        sys.modules["fastapi.responses"] = responses
 
     try:
         __import__("httpx")
@@ -552,6 +565,7 @@ async def test_status(plugin: Any) -> None:
         "gateway": {"mode": "server-proxied"},
         "protocolVersion": 3,
         "provider": "gemini",
+        "sunnySettings": False,
         "model": "gemini-live",
         "audio": {
             "input": {"enabled": True, "mimeType": "audio/pcm;rate=16000"},
@@ -579,6 +593,7 @@ async def test_status(plugin: Any) -> None:
         "gateway": {"mode": "server-proxied"},
         "protocolVersion": None,
         "provider": None,
+        "sunnySettings": False,
         "model": None,
         "audio": None,
         "tasks": None,
@@ -650,6 +665,7 @@ async def test_status_suppresses_reflected_bearer_and_failed_readiness(plugin: A
         "gateway": {"mode": "server-proxied"},
         "protocolVersion": 3,
         "provider": "openai",
+        "sunnySettings": False,
         "model": None,
         "audio": {
             "input": {"enabled": True},
@@ -816,6 +832,43 @@ async def test_upstream_redirect_cannot_replay_bearer(plugin: Any) -> None:
     assert "redirect-sensitive-secret" not in browser.sent[0]
 
 
+async def test_sunny_settings_boundary(plugin: Any) -> None:
+    class Request:
+        url = types.SimpleNamespace(scheme="https", netloc="dashboard.example")
+
+        def __init__(self, origin: str, body: bytes) -> None:
+            self.headers = {"origin": origin, "content-type": "application/json"}
+            self.body = body
+
+        async def stream(self) -> AsyncIterator[bytes]:
+            yield self.body
+
+    original_command = plugin._run_sunny_cli
+    calls = []
+
+    async def fake_command(operation: str, payload: bytes) -> dict[str, str]:
+        calls.append((operation, payload))
+        return {"restart_result": "not_requested"}
+
+    plugin._run_sunny_cli = fake_command
+    try:
+        for origin, body, expected in (
+            ("https://elsewhere.example", b"{}", 403),
+            ("https://dashboard.example", b"x" * (plugin.MAX_SUNNY_SETTINGS_BYTES + 1), 413),
+        ):
+            try:
+                await plugin.save_sunny_settings(Request(origin, body))
+            except plugin.HTTPException as exc:
+                assert exc.status_code == expected
+            else:
+                raise AssertionError("Invalid Sunny settings request was accepted")
+        assert not calls
+        await plugin.save_sunny_settings(Request("https://dashboard.example", b'{"restart":false}'))
+        assert calls == [("save", b'{"restart":false}')]
+    finally:
+        plugin._run_sunny_cli = original_command
+
+
 async def main() -> None:
     plugin = _load_plugin_api()
     test_url_and_payload_guards(plugin)
@@ -828,6 +881,7 @@ async def main() -> None:
     await test_status_fetch_requires_json_media_type(plugin)
     await test_relay_and_route(plugin)
     await test_upstream_redirect_cannot_replay_bearer(plugin)
+    await test_sunny_settings_boundary(plugin)
     print("Dashboard plugin smoke ok: config, status, auth, bearer proxy, bounds, and relay verified")
 
 

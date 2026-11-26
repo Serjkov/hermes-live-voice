@@ -26,6 +26,9 @@ describe("managed config", () => {
       HERMES_AGENT_API_SERVER_KEY: "secret with spaces; $(touch /tmp/nope)",
       HERMES_LIVE_PROVIDER: "mock",
       HERMES_LIVE_HERMES_CHAT_TIMEOUT_MS: "180000",
+      SUNNY_PROMPT_MODE: "custom",
+      SUNNY_PROMPT_FILE: "/home/example/system-prompt.txt",
+      SUNNY_GEMINI_VOICE: "Charon",
     } as const;
 
     const path = await writeManagedConfig(values, { home });

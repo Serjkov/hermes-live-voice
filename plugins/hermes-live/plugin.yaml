@@ -28,6 +28,9 @@ optional_env:
   - name: HERMES_LIVE_CONFIG_FILE
     description: "Path to a managed Hermes Live config.env file. Usually omitted."
     secret: false
+  - name: HERMES_LIVE_DASHBOARD_SUNNY_CLI
+    description: "Absolute path to the trusted local hermes-live CLI. Enables gateway-wide Sunny settings for authenticated Dashboard users."
+    secret: false
   - name: HERMES_HOME
     description: "Hermes home directory used to locate the managed Hermes Live config file."
     secret: false

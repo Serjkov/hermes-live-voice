@@ -20,6 +20,47 @@ afterEach(async () => {
 });
 
 describe("Dashboard conversation and task flow", () => {
+  it("shows Sunny voice demos, both instruction languages, and separate save actions", async () => {
+    const save = vi.fn(async () => ({ restart_result: "not_requested" }));
+    const page = await mountDashboard({ sunny: {
+      prompt_mode: "custom", gemini_voice: "Charon", prompt_text: "Speak as Sunny.",
+      uses_prompt_file: true,
+      can_edit: true, can_restart: true, original_instruction: { en: "Original instruction", ru: "Исходная инструкция" },
+    }, saveSunny: save });
+    await act(async () => { page.document.querySelector("[data-sunny-settings]").open = true; });
+    await page.waitFor(() => expect(page.document.querySelector("textarea")?.value).toBe("Speak as Sunny."));
+    const editor = page.document.querySelector('textarea[aria-label="Моя инструкция"]');
+    const editorSection = editor.closest("details");
+    expect(editorSection.querySelector("summary").textContent).toBe("Моя инструкция");
+    expect(editorSection.open).toBe(false);
+    expect(editor.style.backgroundColor).toBe("transparent");
+    expect(editor.style.color).toBe("inherit");
+    expect(page.document.querySelectorAll("[data-hermes-select]")).toHaveLength(3);
+    const voiceSelector = page.document.querySelector('[aria-label="Голос Gemini"]');
+    expect(page.button("Прослушать").parentElement).toBe(voiceSelector.parentElement);
+    expect(page.document.querySelector('option[value="Charon"]')?.textContent).toContain("мужской, информативный");
+    const audio = page.document.querySelector("[data-sunny-settings] audio");
+    expect(audio.src).toBe("https://firebase.google.com/static/docs/ai-logic/audio/voices/chirp3-hd-charon.wav");
+    const play = vi.spyOn(audio, "play").mockResolvedValue();
+    await page.click("Прослушать");
+    expect(play).toHaveBeenCalledOnce();
+    expect(page.document.querySelector("[data-sunny-settings] pre").textContent).toBe("Исходная инструкция");
+    await page.click("Сохранить");
+    expect(save).toHaveBeenCalledWith({
+      prompt_mode: "custom", gemini_voice: "Charon", prompt_text: null, restart: false,
+    });
+    page.window.confirm = () => true;
+    save.mockResolvedValueOnce({ restart_result: "user_bus_unavailable" });
+    await page.click("Сохранить и перезапустить шлюз");
+    expect(save).toHaveBeenLastCalledWith(expect.objectContaining({ restart: true }));
+    expect(page.document.body.textContent).toContain("Dashboard не может подключиться к пользовательскому systemd");
+    await act(async () => { editorSection.open = true; });
+    await page.click("Убрать дополнительную инструкцию");
+    await act(async () => { editorSection.open = false; });
+    await page.click("Сохранить");
+    expect(save).toHaveBeenLastCalledWith(expect.objectContaining({ prompt_text: "", restart: false }));
+  });
+
   it("attaches to Hermes's selected chat without a separate picker or composer", async () => {
     const page = await mountDashboard({ chatId: "saved_chat" });
     await page.click("Start voice");
@@ -114,7 +155,7 @@ describe("Dashboard conversation and task flow", () => {
   });
 });
 
-async function mountDashboard({ tasks = [], chatId = "chat_1", deferResults = false } = {}) {
+async function mountDashboard({ tasks = [], chatId = "chat_1", deferResults = false, sunny, saveSunny } = {}) {
   const window = new Window({ url: "http://127.0.0.1:9119/chat" + (chatId ? "?resume=" + chatId : ""), settings: {
     disableJavaScriptEvaluation: true, disableJavaScriptFileLoading: true,
   } });
@@ -163,8 +204,15 @@ async function mountDashboard({ tasks = [], chatId = "chat_1", deferResults = fa
       Card: (props) => React.createElement("section", props),
       CardContent: (props) => React.createElement("div", props),
       Badge: ({ variant, ...props }) => React.createElement("span", props),
+      Select: ({ onValueChange, ...props }) => React.createElement("select", {
+        ...props, "data-hermes-select": true, onChange: (event) => onValueChange(event.target.value),
+      }),
+      SelectOption: (props) => React.createElement("option", props),
     },
-    fetchJSON: async () => ({ configured: true, reachable: true, ready: true }),
+    fetchJSON: async (path, options) => {
+      if (path.endsWith("/sunny-settings")) return options ? saveSunny(JSON.parse(options.body)) : sunny;
+      return { configured: true, reachable: true, ready: true, sunnySettings: Boolean(sunny) };
+    },
     buildWsUrl: () => `ws://127.0.0.1:${server.address().port}/live`,
   };
   const script = window.document.createElement("script");
