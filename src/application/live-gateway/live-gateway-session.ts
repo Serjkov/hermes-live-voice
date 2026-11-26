@@ -33,6 +33,7 @@ import {
   type LiveModelSession,
 } from "./ports/realtime-model.port.js";
 import { buildSystemInstruction } from "./system-instruction.js";
+import type { VoiceHistoryCapture } from "./voice-history.js";
 import {
   isTaskNotificationState,
   projectSupersededTaskNotification,
@@ -69,6 +70,7 @@ export interface LiveGatewaySessionDeps {
   taskSupervisor: TaskSupervisorPort;
   liveModel: LiveModelAdapter;
   logger: Logger;
+  captureVoiceHistory?: () => VoiceHistoryCapture;
 }
 
 interface ProviderToolCallRecord {
@@ -96,6 +98,7 @@ export class LiveGatewaySession {
   private userLabel = "anonymous";
   private protocolVersion: HermesLiveProtocolVersion = 3;
   private conversation: PublicConversation = { mode: "unbound" };
+  private voiceHistory?: VoiceHistoryCapture;
   private conversationOperation: Promise<void> = Promise.resolve();
   private unsubscribeTasks?: () => void;
   private readonly pendingTaskRecords = new Map<string, TaskRecord>();
@@ -181,6 +184,11 @@ export class LiveGatewaySession {
       if (this.protocolVersion >= 4) {
         this.conversation = await this.resolveConversation(message.conversation ?? { mode: "unbound" });
       }
+      if (!this.closing && this.conversation.mode === "unbound"
+          && this.profileId === this.deps.config.server.defaultProfileId
+          && this.userLabel === this.deps.config.server.defaultUserLabel) {
+        this.voiceHistory = this.deps.captureVoiceHistory?.();
+      }
       startupPhase = "realtime";
       const providerEvents: LiveModelEvent[] = [];
       let providerEventBytes = 0;
@@ -199,6 +207,7 @@ export class LiveGatewaySession {
 
       const connect = this.deps.liveModel.connect({
         sessionId: this.id,
+        ...(this.voiceHistory ? { captureAudioTranscripts: true } : {}),
         systemInstruction: buildSystemInstruction(
           this.notificationToken,
           this.deps.config.tasks.trustDeclaredReadOnly === true,
@@ -368,6 +377,7 @@ export class LiveGatewaySession {
       for (const event of providerEvents) this.dispatchLiveModelEvent(event);
       this.scheduleNotificationFlush();
     } catch (error) {
+      void this.finishVoiceHistory();
       if (this.pendingLiveConnect) {
         const lateConnect = this.pendingLiveConnect;
         this.pendingLiveConnect = undefined;
@@ -500,6 +510,7 @@ export class LiveGatewaySession {
         await this.forwardRealtimeClientInput("text", () => this.liveSession!.sendText(message.text), true);
         return;
       case "response.cancel":
+        if (this.providerResponseActive) this.voiceHistory?.interrupt();
         await this.cancelRealtimeResponse(message.reason, message.truncate);
         return;
       case "task.list": {
@@ -1038,6 +1049,7 @@ export class LiveGatewaySession {
       validateAudioFrame(event.audio.data, event.audio.mimeType, this.deps.config.server.maxAudioBytes);
       const itemId = publicProviderIdentifier(event.audio.itemId);
       const contentIndex = publicContentIndex(event.audio.contentIndex);
+      this.voiceHistory?.accept(event);
       this.send({
         type: "audio.output",
         data: event.audio.data,
@@ -1051,6 +1063,7 @@ export class LiveGatewaySession {
       if (!event.text || event.text.length > MAX_PROVIDER_TRANSCRIPT_CHARS) {
         throw new Error("Realtime provider transcript is empty or exceeds its limit.");
       }
+      this.voiceHistory?.accept(event);
       if ((event.speaker ?? "assistant") === "user") {
         if (event.final) {
           this.userSpeaking = false;
@@ -1103,6 +1116,7 @@ export class LiveGatewaySession {
       return;
     }
 
+    this.voiceHistory?.accept(event);
     this.providerResponseActive = false;
     // Gemini can send interim transcripts without a final speech event. Its
     // completed conversation turn is the fallback end of speech activity.
@@ -1270,6 +1284,7 @@ export class LiveGatewaySession {
       }
 
       this.notificationResponsePending = true;
+      this.voiceHistory?.suppressNotification();
       const announcement = notificationDigest(records);
       const context = `[HERMES_LIVE_TASK_EVENT_V1:${this.notificationToken}] ${JSON.stringify({ announcement })}`;
       await withAbortAndDeadline(
@@ -1439,6 +1454,7 @@ export class LiveGatewaySession {
     this.abort.abort(new Error("Voice session detached."));
 
     const operations: Promise<unknown>[] = [];
+    operations.push(this.finishVoiceHistory());
     if (this.liveSession) operations.push(this.closeProvider(this.liveSession));
     if (this.pendingLiveConnect) {
       const connect = this.pendingLiveConnect;
@@ -1461,6 +1477,16 @@ export class LiveGatewaySession {
       }));
     }
     await Promise.allSettled(operations);
+  }
+
+  private async finishVoiceHistory(): Promise<void> {
+    const history = this.voiceHistory;
+    this.voiceHistory = undefined;
+    try {
+      await history?.finish();
+    } catch {
+      this.deps.logger.warn("Could not finish voice history checkpoint", { sessionId: this.id });
+    }
   }
 
   private async closeProvider(session: LiveModelSession): Promise<void> {

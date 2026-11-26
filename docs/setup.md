@@ -126,6 +126,40 @@ Common settings:
 
 Use [.env.example](../.env.example) for containers and `hermes-live print-config` to inspect every resolved value with secrets redacted. `HERMES_LIVE_CONFIG_FILE` selects a different managed file.
 
+### Save unbound Gemini conversations
+
+Set `HERMES_LIVE_SAVE_VOICE_HISTORY="true"` in the gateway environment or managed
+`config.env` and restart the gateway. This is off by default. It applies to
+Gemini `unbound` sessions using the configured default gateway identity, in
+either Original or Custom mode.
+
+Run Live Voice on the same host, as the same OS user, with `HERMES_HOME`
+pointing to the profile served by the local Hermes gateway (default `~/.hermes`).
+The importer uses the local client's authenticated `session.mutate` import
+operation, verified with Hermes Agent v0.22.5. If `python3` cannot import Hermes'
+client and its dependencies, set `HERMES_LIVE_HISTORY_PYTHON` to the absolute
+path of the Hermes runtime's Python. For a source checkout that is not
+installed in that interpreter, set `HERMES_LIVE_HISTORY_HERMES_ROOT` to the
+absolute checkout path. For a managed Hermes checkout, the importer uses its
+already-installed dependency environment, so the configured Python may be the
+managed base interpreter. No Dashboard or API key is needed for this import.
+
+End an unbound voice call and open **Sessions → History** in Hermes Dashboard.
+The new session is titled `Voice · <session ID>` and can be resumed in Chat.
+Only audio transcriptions are captured. An interrupted assistant response is
+omitted because the gateway cannot tell how much the device played. Capture
+keeps up to 512 messages and 256,000 text characters per call, and logs when a
+limit is reached.
+
+Unconfirmed conversations are temporarily checkpointed under a private
+`voice-history-*` directory beside `HERMES_LIVE_TASK_STATE_FILE`. The gateway
+retries these on startup and every 30 seconds while enabled and removes the
+file after a matching Hermes import receipt. A hard exit can lose fragments
+that had not yet reached the checkpoint. Import warnings include a reason code
+(for example `dependency_missing`, `profile_mismatch`, or `gateway_import_rejected`)
+without logging transcript text or raw Python errors. Disabling the option also
+pauses pending retries.
+
 ### Sunny customization
 
 The optional settings below can be stored as JSON strings in the managed config

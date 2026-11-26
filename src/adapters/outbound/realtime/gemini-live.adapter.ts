@@ -52,7 +52,7 @@ export class GeminiLiveAdapter implements LiveModelAdapter {
       }
     }
     const ai = this.createClient();
-    const forwardMessage = createGeminiLiveEventForwarder(params.callbacks.onEvent);
+    const forwardMessage = createGeminiLiveEventForwarder(params.callbacks.onEvent, params.captureAudioTranscripts);
     const closeConfirmation = createCloseConfirmation();
     const session: any = await (ai as any).live.connect({
       model: this.config.model,
@@ -134,10 +134,10 @@ function assertSafeGeminiEndpointConfig(config: AppConfig["gemini"]): void {
   }
 }
 
-export function createGeminiLiveEventForwarder(onEvent: (event: LiveModelEvent) => void) {
+export function createGeminiLiveEventForwarder(onEvent: (event: LiveModelEvent) => void, captureAudioTranscripts = false) {
   let responseActive = false;
   return (message: unknown): void => {
-    for (const event of normalizeGeminiLiveMessage(message)) {
+    for (const event of normalizeGeminiLiveMessage(message, captureAudioTranscripts)) {
       const startsAssistantResponse = event.type === "audio" ||
         (event.type === "text" && (event.speaker ?? "assistant") === "assistant");
       if (startsAssistantResponse && !responseActive) {
@@ -310,7 +310,7 @@ export function buildGeminiToolResponse(
   return { functionResponses: [{ id: call.id, name: call.name, response }] };
 }
 
-export function normalizeGeminiLiveMessage(message: unknown): LiveModelEvent[] {
+export function normalizeGeminiLiveMessage(message: unknown, captureAudioTranscripts = false): LiveModelEvent[] {
   const events: LiveModelEvent[] = [];
   const root = unwrapMessage(message);
   const serverContent = root?.serverContent ?? root?.server_content;
@@ -326,13 +326,16 @@ export function normalizeGeminiLiveMessage(message: unknown): LiveModelEvent[] {
   // A finalized/standard input transcript supersedes a low-latency interim
   // transcript when Gemini includes both in one server message. Fall back to
   // the interim value if the standard field is present but has no text yet.
-  const userTranscriptEvent =
-    normalizeTranscription(inputTranscription, "user") ??
-    normalizeTranscription(interimInputTranscription, "user", false);
+  const standardInput = normalizeTranscription(inputTranscription, "user");
+  const userTranscriptEvent = standardInput ?? normalizeTranscription(interimInputTranscription, "user", false);
+  if (captureAudioTranscripts && standardInput) standardInput.audioTranscript = true;
   if (userTranscriptEvent) events.push(userTranscriptEvent);
 
   const assistantTranscriptEvent = normalizeTranscription(outputTranscription, "assistant");
-  if (assistantTranscriptEvent) events.push(assistantTranscriptEvent);
+  if (assistantTranscriptEvent) {
+    if (captureAudioTranscripts) assistantTranscriptEvent.audioTranscript = true;
+    events.push(assistantTranscriptEvent);
+  }
 
   for (const call of extractFunctionCalls(root)) {
     events.push({ type: "tool_call", call });
@@ -373,9 +376,14 @@ export function normalizeGeminiLiveMessage(message: unknown): LiveModelEvent[] {
       });
     }
   }
+  const isTurnComplete = serverContent?.turnComplete === true || serverContent?.turn_complete === true;
   if (serverContent?.interrupted === true) {
-    events.push({ type: "response", status: "cancelled" });
-  } else if (serverContent?.turnComplete === true || serverContent?.turn_complete === true) {
+    events.push({
+      type: "response",
+      status: "cancelled",
+      ...(captureAudioTranscripts && isTurnComplete ? { turnComplete: true } : {}),
+    });
+  } else if (isTurnComplete) {
     events.push({ type: "response", status: "completed" });
   }
   return events;

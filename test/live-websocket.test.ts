@@ -31,6 +31,7 @@ import type {
   LiveToolCall,
 } from "../src/application/live-gateway/ports/realtime-model.port.js";
 import { startServer } from "../src/adapters/inbound/http/server.js";
+import { LocalVoiceHistory } from "../src/adapters/outbound/hermes/local-voice-history.js";
 import { createLiveModelAdapter } from "../src/adapters/outbound/realtime/factory.js";
 import { FileTaskStore } from "../src/adapters/outbound/task-store/file-task-store.js";
 import { TaskSupervisor } from "../src/application/task-supervisor/task-supervisor.js";
@@ -60,6 +61,38 @@ afterEach(async () => {
 });
 
 describe("live gateway WebSocket", () => {
+  it("finishes opt-in unbound Gemini voice history on a normal close and on disconnect", async () => {
+    const config = testConfig();
+    config.realtime.provider = "gemini";
+    config.voiceHistory = { hermesHome: dirname(config.tasks.stateFile) };
+    const capture = { accept: vi.fn(), interrupt: vi.fn(), suppressNotification: vi.fn(), finish: vi.fn(async () => {}) };
+    const captureHistory = vi.spyOn(LocalVoiceHistory.prototype, "capture").mockReturnValue(capture);
+    const provider = new RecordingLiveAdapter();
+    const server = await startTestServer({ config, hermes: new HermesHarness(), provider });
+
+    const graceful = await readyClient(server.url, { protocolVersion: 6 });
+    expect(provider.latest.params.captureAudioTranscripts).toBe(true);
+    expect(provider.latest.params.availableTools).not.toContain("continue_hermes_conversation");
+    const event = { type: "text", speaker: "user", text: "Грушеград", audioTranscript: true, final: true } as const;
+    provider.emit(event);
+    await graceful.messages.wait("transcript.delta");
+    expect(capture.accept).toHaveBeenCalledWith(event);
+    expect(capture.finish).not.toHaveBeenCalled();
+    send(graceful.socket, { type: "session.close" });
+    await graceful.messages.waitForClose();
+    expect(capture.finish).toHaveBeenCalledTimes(1);
+
+    const dropped = await readyClient(server.url, { protocolVersion: 6 });
+    dropped.socket.terminate();
+    await vi.waitFor(() => expect(capture.finish).toHaveBeenCalledTimes(2));
+
+    const bound = await connectClient(server.url);
+    send(bound.socket, { type: "session.start", protocolVersion: 6, conversation: { mode: "new" } });
+    await bound.messages.wait("session.ready");
+    expect(provider.latest.params.captureAudioTranscripts).toBeUndefined();
+    expect(captureHistory).toHaveBeenCalledTimes(2);
+  });
+
   it("keeps protocol v3 clients in unbound compatibility mode", async () => {
     const config = testConfig();
     const hermes = new HermesHarness();

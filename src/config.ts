@@ -9,6 +9,10 @@ export const DEFAULT_HERMES_STREAM_IDLE_TIMEOUT_MS = 120_000;
 export const DEFAULT_HERMES_CHAT_TIMEOUT_MS = 120_000;
 const MAX_OUTBOUND_BASE_URL_CHARS = 2_048;
 const MAX_STATE_FILE_PATH_CHARS = 4_096;
+const LocalHistoryPathSchema = z.string().max(MAX_STATE_FILE_PATH_CHARS).refine(
+  (value) => isAbsolute(value) && !/[\u0000-\u001f\u007f]/u.test(value),
+  { message: "Local Hermes history paths must be absolute." },
+);
 
 const HermesBaseUrlSchema = z.string().url().refine(isSafeHermesBaseUrl, {
   message: "HERMES_BASE_URL must be a credential-free HTTP(S) root origin.",
@@ -84,6 +88,9 @@ const EnvSchema = z.object({
   HERMES_LIVE_TASK_HISTORY_LIMIT: z.coerce.number().int().min(10).max(1_000).default(200),
   HERMES_LIVE_TASK_RETENTION_HOURS: z.coerce.number().int().min(1).max(8_760).default(168),
   HERMES_LIVE_TASK_POLL_INTERVAL_MS: z.coerce.number().int().min(250).max(60_000).default(2_000),
+  HERMES_LIVE_SAVE_VOICE_HISTORY: z.string().optional(),
+  HERMES_LIVE_HISTORY_PYTHON: LocalHistoryPathSchema.optional(),
+  HERMES_LIVE_HISTORY_HERMES_ROOT: LocalHistoryPathSchema.optional(),
 
   HERMES_BASE_URL: HermesBaseUrlSchema.default("http://127.0.0.1:8642"),
   HERMES_AGENT_API_SERVER_KEY: z.string().optional(),
@@ -131,6 +138,11 @@ const EnvSchema = z.object({
 export type RealtimeProvider = "local" | "gemini" | "openai" | "mock";
 
 export interface AppConfig {
+  voiceHistory?: {
+    hermesHome: string;
+    python?: string;
+    hermesRoot?: string;
+  };
   sunny?: {
     promptMode: "original" | "custom";
     promptFile?: string;
@@ -211,6 +223,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const realtimeModel = selectedRealtimeModel(parsed.HERMES_LIVE_PROVIDER, parsed.GEMINI_MODEL, parsed.OPENAI_REALTIME_MODEL);
 
   return {
+    ...(parseBool(parsed.HERMES_LIVE_SAVE_VOICE_HISTORY) ? {
+      voiceHistory: {
+        hermesHome: LocalHistoryPathSchema.parse(env.HERMES_HOME ?? join(homedir(), ".hermes")),
+        python: parsed.HERMES_LIVE_HISTORY_PYTHON,
+        hermesRoot: parsed.HERMES_LIVE_HISTORY_HERMES_ROOT,
+      },
+    } : {}),
     sunny: {
       promptMode: parsed.SUNNY_PROMPT_MODE,
       ...(parsed.SUNNY_PROMPT_FILE ? { promptFile: parsed.SUNNY_PROMPT_FILE } : {}),

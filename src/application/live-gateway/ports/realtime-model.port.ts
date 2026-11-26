@@ -66,13 +66,14 @@ function requireTaskNotificationText(value: unknown, maximumChars: number, field
 
 export type LiveModelEvent =
   | { type: "audio"; audio: LiveModelAudio }
-  | { type: "text"; text: string; speaker?: "user" | "assistant" | "system"; final?: boolean }
+  | { type: "text"; text: string; speaker?: "user" | "assistant" | "system"; final?: boolean; audioTranscript?: true }
   | {
       type: "response";
       status: "started" | "completed" | "cancelled" | "failed";
       responseId?: string;
       scope?: "conversation" | "task_notification";
       error?: string;
+      turnComplete?: true;
     }
   | { type: "tool_call"; call: LiveToolCall }
   | { type: "tool_call_cancelled"; callIds: string[] }
@@ -99,6 +100,7 @@ export interface LiveModelSession {
 
 export interface LiveModelConnectParams {
   sessionId: string;
+  captureAudioTranscripts?: boolean;
   systemInstruction: string;
   /** Only tools that can succeed for this negotiated client/session. */
   availableTools?: readonly LiveToolName[];

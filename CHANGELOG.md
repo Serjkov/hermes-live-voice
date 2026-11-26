@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Use the managed Hermes checkout's installed dependencies for voice-history imports and log safe import-failure reason codes.
+- Add opt-in import of completed unbound Gemini voice conversations into local Hermes history, with restart recovery and no agent turn during import.
 - Add optional Sunny routing, translated task announcements, a Gemini prompt file, and Gemini voice selection through managed configuration.
 - Add opt-in Sunny settings to the Dashboard Live Voice card, including Gemini voice demos, an English/Russian instruction reference, a preview of any existing Sunny prompt file, and a managed gateway restart option.
 - Keep the Sunny prompt editor collapsed by default, match its colors to the Dashboard, and align the voice preview button with the selector.

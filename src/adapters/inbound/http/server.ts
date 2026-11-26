@@ -17,6 +17,7 @@ import { LiveGatewaySession } from "../../../application/live-gateway/live-gatew
 import { TaskSupervisor } from "../../../application/task-supervisor/task-supervisor.js";
 import type { LiveModelAdapter } from "../../../application/live-gateway/ports/realtime-model.port.js";
 import { HermesClient } from "../../outbound/hermes/hermes-runs.client.js";
+import { LocalVoiceHistory } from "../../outbound/hermes/local-voice-history.js";
 import { createLiveModelAdapter } from "../../outbound/realtime/factory.js";
 import { FileTaskStore } from "../../outbound/task-store/file-task-store.js";
 import type { Logger } from "../../../logger.js";
@@ -71,6 +72,9 @@ export async function startServer({
   }
   const hermes = providedHermes ?? new HermesClient(config.hermes);
   const liveModel = providedLiveModel ?? createLiveModelAdapter(config);
+  const voiceHistory = config.voiceHistory && config.realtime.provider === "gemini"
+    ? new LocalVoiceHistory(config.voiceHistory, config.tasks.stateFile, logger)
+    : undefined;
   const taskSupervisor = providedTaskSupervisor ?? new TaskSupervisor({
     store: new FileTaskStore({
       directory: dirname(config.tasks.stateFile),
@@ -186,6 +190,7 @@ export async function startServer({
         liveModel,
         taskSupervisor,
         logger,
+        ...(voiceHistory ? { captureVoiceHistory: () => voiceHistory.capture() } : {}),
       });
       sessions.add(session);
       ws.once("close", () => {
@@ -224,6 +229,7 @@ export async function startServer({
   const port = address?.port ?? config.server.port;
   const url = `http://${config.server.host}:${port}`;
   logger.info("hermes-live listening", { url });
+  voiceHistory?.start();
 
   let closePromise: Promise<void> | undefined;
   const close = (): Promise<void> => {
@@ -232,6 +238,7 @@ export async function startServer({
         // Stop accepting HTTP requests and WebSocket upgrades before waiting
         // for any client/provider cleanup.
         const httpClosing = closeHttpServer(server);
+        voiceHistory?.stop();
         // Session cleanup may take several seconds. Attach a rejection handler
         // immediately so an early server.close callback error cannot surface as
         // an unhandled rejection before the ordered aggregation below awaits it.
