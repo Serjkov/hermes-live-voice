@@ -13,6 +13,7 @@ import {
 } from "../../../config.js";
 import type { HermesRunsPort } from "../../../application/live-gateway/ports/hermes-runs.port.js";
 import type { TaskSupervisorPort } from "../../../application/live-gateway/ports/task-supervisor.port.js";
+import { buildVoiceTaskInstructions } from "../../../application/live-gateway/hermes-voice-instructions.js";
 import { LiveGatewaySession } from "../../../application/live-gateway/live-gateway-session.js";
 import { TaskSupervisor } from "../../../application/task-supervisor/task-supervisor.js";
 import type { LiveModelAdapter } from "../../../application/live-gateway/ports/realtime-model.port.js";
@@ -88,7 +89,7 @@ export async function startServer({
     trustDeclaredReadOnly: config.tasks.trustDeclaredReadOnly === true,
     maxQueued: config.tasks.maxQueued,
     pollIntervalMs: config.tasks.pollIntervalMs,
-    ...(config.hermes.instructions ? { runInstructions: config.hermes.instructions } : {}),
+    runInstructions: buildVoiceTaskInstructions(config.hermes.instructions),
     onError: (error) => logger.error("background task supervisor error", { error: errorToMessage(error) }),
   });
   const defaultSessionKey = makeSessionKey(

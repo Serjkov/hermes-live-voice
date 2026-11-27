@@ -191,11 +191,13 @@ Do not claim an action was completed without a confirmed tool result. Preserve a
 Both modes instruct the conversational model to use the user's current language
 unless explicitly asked otherwise, including when conveying tool output. Separate
 out-of-band announcements and local exact speech can still use their source
-language. Sunny routing applies to all providers in `custom` mode: unbound
-conversations can answer general questions directly; selected Hermes chats
-retain their existing routing. The extra prompt file and voice setting apply only
-to Gemini. Set `SUNNY_PROMPT_MODE` to `original` to restore the original routing
-without changing the voice. Restart the gateway
+language. In `custom` mode, unbound conversations handle casual dialogue, general
+knowledge, and simple reasoning directly. They delegate to Hermes in the background
+when a request needs careful reasoning, reliable verification, current information,
+persistent memory, personal context, external tools, or real-world actions.
+Selected Hermes chats retain their existing routing. The extra prompt file and
+voice setting apply only to Gemini. Set `SUNNY_PROMPT_MODE` to `original` to
+restore the original routing without changing the voice. Restart the gateway
 service after changing configuration. The prompt file is read when each Gemini
 session connects. These are model instructions, not guarantees of model behavior.
 

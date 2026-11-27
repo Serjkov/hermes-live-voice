@@ -1,5 +1,10 @@
 const NOTIFICATION_TOKEN_PATTERN = /^[a-f0-9]{32}$/u;
-const SUNNY_DIRECT_RULE = "In this unbound session, answer general knowledge, science, history, explanations, creative requests, reasoning, calculations, and ordinary follow-ups directly from your own knowledge, regardless of complexity or answer length. Do not delegate merely because a question is detailed or educational. Use Hermes only when the user needs external tools, current or verifiable external information, persistent memory, files, terminal or repository access, real-world actions, or explicitly requests delegation or background work.";
+const SUNNY_DIRECT_RULE = [
+  "Handle casual conversation, creative dialogue, general knowledge, straightforward explanations, simple calculations, and simple reasoning directly.",
+  "Choose based on the user's intent, complexity, and required reliability, not merely answer length. Use information already available in the current conversation without unnecessary delegation.",
+  "Delegate to Hermes via start_background_task when a request requires complex or careful reasoning, reliable verification, current information, persistent memory, personal context, external tools, or real-world actions, or when the user explicitly requests delegation or background work.",
+  "Do not guess answers that depend on pending Hermes work. Use the existing task-control tools for task status and control.",
+].join(" ");
 const CONVERSATIONAL_LANGUAGE_RULE = "Respond in the user's current conversational language unless explicitly requested otherwise. Translate all spoken acknowledgements, task notifications, results, and errors into that language when necessary. Preserve their meaning, status, uncertainty, and factual details. Do not switch languages merely because tool output is written in another language.";
 const SPOKEN_ACKNOWLEDGEMENT_RULE = "When spoken_response is present, give one acknowledgement using only its information.";
 
@@ -29,14 +34,12 @@ export function buildSystemInstruction(
         "For conversational answers, memory questions, and follow-ups that belong in that chat, call continue_hermes_conversation. Do not answer them from your own knowledge.",
         "Use start_background_task for files, terminal work, research, code, current information, or any meaningful action that can outlast one short turn. The user does not have to say background.",
       ].filter(Boolean)
-    : [
-        sunnyCustom
-          ? `No persisted Hermes conversation is selected. ${SUNNY_DIRECT_RULE}`
-          : "No persisted Hermes conversation is selected. For quick conversation and acknowledgements, answer directly.",
-        sunnyCustom
-          ? "Use start_background_task only for the external work described above or explicit delegation. Use the existing task-control tools for actual task status and control."
-          : "Use start_background_task for memory, files, terminal work, research, tools, code, repository inspection, current information, or any meaningful action.",
-      ];
+    : sunnyCustom
+      ? [`No persisted Hermes conversation is selected. ${SUNNY_DIRECT_RULE}`]
+      : [
+          "No persisted Hermes conversation is selected. For quick conversation and acknowledgements, answer directly.",
+          "Use start_background_task for memory, files, terminal work, research, tools, code, repository inspection, current information, or any meaningful action.",
+        ];
   const voiceControlRules = conversation?.voiceInputPause
     ? [
         "When the user explicitly asks you to pause, mute, or stop listening, call pause_voice_input. Do not use it merely because the user is silent or interrupts your speech.",
@@ -48,7 +51,7 @@ export function buildSystemInstruction(
     const compactConversationRule = conversation?.bound
       ? "A saved Hermes chat is selected. Use continue_hermes_conversation for short answers, memory, or chat follow-ups. Use start_background_task for files, terminal work, research, code, current information, or meaningful actions; the user need not say background."
       : sunnyCustom
-        ? `No saved Hermes chat is selected. ${SUNNY_DIRECT_RULE} Use start_background_task for such external work or explicit delegation, and existing task-control tools for task status and control.`
+        ? `No saved Hermes chat is selected. ${SUNNY_DIRECT_RULE}`
         : "No saved Hermes chat is selected. Answer only quick conversation directly. Use start_background_task for memory, files, terminal work, research, code, current information, or actions.";
     const compactVoiceRule = conversation?.voiceInputPause
       ? "Call pause_voice_input only when the user explicitly asks to pause, mute, or stop listening. It keeps the session and tasks running; say that the microphone button resumes."

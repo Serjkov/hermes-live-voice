@@ -535,7 +535,8 @@ describe("HermesClient", () => {
     vi.stubGlobal("fetch", fetchMock);
     const sessionKey = "agent:main:hermes-live:profile:default:user:alice";
 
-    await expect(hermesClient().chatSession("session_123", "Do the tests pass?", { sessionKey })).resolves.toEqual({
+    const instructions = "Include a short summary after the full answer.";
+    await expect(hermesClient().chatSession("session_123", "Do the tests pass?", { sessionKey, instructions })).resolves.toEqual({
       sessionId: "session_tip",
       content: "The tests pass.",
       usage: { input_tokens: 5, output_tokens: 4, total_tokens: 9 },
@@ -548,7 +549,10 @@ describe("HermesClient", () => {
         headers: expect.objectContaining({ "X-Hermes-Session-Key": sessionKey }),
       }),
     );
-    expect(JSON.parse(String(fetchMock.mock.calls[2]?.[1]?.body))).toEqual({ message: "Do the tests pass?" });
+    expect(JSON.parse(String(fetchMock.mock.calls[2]?.[1]?.body))).toEqual({
+      message: "Do the tests pass?",
+      instructions,
+    });
   });
 
   it("repairs current Hermes sessions that persisted the virtual profile model", async () => {

@@ -22,6 +22,7 @@ import {
 } from "../../domain/protocol/version.js";
 import type { TaskExecutionMode, TaskRecord } from "../../domain/tasks/index.js";
 import { realtimeClientCapabilities } from "./client-capabilities.js";
+import { VOICE_LIVE_TURN_NOTE } from "./hermes-voice-instructions.js";
 import type { ClientConnectionPort, ClientInboundFrame } from "./ports/client-connection.port.js";
 import type { HermesRunsPort, HermesSessionSummary } from "./ports/hermes-runs.port.js";
 import type { TaskSupervisorPort } from "./ports/task-supervisor.port.js";
@@ -675,6 +676,7 @@ export class LiveGatewaySession {
           const result = await chatSession.call(this.deps.hermes, this.conversation.sessionId!, message, {
             signal: this.abort.signal,
             sessionKey: this.sessionKey!,
+            instructions: VOICE_LIVE_TURN_NOTE,
           });
           this.conversation = {
             ...this.conversation,

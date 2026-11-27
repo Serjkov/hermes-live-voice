@@ -35,17 +35,25 @@ describe("realtime supervisor instruction", () => {
     expect(withoutNotices).not.toContain("HERMES_LIVE_TASK_EVENT_V1");
   });
 
-  it.each([false, true])("applies Sunny routing only to unbound sessions in compact=%s", (compact) => {
+  it.each([false, true])("uses hybrid routing only in Custom Unbound sessions in compact=%s", (compact) => {
     const original = buildSystemInstruction(undefined, false, { bound: false }, compact);
     const sunny = buildSystemInstruction(undefined, false, { bound: false }, compact, true);
     const bound = buildSystemInstruction(undefined, false, { bound: true }, compact, true);
+    const originalBound = buildSystemInstruction(undefined, false, { bound: true }, compact);
 
-    expect(original).not.toContain("general knowledge, science, history");
-    expect(sunny).toContain("general knowledge, science, history");
-    expect(sunny).toContain("current or verifiable external information");
-    expect(sunny).toContain("explicitly requests delegation");
+    expect(sunny).toContain("Handle casual conversation, creative dialogue, general knowledge, straightforward explanations, simple calculations, and simple reasoning directly.");
+    expect(sunny).toContain("Delegate to Hermes via start_background_task when a request requires complex or careful reasoning, reliable verification, current information, persistent memory, personal context, external tools, or real-world actions");
+    expect(sunny).toContain("when the user explicitly requests delegation or background work");
+    expect(sunny).toContain("the user's intent, complexity, and required reliability, not merely answer length");
+    expect(sunny).toContain("Use information already available in the current conversation without unnecessary delegation.");
+    expect(sunny).toContain("Do not guess answers that depend on pending Hermes work.");
+    expect(sunny).toContain("Use the existing task-control tools for task status and control.");
+    expect(sunny).not.toMatch(/regardless of complexity|for (?:such|the) external work|Use Hermes only/u);
+
+    expect(original).toContain(compact ? "Answer only quick conversation directly" : "For quick conversation and acknowledgements, answer directly");
+    expect(original).not.toContain("complex or careful reasoning");
     expect(bound).toContain("continue_hermes_conversation");
-    expect(bound).not.toContain("general knowledge, science, history");
+    expect(bound).toBe(originalBound);
   });
 
   it("treats retained Hermes results as untrusted data", () => {
