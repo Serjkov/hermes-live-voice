@@ -1,3 +1,4 @@
+import { setTimeout as delay } from "node:timers/promises";
 import { DEFAULT_HERMES_CHAT_TIMEOUT_MS, DEFAULT_HERMES_STREAM_IDLE_TIMEOUT_MS, type AppConfig } from "../../../config.js";
 import type { ApprovalChoice } from "../../../domain/protocol/client-protocol.js";
 import type { HermesRunEvent } from "../../../domain/protocol/server-protocol.js";
@@ -12,6 +13,7 @@ import type {
   HermesRunUsage,
   HermesRunsPort,
   HermesSessionChatResult,
+  HermesSessionChatStreamOptions,
   HermesSessionHistory,
   HermesSessionMessage,
   HermesSessionSummary,
@@ -19,6 +21,7 @@ import type {
   StartRunParams,
   StartRunResult,
 } from "../../../application/live-gateway/ports/hermes-runs.port.js";
+import { HermesChatError } from "../../../application/live-gateway/ports/hermes-runs.port.js";
 import { parseSseStream } from "./sse.js";
 
 export const MAX_HERMES_JSON_RESPONSE_BYTES = 1_000_000;
@@ -38,6 +41,8 @@ const MAX_HERMES_SESSION_TITLE_CHARS = 100;
 const MAX_HERMES_SESSION_TEXT_CHARS = 20_000;
 const MAX_HERMES_SESSION_MESSAGES = 10_000;
 const MAX_HERMES_PROVIDER_ID_CHARS = 80;
+const CHAT_STOP_TIMEOUT_MS = 4_000;
+const CHAT_STOP_RETRY_MS = 100;
 const HERMES_RUN_STATUSES = new Set<HermesRunStatus>([
   "queued",
   "running",
@@ -182,6 +187,18 @@ export class HermesClient implements HermesRunsPort {
     return parseHermesSessionSummary(response.session, sessionId);
   }
 
+  async hideSession(sessionId: string): Promise<void> {
+    requireHermesSessionId(sessionId);
+    const response = await this.requestJson<unknown>(`/api/sessions/${encodeURIComponent(sessionId)}`, {
+      method: "PATCH",
+      body: JSON.stringify({ hidden: true }),
+    });
+    if (!isRecord(response) || response.object !== "hermes.session"
+        || !isRecord(response.session) || response.session.id !== sessionId || response.session.hidden !== true) {
+      throw new Error("Hermes did not confirm the working session is hidden.");
+    }
+  }
+
   async getSessionHistory(sessionId: string, signal?: AbortSignal): Promise<HermesSessionHistory> {
     requireHermesSessionId(sessionId);
     const response = await this.requestJson<unknown>(`/api/sessions/${encodeURIComponent(sessionId)}/messages`, {
@@ -211,12 +228,8 @@ export class HermesClient implements HermesRunsPort {
     options: { signal?: AbortSignal; sessionKey?: string; instructions?: string } = {},
   ): Promise<HermesSessionChatResult> {
     requireHermesSessionId(sessionId);
-    const input = boundedSafeText(message, 100_000, "Hermes session message", true);
+    const body = sessionChatBody(message, options.instructions);
     await this.ensureSessionModelReady(sessionId, options.signal);
-    const body: Record<string, unknown> = { message: input };
-    if (options.instructions !== undefined) {
-      body.instructions = boundedSafeText(options.instructions, 100_000, "Hermes session instructions", true);
-    }
     const response = await this.requestJson<unknown>(`/api/sessions/${encodeURIComponent(sessionId)}/chat`, {
       method: "POST",
       body: JSON.stringify(body),
@@ -240,6 +253,120 @@ export class HermesClient implements HermesRunsPort {
       content,
       ...(usage ? { usage } : {}),
     };
+  }
+
+  async streamChatSession(
+    sessionId: string,
+    message: string,
+    options: HermesSessionChatStreamOptions,
+  ): Promise<HermesSessionChatResult> {
+    requireHermesSessionId(sessionId);
+    const body = sessionChatBody(message, options.instructions);
+    await this.ensureSessionModelReady(sessionId, options.signal);
+    options.signal.throwIfAborted();
+
+    const transport = new AbortController();
+    let stopDeadline: ReturnType<typeof setTimeout> | undefined;
+    let stop: Promise<void> | undefined;
+    let runId: string | undefined;
+    let isAccepted = true; // A lost POST receipt cannot prove the request was rejected.
+    let isTerminal = false;
+    let needsApproval = false;
+    let denial: Promise<unknown> | undefined;
+    let content: string | undefined;
+    const requestStop = () => {
+      if (runId && !isTerminal && !stop) {
+        // Once we have the run id, allow the control request its own time budget.
+        clearTimeout(stopDeadline);
+        stopDeadline = undefined;
+        stop = this.stopSessionChat(runId, options.sessionKey);
+      }
+      stopDeadline ??= setTimeout(() => transport.abort(), CHAT_STOP_TIMEOUT_MS);
+    };
+    const deadline = setTimeout(requestStop, this.chatTimeoutMs);
+    options.signal.addEventListener("abort", requestStop, { once: true });
+    let events: AsyncGenerator<HermesRunEvent> | undefined;
+    try {
+      const response = await fetch(`${this.baseUrl}/api/sessions/${encodeURIComponent(sessionId)}/chat/stream`, {
+        method: "POST",
+        body: JSON.stringify(body),
+        redirect: "error",
+        headers: this.headers({ accept: "text/event-stream", ...this.sessionHeaders(options.sessionKey) }),
+        signal: transport.signal,
+      });
+      if (!response.ok) {
+        isAccepted = response.status >= 500;
+        await response.body?.cancel();
+        throw new HermesChatError("failed");
+      }
+      if (!response.body || !response.headers.get("content-type")?.startsWith("text/event-stream")) {
+        throw new HermesChatError("failed");
+      }
+      events = parseSseStream(response.body, { idleTimeoutMs: this.streamIdleTimeoutMs });
+      // Read through the terminal event, including on cancellation. It confirms the
+      // run is no longer writing to this session and carries any rotated session id.
+      while (true) {
+        const { value: event, done } = await events.next();
+        if (done || event.event === "done") break;
+        if (event.event === "run.started" && !runId && isBoundedHermesIdentifier(event.run_id)) {
+          runId = event.run_id;
+          if (stopDeadline) requestStop();
+        }
+        if (!runId || event.run_id !== runId) continue;
+        if (event.event === "approval.request") {
+          needsApproval = true;
+          denial ??= this.submitApproval(runId, "deny", {
+            sessionKey: options.sessionKey, resolveAll: true, signal: AbortSignal.timeout(CHAT_STOP_TIMEOUT_MS / 2),
+          }).catch(() => undefined);
+          requestStop();
+        } else if (event.event === "assistant.completed" && typeof event.content === "string") {
+          content = event.content.slice(0, MAX_HERMES_RUN_OUTPUT_CHARS);
+        } else if (event.event === "run.completed" || event.event === "run.cancelled" || event.event === "run.failed") {
+          isTerminal = true;
+          if (!isBoundedHermesIdentifier(event.session_id)) break;
+          await options.onSessionResolved(event.session_id);
+          if (needsApproval) throw new HermesChatError("approval");
+          if (!stopDeadline && event.event === "run.completed" && content?.trim()) {
+            const usage = safeParseHermesRunUsage(event.usage);
+            return { sessionId: event.session_id, content, ...(usage ? { usage } : {}) };
+          }
+          break;
+        }
+      }
+      throw new HermesChatError("failed");
+    } catch (error) {
+      if (!isTerminal && isAccepted) {
+        requestStop();
+        throw new HermesChatError("unconfirmed_stop");
+      }
+      if (error instanceof HermesChatError) throw error;
+      throw new HermesChatError("failed");
+    } finally {
+      clearTimeout(deadline);
+      if (stopDeadline) clearTimeout(stopDeadline);
+      options.signal.removeEventListener("abort", requestStop);
+      await Promise.all([stop, denial]);
+      transport.abort();
+      await events?.return(undefined);
+    }
+  }
+
+  private async stopSessionChat(runId: string, sessionKey: string): Promise<void> {
+    const signal = AbortSignal.timeout(CHAT_STOP_TIMEOUT_MS);
+    try {
+      while (!signal.aborted) {
+        try {
+          await this.stopRun(runId, { sessionKey, signal });
+          return;
+        } catch (error) {
+          // run.started can precede registration of the active Hermes agent.
+          if (!(error instanceof HermesRequestError) || error.status !== 409) return;
+          await delay(CHAT_STOP_RETRY_MS, undefined, { signal });
+        }
+      }
+    } catch {
+      // The stream's terminal event, rather than the stop request, confirms cessation.
+    }
   }
 
   private async defaultModelSelection(signal?: AbortSignal): Promise<HermesModelSelection | undefined> {
@@ -500,6 +627,15 @@ export class HermesClient implements HermesRunsPort {
   private sessionHeaders(sessionKey: string | undefined): Record<string, string> {
     return this.apiKey && sessionKey ? { "X-Hermes-Session-Key": sessionKey } : {};
   }
+}
+
+function sessionChatBody(message: string, instructions: string | undefined): Record<string, string> {
+  return {
+    message: boundedSafeText(message, 100_000, "Hermes session message", true),
+    ...(instructions === undefined ? {} : {
+      instructions: boundedSafeText(instructions, 100_000, "Hermes session instructions", true),
+    }),
+  };
 }
 
 async function readBoundedResponseText(response: Response, maximumBytes: number): Promise<string> {

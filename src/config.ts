@@ -119,6 +119,7 @@ const EnvSchema = z.object({
   GOOGLE_CLOUD_LOCATION: GoogleCloudLocationSchema.default("us-central1"),
   GOOGLE_GENAI_API_VERSION: GoogleGenAiApiVersionSchema,
   SUNNY_PROMPT_MODE: z.enum(["original", "custom"]).default("original"),
+  SUNNY_AGENT_TURN: z.enum(["off", "bound", "hidden"]).default("off"),
   SUNNY_PROMPT_FILE: z.string().max(MAX_STATE_FILE_PATH_CHARS).optional(),
   SUNNY_PROMPT_TEXT: z.string().max(MAX_SUNNY_PROMPT_CHARS).optional(),
   SUNNY_GEMINI_VOICE: z.string().trim().max(128).optional(),
@@ -145,6 +146,7 @@ export interface AppConfig {
   };
   sunny?: {
     promptMode: "original" | "custom";
+    agentTurn?: "bound" | "hidden";
     promptFile?: string;
     promptText?: string;
     geminiVoice?: string;
@@ -232,6 +234,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     } : {}),
     sunny: {
       promptMode: parsed.SUNNY_PROMPT_MODE,
+      ...(parsed.SUNNY_AGENT_TURN !== "off" ? { agentTurn: parsed.SUNNY_AGENT_TURN } : {}),
       ...(parsed.SUNNY_PROMPT_FILE ? { promptFile: parsed.SUNNY_PROMPT_FILE } : {}),
       ...(parsed.SUNNY_PROMPT_TEXT !== undefined ? { promptText: parsed.SUNNY_PROMPT_TEXT } : {}),
       ...(parsed.SUNNY_GEMINI_VOICE ? { geminiVoice: parsed.SUNNY_GEMINI_VOICE } : {}),

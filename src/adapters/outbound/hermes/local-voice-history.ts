@@ -199,6 +199,8 @@ export class LocalVoiceHistory {
       accept: (event) => { if (!isFinished) transcript.accept(event); },
       interrupt: () => transcript.interrupt(),
       suppressNotification: () => transcript.suppressNotification(),
+      prepareDelegation: (message) => transcript.prepareDelegation(message),
+      markDelegatedReply: () => transcript.markDelegatedReply(),
       finish: () => finalized ??= (async () => {
         isFinished = true;
         save(transcript.finish(), Date.now() / 1_000);

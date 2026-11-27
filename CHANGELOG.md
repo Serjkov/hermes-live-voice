@@ -10,6 +10,7 @@
 - Instruct the voice model to follow the user's current conversational language and translate spoken tool output when needed in both Original and Custom modes.
 - Use hybrid routing for Sunny in Custom Unbound sessions: answer simple requests directly and delegate requests that need deeper reasoning, verification, or Hermes capabilities.
 - Give Hermes per-request voice guidance for saved chats and background tasks so it can include a short spoken summary while preserving the full result.
+- Add an opt-in Sunny route for one cancellable conversational Hermes turn, using recent voice transcripts and delivering only the final answer to Gemini Live.
 
 ## 1.3.0-rc.2 - 2026-10-09
 

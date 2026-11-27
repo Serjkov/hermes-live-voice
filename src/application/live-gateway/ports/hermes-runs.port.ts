@@ -66,6 +66,19 @@ export interface HermesSessionChatResult {
   usage?: HermesRunUsage;
 }
 
+export interface HermesSessionChatStreamOptions {
+  signal: AbortSignal;
+  sessionKey: string;
+  instructions: string;
+  onSessionResolved(sessionId: string): Promise<void>;
+}
+
+export class HermesChatError extends Error {
+  constructor(readonly reason: "approval" | "unconfirmed_stop" | "failed") {
+    super("Hermes conversational turn could not complete.");
+  }
+}
+
 export type HermesRunStatus =
   | "queued"
   | "running"
@@ -142,12 +155,19 @@ export interface HermesRunsPort {
   assertSessionsSupported?(signal?: AbortSignal): Promise<HermesCapabilities>;
   listSessions?(options?: ListHermesSessionsOptions): Promise<HermesSessionSummary[]>;
   createSession?(options?: CreateHermesSessionOptions): Promise<HermesSessionSummary>;
+  hideSession?(sessionId: string): Promise<void>;
   getSession?(sessionId: string, signal?: AbortSignal): Promise<HermesSessionSummary>;
   getSessionHistory?(sessionId: string, signal?: AbortSignal): Promise<HermesSessionHistory>;
   chatSession?(
     sessionId: string,
     message: string,
     options?: { signal?: AbortSignal; sessionKey?: string; instructions?: string },
+  ): Promise<HermesSessionChatResult>;
+  /** Consume session-chat SSE and return only its confirmed final answer. */
+  streamChatSession?(
+    sessionId: string,
+    message: string,
+    options: HermesSessionChatStreamOptions,
   ): Promise<HermesSessionChatResult>;
   startRun(params: StartRunParams, signal?: AbortSignal): Promise<StartRunResult>;
   getRun(runId: string, options?: AbortSignal | HermesRequestOptions): Promise<HermesRunSnapshot>;

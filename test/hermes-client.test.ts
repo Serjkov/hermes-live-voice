@@ -555,6 +555,109 @@ describe("HermesClient", () => {
     });
   });
 
+  it("uses the HTTP chat stream and returns the final response only after run completion", async () => {
+    const { client, stream, emit, close } = await streamChatFixture();
+    fetchMock.mockResolvedValueOnce(stream);
+    const options = chatStreamOptions();
+    const turn = client.streamChatSession("session_123", "Continue", options);
+    emit("run.started");
+    emit("assistant.delta", { delta: "Not the final result" });
+    emit("assistant.commentary", { text: "Internal commentary" });
+    emit("assistant.completed", { content: "Final response" });
+    emit("run.completed", { session_id: "session_tip" });
+    close();
+    await expect(turn).resolves.toEqual({ sessionId: "session_tip", content: "Final response" });
+    expect(options.onSessionResolved).toHaveBeenCalledWith("session_tip");
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      "http://127.0.0.1:8642/api/sessions/session_123/chat/stream",
+      expect.objectContaining({
+        method: "POST",
+        redirect: "error",
+        body: JSON.stringify({ message: "Continue", instructions: options.instructions }),
+        headers: expect.objectContaining({ authorization: "Bearer hermes-secret", "X-Hermes-Session-Key": options.sessionKey }),
+      }),
+    );
+  });
+
+  it("requires a positive hide receipt before a working session can be used", async () => {
+    vi.stubGlobal("fetch", fetchMock);
+    fetchMock.mockResolvedValueOnce(jsonResponse({
+      object: "hermes.session", session: { id: "session_123", hidden: false },
+    })).mockResolvedValueOnce(jsonResponse({
+      object: "hermes.session", session: { id: "session_123", hidden: true },
+    }));
+    const client = hermesClient();
+    await expect(client.hideSession("session_123")).rejects.toThrow("did not confirm");
+    await expect(client.hideSession("session_123")).resolves.toBeUndefined();
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      "http://127.0.0.1:8642/api/sessions/session_123",
+      expect.objectContaining({ method: "PATCH", body: JSON.stringify({ hidden: true }) }),
+    );
+  });
+
+  it.each([true, false])("explicitly stops Hermes before closing SSE (cancel before run id: %s)", async (cancelEarly) => {
+    const { client, stream, emit, close } = await streamChatFixture();
+    const controller = new AbortController();
+    const options = chatStreamOptions(controller.signal);
+    const stopPath = "http://127.0.0.1:8642/v1/runs/run_chat/stop";
+    fetchMock.mockResolvedValueOnce(stream).mockResolvedValueOnce(jsonResponse({ run_id: "run_chat", status: "stopping" }));
+    const turn = client.streamChatSession("session_123", "Continue", options);
+    const rejected = expect(turn).rejects.toMatchObject({ reason: "failed" });
+    await vi.waitFor(() => expect(fetchMock.mock.calls[1]?.[0]).toContain("/chat/stream"));
+    const transportSignal = fetchMock.mock.calls[1]?.[1]?.signal;
+    if (cancelEarly) controller.abort();
+    emit("run.started");
+    // Wait until the adapter has consumed run.started when cancellation is late.
+    if (!cancelEarly) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      controller.abort();
+    }
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenLastCalledWith(
+      stopPath, expect.objectContaining({
+        method: "POST",
+        headers: expect.objectContaining({ "X-Hermes-Session-Key": options.sessionKey }),
+      }),
+    ));
+    expect(transportSignal?.aborted).toBe(false);
+    expect(fetchMock.mock.lastCall?.[1]?.signal?.aborted).toBe(false);
+    emit("assistant.completed", { content: "Do not deliver" });
+    emit("run.cancelled");
+    close();
+    await rejected;
+    expect(transportSignal?.aborted).toBe(true);
+  });
+
+  it("denies approval and explicitly stops only the correlated chat run", async () => {
+    const { client, stream, emit, close } = await streamChatFixture();
+    fetchMock.mockResolvedValueOnce(stream)
+      .mockResolvedValueOnce(jsonResponse({ choice: "deny", resolved: 1 }))
+      .mockResolvedValueOnce(jsonResponse({ run_id: "run_chat", status: "stopping" }));
+    const turn = client.streamChatSession("session_123", "Continue", chatStreamOptions());
+    const rejected = expect(turn).rejects.toMatchObject({ reason: "approval" });
+    emit("run.started");
+    emit("approval.request", { run_id: "unrelated_run", command: "unrelated data" });
+    emit("approval.request", { command: "private data" });
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(4));
+    expect(fetchMock.mock.calls.slice(2).map(([url, init]) => [url, JSON.parse(String(init?.body))])).toEqual([
+      ["http://127.0.0.1:8642/v1/runs/run_chat/approval", { choice: "deny", resolve_all: true }],
+      ["http://127.0.0.1:8642/v1/runs/run_chat/stop", {}],
+    ]);
+    emit("run.cancelled");
+    close();
+    await rejected;
+  });
+
+  it("does not equate loss of SSE or a stop receipt with confirmed cessation", async () => {
+    const { client, stream, emit, close } = await streamChatFixture();
+    fetchMock.mockResolvedValueOnce(stream).mockResolvedValueOnce(jsonResponse({ run_id: "run_chat", status: "stopping" }));
+    const turn = client.streamChatSession("session_123", "Continue", chatStreamOptions());
+    emit("run.started");
+    emit("assistant.completed", { content: "Unconfirmed answer" });
+    close();
+    await expect(turn).rejects.toMatchObject({ reason: "unconfirmed_stop" });
+    expect(fetchMock.mock.lastCall?.[0]).toContain("/v1/runs/run_chat/stop");
+  });
+
   it("repairs current Hermes sessions that persisted the virtual profile model", async () => {
     fetchMock
       .mockResolvedValueOnce(jsonResponse({
@@ -1050,6 +1153,33 @@ describe("HermesClient", () => {
     ]);
   });
 });
+
+function chatStreamOptions(signal = new AbortController().signal) {
+  return {
+    signal, sessionKey: "agent:main:hermes-live:profile:default:user:voice",
+    instructions: "Speak briefly.", onSessionResolved: vi.fn(async () => {}),
+  };
+}
+
+async function streamChatFixture() {
+  vi.stubGlobal("fetch", fetchMock);
+  const client = hermesClient();
+  fetchMock.mockResolvedValueOnce(jsonResponse({
+    object: "hermes.session", session: { id: "session_123", model: "hermes-agent" },
+  }));
+  await client.createSession();
+  const encoder = new TextEncoder();
+  let controller!: ReadableStreamDefaultController<Uint8Array>;
+  const body = new ReadableStream<Uint8Array>({ start: (value) => { controller = value; } });
+  return {
+    client,
+    stream: new Response(body, { headers: { "content-type": "text/event-stream" } }),
+    emit: (event: string, fields: Record<string, unknown> = {}) => controller.enqueue(encoder.encode(
+      `event: ${event}\ndata: ${JSON.stringify({ run_id: "run_chat", session_id: "session_123", ...fields })}\n\n`,
+    )),
+    close: () => controller.close(),
+  };
+}
 
 function hermesClient(overrides: Partial<ConstructorParameters<typeof HermesClient>[0]> = {}): HermesClient {
   return new HermesClient({

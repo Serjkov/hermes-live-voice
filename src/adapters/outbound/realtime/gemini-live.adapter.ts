@@ -1,4 +1,4 @@
-import { GoogleGenAI, Modality } from "@google/genai";
+import { Behavior, FunctionResponseScheduling, GoogleGenAI, Modality, VoiceActivityType } from "@google/genai";
 import { readFile } from "node:fs/promises";
 import { GEMINI_LIVE_INPUT_SAMPLE_RATE, normalizePcm16Audio } from "../../../domain/audio/pcm.js";
 import {
@@ -52,14 +52,17 @@ export class GeminiLiveAdapter implements LiveModelAdapter {
       }
     }
     const ai = this.createClient();
-    const forwardMessage = createGeminiLiveEventForwarder(params.callbacks.onEvent, params.captureAudioTranscripts);
+    const forwardMessage = createGeminiLiveEventForwarder(
+      params.callbacks.onEvent, params.captureAudioTranscripts, params.conversationalDelegation,
+    );
     const closeConfirmation = createCloseConfirmation();
     const session: any = await (ai as any).live.connect({
       model: this.config.model,
       config: buildGeminiLiveConnectConfig(
-        [params.systemInstruction, ...(extraInstruction ? [extraInstruction] : [])].join("\n"),
+        buildGeminiSystemInstruction(params.systemInstruction, extraInstruction, params.conversationalDelegation),
         params.availableTools,
         this.sunny?.geminiVoice,
+        params.conversationalDelegation,
       ),
       callbacks: {
         onopen: () => params.callbacks.onOpen?.(),
@@ -71,7 +74,7 @@ export class GeminiLiveAdapter implements LiveModelAdapter {
         onmessage: forwardMessage,
       },
     });
-    return new GeminiLiveSession(session, closeConfirmation, this.closeTimeoutMs);
+    return new GeminiLiveSession(session, closeConfirmation, this.closeTimeoutMs, params.conversationalDelegation);
   }
 
   private assertConfigured(): void {
@@ -134,10 +137,19 @@ function assertSafeGeminiEndpointConfig(config: AppConfig["gemini"]): void {
   }
 }
 
-export function createGeminiLiveEventForwarder(onEvent: (event: LiveModelEvent) => void, captureAudioTranscripts = false) {
+function buildGeminiSystemInstruction(gateway: string, custom: string, conversationalDelegation?: boolean): string {
+  if (!custom) return gateway;
+  return conversationalDelegation
+    ? `${custom}\n\nFollow the gateway routing and safety rules below if they conflict with the instructions above.\n${gateway}`
+    : `${gateway}\n${custom}`;
+}
+
+export function createGeminiLiveEventForwarder(
+  onEvent: (event: LiveModelEvent) => void, captureAudioTranscripts = false, conversationalDelegation = false,
+) {
   let responseActive = false;
   return (message: unknown): void => {
-    for (const event of normalizeGeminiLiveMessage(message, captureAudioTranscripts)) {
+    for (const event of normalizeGeminiLiveMessage(message, captureAudioTranscripts, conversationalDelegation)) {
       const startsAssistantResponse = event.type === "audio" ||
         (event.type === "text" && (event.speaker ?? "assistant") === "assistant");
       if (startsAssistantResponse && !responseActive) {
@@ -154,8 +166,16 @@ export function buildGeminiLiveConnectConfig(
   systemInstruction: string,
   availableTools?: LiveModelConnectParams["availableTools"],
   voice?: string,
+  conversationalDelegation = false,
 ) {
-  const functionDeclarations = selectHermesLiveToolDeclarations(availableTools);
+  const functionDeclarations = selectHermesLiveToolDeclarations(availableTools).map((tool) =>
+    conversationalDelegation && tool.name === "continue_hermes_conversation"
+      ? {
+        ...tool,
+        description: "Delegate one interactive conversational turn to Hermes. Use it for memory, contextual follow-ups, or careful reasoning that should finish in this conversation.",
+        behavior: Behavior.NON_BLOCKING,
+      }
+      : tool);
   return {
     responseModalities: [Modality.AUDIO],
     inputAudioTranscription: {},
@@ -173,6 +193,7 @@ export class GeminiLiveSession implements LiveModelSession {
     private readonly session: any,
     private readonly closeConfirmation: ProviderCloseConfirmation,
     private readonly closeTimeoutMs = DEFAULT_PROVIDER_CLOSE_TIMEOUT_MS,
+    private readonly conversationalDelegation = false,
   ) {}
 
   async sendRealtimeAudio(audio: LiveModelAudio): Promise<void> {
@@ -202,8 +223,14 @@ export class GeminiLiveSession implements LiveModelSession {
     return false;
   }
 
-  async sendToolResponse(call: LiveToolCall, response: Record<string, unknown>): Promise<void> {
-    await this.session.sendToolResponse(buildGeminiToolResponse(call, response));
+  async sendToolResponse(
+    call: LiveToolCall, response: Record<string, unknown>, options?: { silent: true },
+  ): Promise<void> {
+    let scheduling: FunctionResponseScheduling | undefined;
+    if (this.conversationalDelegation && call.name === "continue_hermes_conversation") {
+      scheduling = options?.silent ? FunctionResponseScheduling.SILENT : FunctionResponseScheduling.WHEN_IDLE;
+    }
+    await this.session.sendToolResponse(buildGeminiToolResponse(call, response, scheduling));
   }
 
   async sendTaskNotification(notification: LiveTaskNotification): Promise<void> {
@@ -303,17 +330,29 @@ export function buildGeminiTaskNotificationInput(
 export function buildGeminiToolResponse(
   call: LiveToolCall,
   response: Record<string, unknown>,
-): { functionResponses: Array<{ id: string; name: string; response: Record<string, unknown> }> } {
+  scheduling?: FunctionResponseScheduling,
+) {
   if (!call.id) {
     throw new Error(`Gemini Live function call ${call.name} did not include an id.`);
   }
-  return { functionResponses: [{ id: call.id, name: call.name, response }] };
+  return {
+    functionResponses: [{
+      id: call.id, name: call.name, response,
+      ...(scheduling ? { scheduling, willContinue: false } : {}),
+    }],
+  };
 }
 
-export function normalizeGeminiLiveMessage(message: unknown, captureAudioTranscripts = false): LiveModelEvent[] {
+export function normalizeGeminiLiveMessage(
+  message: unknown, captureAudioTranscripts = false, conversationalDelegation = false,
+): LiveModelEvent[] {
   const events: LiveModelEvent[] = [];
   const root = unwrapMessage(message);
   const serverContent = root?.serverContent ?? root?.server_content;
+  const activity = root?.voiceActivity?.voiceActivityType ?? root?.voice_activity?.voice_activity_type;
+  if (conversationalDelegation && activity === VoiceActivityType.ACTIVITY_START) {
+    events.push({ type: "conversation_input_started" });
+  }
 
   const inputTranscription = extractTranscription(serverContent, "inputTranscription", "input_transcription");
   const interimInputTranscription = extractTranscription(

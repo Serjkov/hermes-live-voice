@@ -44,6 +44,31 @@ it("captures only opted-in audio transcripts, including trailing deltas, and exc
   ]);
 });
 
+it("passes bounded new spoken context while keeping delegated speech in the full archive", () => {
+  const transcript = new VoiceTranscript(() => undefined, () => undefined);
+  const forward = createGeminiLiveEventForwarder((event) => transcript.accept(event), true);
+  for (let turn = 1; turn <= 8; turn += 1) {
+    forward({ serverContent: {
+      inputTranscription: { text: `Earlier question ${turn}`, finished: true },
+      outputTranscription: { text: `Earlier answer ${turn} ${"x".repeat(1_500)}`, finished: true },
+      turnComplete: true,
+    } });
+  }
+  forward({ serverContent: { inputTranscription: { text: "Current request", finished: true } } });
+  const first = transcript.prepareDelegation("Current request");
+  expect(first.context.length).toBeLessThanOrEqual(4_000);
+  expect(first.context).toContain('user: "Earlier question 8"');
+  expect(first.context).not.toMatch(/Earlier question 1|Current request/);
+  first.acknowledge();
+  transcript.markDelegatedReply();
+  forward({ serverContent: { outputTranscription: { text: "Actually spoken.", finished: true }, turnComplete: true } });
+
+  expect(transcript.prepareDelegation("Follow-up").context).toBe("");
+  expect(transcript.finish().map(({ content }) => content)).toEqual(expect.arrayContaining([
+    "Earlier question 1", "Current request", "Actually spoken.",
+  ]));
+});
+
 it("retains the exact checkpoint through a failed import and retries after restart", async () => {
   const directory = await mkdtemp(join(tmpdir(), "hermes-voice-history-"));
   directories.push(directory);

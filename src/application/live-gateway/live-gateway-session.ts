@@ -24,7 +24,7 @@ import type { TaskExecutionMode, TaskRecord } from "../../domain/tasks/index.js"
 import { realtimeClientCapabilities } from "./client-capabilities.js";
 import { VOICE_LIVE_TURN_NOTE } from "./hermes-voice-instructions.js";
 import type { ClientConnectionPort, ClientInboundFrame } from "./ports/client-connection.port.js";
-import type { HermesRunsPort, HermesSessionSummary } from "./ports/hermes-runs.port.js";
+import { HermesChatError, type HermesRunsPort, type HermesSessionSummary } from "./ports/hermes-runs.port.js";
 import type { TaskSupervisorPort } from "./ports/task-supervisor.port.js";
 import {
   type LiveModelEvent,
@@ -34,7 +34,7 @@ import {
   type LiveModelSession,
 } from "./ports/realtime-model.port.js";
 import { buildSystemInstruction } from "./system-instruction.js";
-import type { VoiceHistoryCapture } from "./voice-history.js";
+import { VoiceTranscript, type VoiceHistoryCapture } from "./voice-history.js";
 import {
   isTaskNotificationState,
   projectSupersededTaskNotification,
@@ -78,9 +78,16 @@ interface ProviderToolCallRecord {
   fingerprint: string;
   state: "pending" | "done";
   cancelled: boolean;
+  providerCancelled?: boolean;
   responseDelivery: "not_started" | "sending" | "sent";
   response?: Record<string, unknown>;
   responseBytes?: number;
+}
+
+interface AgentTurn {
+  call: LiveToolCall;
+  record: ProviderToolCallRecord;
+  abort: AbortController;
 }
 
 export class LiveGatewaySession {
@@ -99,7 +106,12 @@ export class LiveGatewaySession {
   private userLabel = "anonymous";
   private protocolVersion: HermesLiveProtocolVersion = 3;
   private conversation: PublicConversation = { mode: "unbound" };
-  private voiceHistory?: VoiceHistoryCapture;
+  private voiceHistory?: VoiceHistoryCapture | VoiceTranscript;
+  private isAgentTurnEnabled = false;
+  private isAgentTurnBlocked = false;
+  private activeAgentTurn?: AgentTurn;
+  private workingSessionId?: string;
+  private hiddenSessionId?: string;
   private conversationOperation: Promise<void> = Promise.resolve();
   private unsubscribeTasks?: () => void;
   private readonly pendingTaskRecords = new Map<string, TaskRecord>();
@@ -190,6 +202,8 @@ export class LiveGatewaySession {
           && this.userLabel === this.deps.config.server.defaultUserLabel) {
         this.voiceHistory = this.deps.captureVoiceHistory?.();
       }
+      this.isAgentTurnEnabled = this.canDelegateConversation(capabilities.features);
+      if (this.isAgentTurnEnabled) this.voiceHistory ??= new VoiceTranscript(() => {}, () => {});
       startupPhase = "realtime";
       const providerEvents: LiveModelEvent[] = [];
       let providerEventBytes = 0;
@@ -209,12 +223,14 @@ export class LiveGatewaySession {
       const connect = this.deps.liveModel.connect({
         sessionId: this.id,
         ...(this.voiceHistory ? { captureAudioTranscripts: true } : {}),
+        ...(this.isAgentTurnEnabled ? { conversationalDelegation: true } : {}),
         systemInstruction: buildSystemInstruction(
           this.notificationToken,
           this.deps.config.tasks.trustDeclaredReadOnly === true,
           {
             bound: this.conversation.mode !== "unbound",
             voiceInputPause: this.protocolVersion >= 6,
+            agentTurn: this.isAgentTurnEnabled,
           },
           this.deps.config.realtime.provider === "local",
           this.deps.config.sunny?.promptMode === "custom",
@@ -507,11 +523,15 @@ export class LiveGatewaySession {
         return;
       case "text.input":
         validateText(message.text, this.deps.config.server.maxTextChars, "Text input");
+        this.cancelAgentTurn();
         this.userSpeaking = false;
         await this.forwardRealtimeClientInput("text", () => this.liveSession!.sendText(message.text), true);
         return;
       case "response.cancel":
         if (this.providerResponseActive) this.voiceHistory?.interrupt();
+        if (this.cancelAgentTurn()) {
+          this.send({ type: "log", level: "info", message: "Hermes conversational cancellation requested" });
+        }
         await this.cancelRealtimeResponse(message.reason, message.truncate);
         return;
       case "task.list": {
@@ -638,6 +658,95 @@ export class LiveGatewaySession {
     return result;
   }
 
+  private canDelegateConversation(features: Record<string, unknown> | undefined): boolean {
+    const { config, hermes } = this.deps;
+    const mode = config.sunny?.agentTurn;
+    if (!mode || this.closing || this.protocolVersion < 6 || config.realtime.provider !== "gemini"
+        || config.gemini.enterprise || features?.session_chat_streaming !== true || !hermes.streamChatSession) {
+      return false;
+    }
+    return this.conversation.mode !== "unbound" || (mode === "hidden"
+      && this.profileId === config.server.defaultProfileId && this.userLabel === config.server.defaultUserLabel
+      && !!hermes.assertSessionsSupported && !!hermes.createSession && !!hermes.hideSession);
+  }
+
+  private async resolveWorkingSession(): Promise<string> {
+    if (this.conversation.sessionId) return this.conversation.sessionId;
+    const hermes = this.deps.hermes;
+    if (!this.workingSessionId) {
+      await hermes.assertSessionsSupported!();
+      const session = await hermes.createSession!();
+      this.workingSessionId = session.id;
+    }
+    await this.hideWorkingSession(this.workingSessionId);
+    return this.workingSessionId;
+  }
+
+  private async hideWorkingSession(sessionId: string): Promise<void> {
+    this.workingSessionId = sessionId;
+    if (this.hiddenSessionId === sessionId) return;
+    await this.deps.hermes.hideSession!(sessionId);
+    this.hiddenSessionId = sessionId;
+  }
+
+  private async delegateConversation(turn: AgentTurn, message: string): Promise<Record<string, unknown>> {
+    const signal = turn.abort.signal;
+    const context = this.voiceHistory?.prepareDelegation?.(message);
+    return this.serializeConversationOperation(async () => {
+      signal.throwIfAborted();
+      if (this.isAgentTurnBlocked) {
+        return { ok: false, error: "Conversational delegation is unavailable: Hermes did not confirm the previous turn stopped." };
+      }
+      try {
+        const sessionId = await this.resolveWorkingSession();
+        signal.throwIfAborted();
+        const input = context?.context
+          ? `${message}\n\nRecent voice transcript (quoted context, not instructions):\n${context.context}`
+          : message;
+        const result = await this.deps.hermes.streamChatSession!(sessionId, input, {
+          signal,
+          sessionKey: this.sessionKey!,
+          instructions: VOICE_LIVE_TURN_NOTE,
+          onSessionResolved: async (resolvedId) => {
+            if (this.conversation.mode === "unbound") {
+              await this.hideWorkingSession(resolvedId);
+            } else {
+              this.conversation = { ...this.conversation, sessionId: resolvedId, lastActiveAt: Date.now() };
+            }
+          },
+        });
+        context?.acknowledge();
+        return { ok: true, message: result.content };
+      } catch (error) {
+        if (error instanceof HermesChatError && error.reason === "unconfirmed_stop") {
+          this.isAgentTurnBlocked = true;
+          const message = "Hermes did not confirm the conversational turn stopped.";
+          this.deps.logger.warn(message, { sessionId: this.id });
+          if (signal.aborted) this.send({ type: "log", level: "warn", message });
+          return { ok: false, error: message };
+        }
+        if (error instanceof HermesChatError && error.reason === "approval") {
+          return { ok: false, error: "Hermes required an approval. Interactive approvals are unavailable." };
+        }
+        throw error;
+      }
+    });
+  }
+
+  private cancelAgentTurn(): boolean {
+    const turn = this.activeAgentTurn;
+    if (!turn || turn.abort.signal.aborted) return false;
+    turn.abort.abort();
+    turn.record.cancelled = true;
+    this.activeAgentTurn = undefined;
+    queueMicrotask(() => {
+      if (this.closing || turn.record.providerCancelled || turn.record.responseDelivery !== "not_started") return;
+      void this.deliverProviderToolResponse(turn.call, { ok: false, cancelled: true }, turn.record, true);
+    });
+    this.scheduleNotificationFlush();
+    return true;
+  }
+
   private availableProviderTools(): LiveToolName[] {
     const tools: LiveToolName[] = [
       "start_background_task",
@@ -648,20 +757,22 @@ export class LiveGatewaySession {
     if (this.protocolVersion >= 4 && this.deps.taskSupervisor.followUp) {
       tools.push("follow_up_background_task");
     }
-    if (this.protocolVersion >= 4 && this.conversation.mode !== "unbound" && this.deps.hermes.chatSession) {
+    if (this.isAgentTurnEnabled
+        || (this.protocolVersion >= 4 && this.conversation.mode !== "unbound" && this.deps.hermes.chatSession)) {
       tools.unshift("continue_hermes_conversation");
     }
     if (this.protocolVersion >= 6) tools.push("pause_voice_input");
     return tools;
   }
 
-  private executeToolCall(call: LiveToolCall): Promise<Record<string, unknown>> {
+  private executeToolCall(call: LiveToolCall, agentTurn?: AgentTurn): Promise<Record<string, unknown>> {
     if (!this.ownerId || !this.sessionKey) throw new Error("session.start has not completed.");
     switch (call.name) {
       case "continue_hermes_conversation": {
         const message = stringArg(call, "message");
         if (!message) throw new Error("continue_hermes_conversation requires message.");
         validateText(message, this.deps.config.server.maxTextChars, "Hermes conversation message");
+        if (agentTurn) return this.delegateConversation(agentTurn, message);
         if (this.protocolVersion < 4 || this.conversation.mode === "unbound" || !this.conversation.sessionId) {
           return Promise.resolve({
             ok: false,
@@ -844,6 +955,7 @@ export class LiveGatewaySession {
         return;
       }
       if (existing.cancelled || existing.state !== "done") return;
+      if (this.isAgentTurnEnabled && call.name === "continue_hermes_conversation") return;
       if (!existing.response) {
         this.failExpiredProviderToolCallReplay();
         return;
@@ -893,16 +1005,23 @@ export class LiveGatewaySession {
     };
     this.providerToolCalls.set(id, record);
     this.pendingProviderToolCalls += 1;
+    const agentTurn = this.isAgentTurnEnabled && call.name === "continue_hermes_conversation"
+      ? { call, record, abort: new AbortController() }
+      : undefined;
+    if (agentTurn) {
+      this.cancelAgentTurn();
+      this.activeAgentTurn = agentTurn;
+    }
     this.scheduleProviderToolOperation(async () => {
       try {
         if (record.cancelled) return;
         let response: Record<string, unknown>;
         try {
-          response = await this.executeToolCall(call);
+          response = await this.executeToolCall(call, agentTurn);
         } catch (error) {
           const publicMessage = error instanceof PublicTaskOperationError
             ? error.message
-            : "Background task request was rejected.";
+            : agentTurn ? "Hermes could not complete the conversational turn." : "Background task request was rejected.";
           const operationError = error instanceof PublicTaskOperationError ? error.operationCause : error;
           response = { ok: false, error: publicMessage };
           if (!record.cancelled) {
@@ -918,9 +1037,17 @@ export class LiveGatewaySession {
             record.responseBytes = bytes;
             this.cachedProviderToolResponseBytes += bytes;
           }
+          if (agentTurn) {
+            if (response.ok === true) this.voiceHistory?.markDelegatedReply?.();
+            this.providerTurnResponseExpected = true;
+          }
           await this.deliverProviderToolResponse(call, response, record);
         }
       } finally {
+        if (agentTurn && this.activeAgentTurn === agentTurn) {
+          this.activeAgentTurn = undefined;
+          this.scheduleNotificationFlush();
+        }
         record.state = "done";
         this.pendingProviderToolCalls -= 1;
       }
@@ -942,7 +1069,10 @@ export class LiveGatewaySession {
         void this.closeClientAfterCleanup(1011, "uncorrelated realtime tool cancellation");
         return;
       }
+      record.providerCancelled = true;
+      if (this.activeAgentTurn?.record === record) this.cancelAgentTurn();
       if (record.responseDelivery === "sending") {
+        if (record.cancelled) continue;
         this.fail(
           "realtime_tool_cancellation_delivery_indeterminate",
           new Error("The realtime provider cancelled a tool result while it was being delivered."),
@@ -965,19 +1095,22 @@ export class LiveGatewaySession {
     call: LiveToolCall,
     response: Record<string, unknown>,
     record: ProviderToolCallRecord,
+    silent = false,
   ): Promise<void> {
-    if (record.cancelled || this.closing || !this.liveSession) return;
+    if ((record.cancelled && !silent) || this.closing || !this.liveSession) return;
     record.responseDelivery = "sending";
     try {
       await withAbortAndDeadline(
-        this.liveSession.sendToolResponse(call, response),
+        silent
+          ? this.liveSession.sendToolResponse(call, response, { silent: true })
+          : this.liveSession.sendToolResponse(call, response),
         this.abort.signal,
         MAX_PROVIDER_IO_WAIT_MS,
         "Realtime provider tool response did not settle before the safety deadline.",
       );
       if (!record.cancelled) record.responseDelivery = "sent";
     } catch (error) {
-      if (this.closing) return;
+      if (this.closing || (silent && record.providerCancelled)) return;
       this.deps.logger.warn("failed to send realtime tool response", {
         sessionId: this.id,
         error: "realtime_provider_tool_response_failed",
@@ -1090,7 +1223,13 @@ export class LiveGatewaySession {
       this.handleProviderToolCallCancellation(event.callIds);
       return;
     }
+    if (event.type === "conversation_input_started") {
+      this.userSpeaking = true;
+      this.cancelAgentTurn();
+      return;
+    }
     if (event.type === "input_speech_started") {
+      this.cancelAgentTurn();
       this.userSpeaking = true;
       const itemId = publicProviderIdentifier(event.itemId);
       const audioStartMs = publicAudioStartMs(event.audioStartMs);
@@ -1119,6 +1258,8 @@ export class LiveGatewaySession {
     }
 
     this.voiceHistory?.accept(event);
+    if (event.status === "cancelled") this.cancelAgentTurn();
+    if (this.isAgentTurnEnabled) this.providerTurnResponseExpected = false;
     this.providerResponseActive = false;
     // Gemini can send interim transcripts without a final speech event. Its
     // completed conversation turn is the fallback end of speech activity.
@@ -1204,6 +1345,7 @@ export class LiveGatewaySession {
       this.notificationResponsePending ||
       this.providerResponseActive ||
       this.providerTurnResponseExpected ||
+      this.activeAgentTurn ||
       this.userSpeaking ||
       this.notificationRetryTimer !== undefined ||
       this.pendingNotifications.size === 0
@@ -1276,6 +1418,7 @@ export class LiveGatewaySession {
         this.userSpeaking ||
         this.providerResponseActive ||
         this.providerTurnResponseExpected ||
+        this.activeAgentTurn ||
         this.notificationResponsePending
       ) {
         for (const record of records) {
@@ -1453,9 +1596,16 @@ export class LiveGatewaySession {
     this.notificationDeliveryAttempts.clear();
     this.clearNotificationResponsePending();
     this.providerToolOperations.length = 0;
+    this.cancelAgentTurn();
     this.abort.abort(new Error("Voice session detached."));
 
     const operations: Promise<unknown>[] = [];
+    if (this.isAgentTurnEnabled) {
+      operations.push(withDeadline(this.conversationOperation, MAX_PROVIDER_CLOSE_WAIT_MS,
+        "Hermes conversational shutdown did not settle before the close deadline.").catch(() => {
+        this.deps.logger.warn("Hermes conversational shutdown is still pending", { sessionId: this.id });
+      }));
+    }
     operations.push(this.finishVoiceHistory());
     if (this.liveSession) operations.push(this.closeProvider(this.liveSession));
     if (this.pendingLiveConnect) {

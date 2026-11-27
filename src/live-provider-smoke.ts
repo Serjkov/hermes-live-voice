@@ -271,6 +271,8 @@ function summarizeLiveEvent(event: LiveModelEvent): Record<string, unknown> {
       return { type: "tool_call" };
     case "tool_call_cancelled":
       return { type: "tool_call_cancelled", callCount: event.callIds.length };
+    case "conversation_input_started":
+      return { type: event.type };
     case "input_speech_started":
       return { type: "input_speech_started", provider: event.provider };
     case "input_speech_stopped":

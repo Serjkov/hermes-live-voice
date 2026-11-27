@@ -74,6 +74,30 @@ describe("Gemini Live adapter helpers", () => {
     expect(buildGeminiLiveConnectConfig("test instruction", [])).not.toHaveProperty("tools");
   });
 
+  it("sends one final Gemini tool response or silently closes a cancelled interactive call", async () => {
+    const sendToolResponse = vi.fn();
+    const connect = vi.fn().mockResolvedValue({ sendToolResponse });
+    const adapter = new GeminiLiveAdapter(testGeminiConfig());
+    vi.spyOn(adapter as any, "createClient").mockReturnValue({ live: { connect } });
+    const live = await adapter.connect({
+      ...testConnectParams(),
+      conversationalDelegation: true,
+      availableTools: ["continue_hermes_conversation", "start_background_task"],
+    });
+    const declarations = connect.mock.calls[0][0].config.tools[0].functionDeclarations;
+    expect(declarations[0]).toMatchObject({ name: "continue_hermes_conversation", behavior: "NON_BLOCKING" });
+    expect(declarations[1]).not.toHaveProperty("behavior");
+    const call = { id: "live_call", name: "continue_hermes_conversation", args: {} };
+    await live.sendToolResponse(call, { ok: true, message: "Final answer" });
+    await live.sendToolResponse({ ...call, id: "cancelled_call" }, { ok: false, cancelled: true }, { silent: true });
+    expect(sendToolResponse.mock.calls.map(([payload]) => payload.functionResponses)).toEqual([
+      [{ id: "live_call", name: call.name, response: { ok: true, message: "Final answer" }, scheduling: "WHEN_IDLE", willContinue: false }],
+      [{ id: "cancelled_call", name: call.name, response: { ok: false, cancelled: true }, scheduling: "SILENT", willContinue: false }],
+    ]);
+    expect(normalizeGeminiLiveMessage({ voiceActivity: { voiceActivityType: "ACTIVITY_START" } }, true, true))
+      .toEqual([{ type: "conversation_input_started" }]);
+  });
+
   it("pins official Gemini endpoints and ignores ambient SDK endpoint overrides", () => {
     const names = [
       "GOOGLE_GEMINI_BASE_URL",

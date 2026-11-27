@@ -168,6 +168,7 @@ or passed as environment variables. Existing environment variables take preceden
 | Setting | Default | Purpose |
 | --- | --- | --- |
 | `SUNNY_PROMPT_MODE` | `original` | Set to `custom` to enable Sunny routing and optional Gemini prompt customization. |
+| `SUNNY_AGENT_TURN` | `off` | Opt into one cancellable interactive Hermes answer at a time: `bound` for selected chats only, or `hidden` to also allow a separate working chat for unbound calls. |
 | `SUNNY_PROMPT_FILE` | unset | Optional UTF-8 instruction file appended to Gemini's system instruction in `custom` mode. A configured but unreadable file fails the voice session. |
 | `SUNNY_GEMINI_VOICE` | unset | Optional Gemini voice name, independent of the prompt mode. |
 
@@ -200,6 +201,42 @@ voice setting apply only to Gemini. Set `SUNNY_PROMPT_MODE` to `original` to
 restore the original routing without changing the voice. Restart the gateway
 service after changing configuration. The prompt file is read when each Gemini
 session connects. These are model instructions, not guarantees of model behavior.
+
+#### Pilot interactive Hermes turns
+
+The pilot needs protocol v6, Gemini Developer API with non-blocking Live
+function support, and Hermes HTTP session-chat SSE and run-stop support. The
+Sunny research used `gemini-3.8-live` and
+Hermes 0.22.5. With the pilot enabled, Gemini handles simple conversation directly,
+delegates context-dependent interactive requests to Hermes, and still uses
+background tasks for independent work or actions. Hermes returns one final answer;
+there is no partial speech. A client `response.cancel`, provider-reported
+interruption, new delegated turn, or disconnect stops the interactive run
+without stopping background tasks. Automatic Gemini speech detection does not
+always report a barge-in. If Hermes does not confirm cessation, further
+interactive turns on that voice connection are blocked.
+
+Use `bound` to write to an ordinary selected chat. Keep the pilot off for Hermes'
+canonical Bot Chat: when its live owner takes over an HTTP turn, that stream
+does not expose a stoppable API run. Opt into `hidden` only if retaining a
+second physical session per unbound call is acceptable. It is created at the
+first delegation for the configured default identity, hidden before sending
+content, and retained in Hermes after disconnect. If separate voice-history
+import is enabled, that archive continues to contain only transcribed speech;
+the working chat contains the delegated request, a bounded window of recent
+transcript as quoted context when available, and Hermes' own answer. No extra
+model assembles the context. Hermes' native `prompt.submit` supports
+`surface: "voice-live"` and `voice_context` in gateway RPC; its HTTP session-chat
+endpoint lacks that sidecar. The pilot uses the existing authenticated HTTP API
+and the same per-request voice instructions as saved chats.
+
+`hidden` controls ordinary session listing; it is not an access, search, memory,
+or retention policy. In the tested Hermes revision, session-search discovery
+filters by source, so content from an HTTP-created hidden working chat can still
+be found. Its turns also use Hermes' normal configured memory provider and may
+affect later recall. Use `SUNNY_AGENT_TURN=off` and reconnect after restarting
+the gateway to restore previous routing. Previously saved Hermes sessions are
+not deleted by Live Voice.
 
 #### Manage Sunny from Dashboard
 
