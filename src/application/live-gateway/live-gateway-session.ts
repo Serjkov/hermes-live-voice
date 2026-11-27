@@ -20,7 +20,7 @@ import {
   isHermesLiveProtocolVersion,
   type HermesLiveProtocolVersion,
 } from "../../domain/protocol/version.js";
-import type { TaskExecutionMode, TaskRecord } from "../../domain/tasks/index.js";
+import { TaskVoiceDeliverySchema, type TaskExecutionMode, type TaskRecord, type TaskVoiceDelivery } from "../../domain/tasks/index.js";
 import { realtimeClientCapabilities } from "./client-capabilities.js";
 import { VOICE_LIVE_TURN_NOTE } from "./hermes-voice-instructions.js";
 import type { ClientConnectionPort, ClientInboundFrame } from "./ports/client-connection.port.js";
@@ -52,6 +52,8 @@ const MAX_PROVIDER_CANCEL_WAIT_MS = 1_000;
 const MAX_PROVIDER_NOTIFICATION_RESPONSE_WAIT_MS = 30_000;
 const MAX_NOTIFICATION_DELIVERY_ATTEMPTS = 3;
 const NOTIFICATION_RETRY_BASE_MS = 250;
+const GEMINI_NOTIFICATION_QUIET_MS = 900;
+const MAX_CONFIRMATION_CHARS = 240;
 const MAX_PENDING_CLIENT_MESSAGES = 256;
 const MAX_PENDING_CLIENT_BYTES = 8 * 1024 * 1024;
 const MAX_CLIENT_MESSAGE_ERRORS = 16;
@@ -121,6 +123,9 @@ export class LiveGatewaySession {
   private notificationFlushRunning = false;
   private notificationRetryTimer?: ReturnType<typeof setTimeout>;
   private notificationResponsePending = false;
+  private pendingResultOffer?: string;
+  private offeredResultTaskId?: string;
+  private notificationQuietUntil = 0;
   private notificationResponseTimer?: ReturnType<typeof setTimeout>;
   private providerResponseActive = false;
   private providerTurnResponseExpected = false;
@@ -231,6 +236,7 @@ export class LiveGatewaySession {
             bound: this.conversation.mode !== "unbound",
             voiceInputPause: this.protocolVersion >= 6,
             agentTurn: this.isAgentTurnEnabled,
+            backgroundSpeech: this.hasBackgroundSpeech(),
           },
           this.deps.config.realtime.provider === "local",
           this.deps.config.sunny?.promptMode === "custom",
@@ -383,7 +389,7 @@ export class LiveGatewaySession {
         // Client inbox delivery and provider speech have independent durable
         // state. Re-project every unread item on reconnect, but never enqueue
         // one that has already been announced for speech again.
-        if (record.notification.announcedAt === undefined) {
+        if (record.voiceDelivery !== "silent" && record.notification.announcedAt === undefined) {
           this.pendingNotifications.set(record.taskId, structuredClone(record));
         }
       }
@@ -531,6 +537,12 @@ export class LiveGatewaySession {
         if (this.providerResponseActive) this.voiceHistory?.interrupt();
         if (this.cancelAgentTurn()) {
           this.send({ type: "log", level: "info", message: "Hermes conversational cancellation requested" });
+        }
+        if (this.hasBackgroundSpeech()) {
+          this.deferBackgroundSpeech();
+          this.clearNotificationResponsePending();
+          this.providerTurnResponseExpected = false;
+          this.scheduleNotificationFlush();
         }
         await this.cancelRealtimeResponse(message.reason, message.truncate);
         return;
@@ -692,6 +704,7 @@ export class LiveGatewaySession {
   private async delegateConversation(turn: AgentTurn, message: string): Promise<Record<string, unknown>> {
     const signal = turn.abort.signal;
     const context = this.voiceHistory?.prepareDelegation?.(message);
+    this.voiceHistory?.markDelegatedReply?.();
     return this.serializeConversationOperation(async () => {
       signal.throwIfAborted();
       if (this.isAgentTurnBlocked) {
@@ -818,6 +831,7 @@ export class LiveGatewaySession {
           ? resourceKeysArg(call)
           : undefined;
         const input = recentContext ? `${message}\n\nRecent voice context:\n${recentContext}` : message;
+        const voiceDelivery = this.readVoiceDelivery(call);
         return this.runTaskOperation(() => this.deps.taskSupervisor.submit({
           ownerIdentity: this.sessionKey!,
           sessionKey: this.sessionKey!,
@@ -825,9 +839,12 @@ export class LiveGatewaySession {
           ...(title ? { title } : {}),
           executionMode,
           ...(resourceKeys ? { resourceKeys } : {}),
+          ...(voiceDelivery ? { voiceDelivery } : {}),
           ...(this.conversation.sessionId ? { originConversationId: this.conversation.sessionId } : {}),
         }), "Background task could not be accepted safely.").then((task) => ({
-          spoken_response: "I've started that in the background. You can keep talking.",
+          spoken_response: this.hasBackgroundSpeech()
+            ? "I'll work on that in the background. You can keep talking."
+            : "I've started that in the background. You can keep talking.",
           ok: true,
           task_id: task.taskId,
           status: task.status,
@@ -863,17 +880,8 @@ export class LiveGatewaySession {
           };
         });
       }
-      case "get_background_task": {
-        const taskId = stringArg(call, "task_id");
-        if (!taskId) throw new Error("get_background_task requires task_id.");
-        const includeOutput = booleanArg(call, "include_output", false);
-        return this.runTaskOperation(
-          () => this.deps.taskSupervisor.get(this.ownerId!, taskId),
-          "Unable to read that background task.",
-        ).then((task) => task
-          ? { ok: true, task: projectTaskSnapshot(task, { includeOutput }) }
-          : { ok: false, task_id: taskId, error: "Task not found." });
-      }
+      case "get_background_task":
+        return this.readBackgroundTask(call);
       case "follow_up_background_task": {
         const taskId = stringArg(call, "task_id");
         const message = stringArg(call, "message");
@@ -884,6 +892,7 @@ export class LiveGatewaySession {
         if (this.protocolVersion < 4 || !this.deps.taskSupervisor.followUp) {
           return Promise.resolve({ ok: false, error: "Task follow-ups require Hermes Live protocol v4." });
         }
+        const voiceDelivery = this.readVoiceDelivery(call);
         return this.runTaskOperation(() => this.deps.taskSupervisor.followUp!({
           ownerIdentity: this.sessionKey!,
           ownerId: this.ownerId!,
@@ -891,9 +900,12 @@ export class LiveGatewaySession {
           parentTaskId: taskId,
           input: message,
           ...(title ? { title } : {}),
+          ...(voiceDelivery ? { voiceDelivery } : {}),
           ...(this.conversation.sessionId ? { originConversationId: this.conversation.sessionId } : {}),
         }), "Unable to start that task follow-up.").then((task) => ({
-          spoken_response: "I've started that follow-up in the background.",
+          spoken_response: this.hasBackgroundSpeech()
+            ? "I'll work on that follow-up in the background."
+            : "I've started that follow-up in the background.",
           ok: true,
           task_id: task.taskId,
           parent_task_id: task.parentTaskId,
@@ -935,6 +947,41 @@ export class LiveGatewaySession {
     }
   }
 
+  private hasBackgroundSpeech(): boolean {
+    return this.deps.config.realtime.provider === "gemini";
+  }
+
+  private readVoiceDelivery(call: LiveToolCall): TaskVoiceDelivery | undefined {
+    const value = call.args.voice_delivery;
+    return this.hasBackgroundSpeech() && value !== undefined ? TaskVoiceDeliverySchema.parse(value) : undefined;
+  }
+
+  private async readBackgroundTask(call: LiveToolCall): Promise<Record<string, unknown>> {
+    let taskId = stringArg(call, "task_id");
+    let includeOutput = booleanArg(call, "include_output", false);
+    const action = call.args.offer_action;
+    if (action !== undefined) {
+      if (!this.hasBackgroundSpeech() || call.args.task_id !== undefined || (action !== "read" && action !== "later")) {
+        return { ok: false, error: "Choose either an exact task ID or a reply to the result offer." };
+      }
+      if (!this.offeredResultTaskId) {
+        return { ok: false, error: "No exact result offer is active. Ask which background task the user means." };
+      }
+      taskId = this.offeredResultTaskId;
+      this.offeredResultTaskId = undefined;
+      if (action === "later") return { ok: true, spoken_response: "Okay, you can ask for it later." };
+      includeOutput = true;
+    }
+    if (!taskId) throw new Error("get_background_task requires task_id or offer_action.");
+    const task = await this.runTaskOperation(
+      () => this.deps.taskSupervisor.get(this.ownerId!, taskId),
+      "Unable to read that background task.",
+    );
+    if (!task) return { ok: false, task_id: taskId, error: "Task not found. Ask which background task the user means." };
+    if (this.offeredResultTaskId === taskId && includeOutput) this.offeredResultTaskId = undefined;
+    return { ok: true, task: projectTaskSnapshot(task, { includeOutput }) };
+  }
+
   private enqueueProviderToolCall(call: LiveToolCall): void {
     let id: string;
     let fingerprint: string;
@@ -956,6 +1003,7 @@ export class LiveGatewaySession {
       }
       if (existing.cancelled || existing.state !== "done") return;
       if (this.isAgentTurnEnabled && call.name === "continue_hermes_conversation") return;
+      if (this.hasBackgroundSpeech() && call.name === "get_background_task" && call.args.offer_action !== undefined) return;
       if (!existing.response) {
         this.failExpiredProviderToolCallReplay();
         return;
@@ -1050,6 +1098,7 @@ export class LiveGatewaySession {
         }
         record.state = "done";
         this.pendingProviderToolCalls -= 1;
+        if (this.hasBackgroundSpeech()) this.scheduleNotificationFlush();
       }
     });
   }
@@ -1200,6 +1249,11 @@ export class LiveGatewaySession {
       }
       this.voiceHistory?.accept(event);
       if ((event.speaker ?? "assistant") === "user") {
+        if (this.hasBackgroundSpeech()) {
+          this.deferBackgroundSpeech();
+          this.clearNotificationResponsePending();
+          this.providerTurnResponseExpected = true;
+        }
         if (event.final) {
           this.userSpeaking = false;
           this.scheduleNotificationFlush();
@@ -1224,6 +1278,8 @@ export class LiveGatewaySession {
       return;
     }
     if (event.type === "conversation_input_started") {
+      this.deferBackgroundSpeech();
+      this.clearNotificationResponsePending();
       this.userSpeaking = true;
       this.cancelAgentTurn();
       return;
@@ -1259,12 +1315,16 @@ export class LiveGatewaySession {
 
     this.voiceHistory?.accept(event);
     if (event.status === "cancelled") this.cancelAgentTurn();
-    if (this.isAgentTurnEnabled) this.providerTurnResponseExpected = false;
+    if (this.hasBackgroundSpeech()) this.providerTurnResponseExpected = false;
+    const wasResponseActive = this.providerResponseActive;
     this.providerResponseActive = false;
     // Gemini can send interim transcripts without a final speech event. Its
     // completed conversation turn is the fallback end of speech activity.
     if (this.deps.config.realtime.provider === "gemini" && event.scope !== "task_notification") this.userSpeaking = false;
-    if (event.scope !== "conversation") this.clearNotificationResponsePending();
+    if (event.scope !== "conversation") {
+      this.clearNotificationResponsePending(wasResponseActive && event.status === "completed");
+    }
+    if (this.hasBackgroundSpeech()) this.deferBackgroundSpeech();
     const responseId = publicProviderIdentifier(event.responseId);
     if (event.status === "failed") {
       this.send({
@@ -1328,7 +1388,7 @@ export class LiveGatewaySession {
         notification,
       });
     }
-    if (record.notification.unread && record.notification.announcedAt === undefined && notification) {
+    if (record.voiceDelivery !== "silent" && record.notification.unread && record.notification.announcedAt === undefined && notification) {
       this.pendingNotifications.set(record.taskId, structuredClone(record));
     } else {
       this.pendingNotifications.delete(record.taskId);
@@ -1342,14 +1402,15 @@ export class LiveGatewaySession {
       this.closing ||
       !this.readySent ||
       this.notificationFlushRunning ||
-      this.notificationResponsePending ||
-      this.providerResponseActive ||
-      this.providerTurnResponseExpected ||
-      this.activeAgentTurn ||
-      this.userSpeaking ||
+      this.isVoiceBusyForNotification() ||
       this.notificationRetryTimer !== undefined ||
       this.pendingNotifications.size === 0
     ) {
+      return;
+    }
+    const quietMs = this.notificationQuietUntil - Date.now();
+    if (quietMs > 0) {
+      this.scheduleNotificationRetry(quietMs);
       return;
     }
     queueMicrotask(() => {
@@ -1361,10 +1422,8 @@ export class LiveGatewaySession {
     if (
       this.closing ||
       this.notificationFlushRunning ||
-      this.notificationResponsePending ||
-      this.providerResponseActive ||
-      this.providerTurnResponseExpected ||
-      this.userSpeaking ||
+      this.isVoiceBusyForNotification() ||
+      this.notificationQuietUntil > Date.now() ||
       !this.liveSession?.sendTaskNotification ||
       !this.ownerId
     ) {
@@ -1372,10 +1431,11 @@ export class LiveGatewaySession {
     }
     const candidates = [...this.pendingNotifications.values()];
     if (candidates.length === 0) return;
+    const single = this.hasBackgroundSpeech() && candidates.find(needsIndividualNotice);
     this.notificationFlushRunning = true;
     const records: TaskRecord[] = [];
     try {
-      for (const candidate of candidates) {
+      for (const candidate of single ? [single] : candidates) {
         try {
           const claim = await this.deps.taskSupervisor.claimNotificationAnnouncement(
             this.ownerId,
@@ -1415,11 +1475,8 @@ export class LiveGatewaySession {
       // retried when the conversation becomes idle.
       if (
         this.closing ||
-        this.userSpeaking ||
-        this.providerResponseActive ||
-        this.providerTurnResponseExpected ||
-        this.activeAgentTurn ||
-        this.notificationResponsePending
+        this.isVoiceBusyForNotification() ||
+        this.notificationQuietUntil > Date.now()
       ) {
         for (const record of records) {
           if (this.claimedNotifications.has(record.taskId)) this.releaseNotificationClaim(record.taskId);
@@ -1430,8 +1487,12 @@ export class LiveGatewaySession {
 
       this.notificationResponsePending = true;
       this.voiceHistory?.suppressNotification();
-      const announcement = notificationDigest(records);
-      const context = `[HERMES_LIVE_TASK_EVENT_V1:${this.notificationToken}] ${JSON.stringify({ announcement })}`;
+      const { offerTaskId, ...notice } = this.hasBackgroundSpeech()
+        ? buildGeminiTaskNotice(records, this.offeredResultTaskId !== undefined)
+        : { announcement: notificationDigest(records) };
+      this.pendingResultOffer = offerTaskId;
+      const { announcement } = notice;
+      const context = `[HERMES_LIVE_TASK_EVENT_V1:${this.notificationToken}] ${JSON.stringify(notice)}`;
       await withAbortAndDeadline(
         this.liveSession.sendTaskNotification({ context, announcement }),
         this.abort.signal,
@@ -1468,7 +1529,7 @@ export class LiveGatewaySession {
       // no stale watchdog should be armed.
       if (this.notificationResponsePending) this.armNotificationResponseWatchdog();
     } catch (error) {
-      this.notificationResponsePending = false;
+      this.clearNotificationResponsePending();
       for (const record of records) {
         if (!this.claimedNotifications.has(record.taskId)) continue;
         this.releaseNotificationClaim(record.taskId);
@@ -1482,7 +1543,17 @@ export class LiveGatewaySession {
       }
     } finally {
       this.notificationFlushRunning = false;
+      this.scheduleNotificationFlush();
     }
+  }
+
+  private isVoiceBusyForNotification(): boolean {
+    return this.notificationResponsePending ||
+      this.providerResponseActive ||
+      this.providerTurnResponseExpected ||
+      this.activeAgentTurn !== undefined ||
+      this.userSpeaking ||
+      (this.hasBackgroundSpeech() && this.pendingProviderToolCalls > 0);
   }
 
   private releaseNotificationClaim(taskId: string): void {
@@ -1723,13 +1794,19 @@ export class LiveGatewaySession {
     if (this.notificationResponseTimer) clearTimeout(this.notificationResponseTimer);
     this.notificationResponseTimer = setTimeout(() => {
       this.notificationResponseTimer = undefined;
-      this.notificationResponsePending = false;
+      this.clearNotificationResponsePending();
       this.scheduleNotificationFlush();
     }, MAX_PROVIDER_NOTIFICATION_RESPONSE_WAIT_MS);
     this.notificationResponseTimer.unref?.();
   }
 
-  private clearNotificationResponsePending(): void {
+  private deferBackgroundSpeech(): void {
+    this.notificationQuietUntil = Date.now() + GEMINI_NOTIFICATION_QUIET_MS;
+  }
+
+  private clearNotificationResponsePending(isSpoken = false): void {
+    if (isSpoken && this.notificationResponsePending) this.offeredResultTaskId = this.pendingResultOffer;
+    this.pendingResultOffer = undefined;
     this.notificationResponsePending = false;
     if (this.notificationResponseTimer) {
       clearTimeout(this.notificationResponseTimer);
@@ -1829,6 +1906,40 @@ function notificationDigest(records: TaskRecord[]): string {
     return `${records.length} background tasks are finished. Their results are ready in the task inbox.`;
   }
   return `${records.length} background tasks have updates: ${completed} finished and ${attention} need attention. Open the task inbox for details.`;
+}
+
+function needsIndividualNotice(record: TaskRecord): boolean {
+  if (record.status !== "completed" || !record.output?.trim()) return false;
+  return record.voiceDelivery === "automatic" || isShortConfirmation(record);
+}
+
+function isShortConfirmation(record: TaskRecord): boolean {
+  return record.voiceDelivery === "confirmation"
+    && !record.outputTruncated
+    && (record.output?.trim().length ?? 0) <= MAX_CONFIRMATION_CHARS;
+}
+
+function buildGeminiTaskNotice(
+  records: TaskRecord[], hasOutstandingOffer: boolean,
+): { announcement: string; offerTaskId?: string; read_task_id?: string } {
+  if (records.length !== 1) return { announcement: notificationDigest(records) };
+  const [task] = records;
+  switch (task.status) {
+    case "completed":
+      if (!task.output?.trim()) return { announcement: "The background task is finished." };
+      if (needsIndividualNotice(task)) {
+        return { announcement: "The background task is finished.", read_task_id: task.taskId };
+      }
+      return hasOutstandingOffer
+        ? { announcement: "Another background result is ready. Ask for the one you want to hear." }
+        : { announcement: "The background result is ready. Would you like to hear it?", offerTaskId: task.taskId };
+    case "failed":
+      return { announcement: "The background task failed." };
+    case "cancelled":
+      return { announcement: "The background task was cancelled." };
+    default:
+      return { announcement: "The outcome of the background task could not be confirmed." };
+  }
 }
 
 function validateAudioFrame(data: string, mimeType: string, maxBytes: number): void {

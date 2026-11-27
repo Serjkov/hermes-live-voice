@@ -8,6 +8,7 @@ import {
   type AppConfig,
 } from "../../../config.js";
 import { selectHermesLiveToolDeclarations } from "../../../application/live-gateway/tool-definitions.js";
+import { describeGeminiVoiceGrammar } from "./gemini-voice-instruction.js";
 import {
   requireLiveTaskNotification,
   type LiveModelAdapter,
@@ -53,13 +54,13 @@ export class GeminiLiveAdapter implements LiveModelAdapter {
     }
     const ai = this.createClient();
     const forwardMessage = createGeminiLiveEventForwarder(
-      params.callbacks.onEvent, params.captureAudioTranscripts, params.conversationalDelegation,
+      params.callbacks.onEvent, params.captureAudioTranscripts, true,
     );
     const closeConfirmation = createCloseConfirmation();
     const session: any = await (ai as any).live.connect({
       model: this.config.model,
       config: buildGeminiLiveConnectConfig(
-        buildGeminiSystemInstruction(params.systemInstruction, extraInstruction, params.conversationalDelegation),
+        buildGeminiSystemInstruction(params.systemInstruction, extraInstruction),
         params.availableTools,
         this.sunny?.geminiVoice,
         params.conversationalDelegation,
@@ -137,19 +138,17 @@ function assertSafeGeminiEndpointConfig(config: AppConfig["gemini"]): void {
   }
 }
 
-function buildGeminiSystemInstruction(gateway: string, custom: string, conversationalDelegation?: boolean): string {
+function buildGeminiSystemInstruction(gateway: string, custom: string): string {
   if (!custom) return gateway;
-  return conversationalDelegation
-    ? `${custom}\n\nFollow the gateway routing and safety rules below if they conflict with the instructions above.\n${gateway}`
-    : `${gateway}\n${custom}`;
+  return `${custom}\n\nFollow the gateway routing, speech, and safety rules below if they conflict with the instructions above.\n${gateway}`;
 }
 
 export function createGeminiLiveEventForwarder(
-  onEvent: (event: LiveModelEvent) => void, captureAudioTranscripts = false, conversationalDelegation = false,
+  onEvent: (event: LiveModelEvent) => void, captureAudioTranscripts = false, observeInputActivity = false,
 ) {
   let responseActive = false;
   return (message: unknown): void => {
-    for (const event of normalizeGeminiLiveMessage(message, captureAudioTranscripts, conversationalDelegation)) {
+    for (const event of normalizeGeminiLiveMessage(message, captureAudioTranscripts, observeInputActivity)) {
       const startsAssistantResponse = event.type === "audio" ||
         (event.type === "text" && (event.speaker ?? "assistant") === "assistant");
       if (startsAssistantResponse && !responseActive) {
@@ -168,11 +167,10 @@ export function buildGeminiLiveConnectConfig(
   voice?: string,
   conversationalDelegation = false,
 ) {
-  const functionDeclarations = selectHermesLiveToolDeclarations(availableTools).map((tool) =>
+  const functionDeclarations = selectHermesLiveToolDeclarations(availableTools, conversationalDelegation).map((tool) =>
     conversationalDelegation && tool.name === "continue_hermes_conversation"
       ? {
         ...tool,
-        description: "Delegate one interactive conversational turn to Hermes. Use it for memory, contextual follow-ups, or careful reasoning that should finish in this conversation.",
         behavior: Behavior.NON_BLOCKING,
       }
       : tool);
@@ -180,7 +178,7 @@ export function buildGeminiLiveConnectConfig(
     responseModalities: [Modality.AUDIO],
     inputAudioTranscription: {},
     outputAudioTranscription: {},
-    systemInstruction,
+    systemInstruction: `${systemInstruction}\n${describeGeminiVoiceGrammar(voice)}`,
     ...(voice ? { speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: voice } } } } : {}),
     ...(functionDeclarations.length > 0 ? { tools: [{ functionDeclarations }] } : {}),
   };
@@ -344,13 +342,13 @@ export function buildGeminiToolResponse(
 }
 
 export function normalizeGeminiLiveMessage(
-  message: unknown, captureAudioTranscripts = false, conversationalDelegation = false,
+  message: unknown, captureAudioTranscripts = false, observeInputActivity = false,
 ): LiveModelEvent[] {
   const events: LiveModelEvent[] = [];
   const root = unwrapMessage(message);
   const serverContent = root?.serverContent ?? root?.server_content;
   const activity = root?.voiceActivity?.voiceActivityType ?? root?.voice_activity?.voice_activity_type;
-  if (conversationalDelegation && activity === VoiceActivityType.ACTIVITY_START) {
+  if (observeInputActivity && activity === VoiceActivityType.ACTIVITY_START) {
     events.push({ type: "conversation_input_started" });
   }
 

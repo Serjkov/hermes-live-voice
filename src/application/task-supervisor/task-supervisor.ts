@@ -227,6 +227,7 @@ export class TaskSupervisor implements TaskSupervisorPort {
         executionMode: this.trustDeclaredReadOnly ? input.executionMode : "exclusive",
         resourceKeys: this.trustDeclaredReadOnly ? input.resourceKeys : undefined,
         originConversationId: input.originConversationId,
+        voiceDelivery: input.voiceDelivery,
         now: this.nextCreationTimestamp(),
       });
       if (created.ownerId !== ownerId) throw new Error("Task owner registration mismatch.");
@@ -259,6 +260,7 @@ export class TaskSupervisor implements TaskSupervisorPort {
         parentTaskId: parent.taskId,
         rootTaskId: parent.rootTaskId ?? parent.taskId,
         originConversationId: input.originConversationId,
+        voiceDelivery: input.voiceDelivery,
         executionMode: "exclusive",
         now: this.nextCreationTimestamp(),
       });

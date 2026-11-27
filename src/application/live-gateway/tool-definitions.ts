@@ -145,6 +145,12 @@ export const OPENAI_HERMES_LIVE_TOOLS = HERMES_LIVE_TOOL_DEFINITIONS.map((tool) 
   parameters: tool.parametersJsonSchema,
 }));
 
+const VOICE_DELIVERY_PARAMETER = {
+  type: "string",
+  enum: ["offer", "confirmation", "automatic", "silent"],
+  description: "Spoken completion preference: offer for substantive results (default), confirmation for simple actions, automatic or silent only at the user's explicit request.",
+};
+
 const COMPACT_TOOL_DESCRIPTIONS: Record<LiveToolName, string> = {
   continue_hermes_conversation: "Continue the selected saved Hermes chat for one short turn.",
   start_background_task: "Start durable Hermes work while the user keeps talking or disconnects.",
@@ -155,10 +161,52 @@ const COMPACT_TOOL_DESCRIPTIONS: Record<LiveToolName, string> = {
   pause_voice_input: "Pause microphone input without stopping tasks or disconnecting.",
 };
 
-export function selectHermesLiveToolDeclarations(names?: readonly LiveToolName[]) {
-  if (names === undefined) return HERMES_LIVE_TOOL_DECLARATIONS;
-  const allowed = new Set(names);
-  return HERMES_LIVE_TOOL_DECLARATIONS.filter((tool) => allowed.has(tool.name));
+export function selectHermesLiveToolDeclarations(names?: readonly LiveToolName[], conversationalDelegation = false) {
+  return HERMES_LIVE_TOOL_DECLARATIONS.filter((tool) => names === undefined || names.includes(tool.name)).map((tool) => {
+    if (tool.name === "continue_hermes_conversation" && conversationalDelegation) {
+      return {
+        ...tool,
+        description: "Ask Hermes for one interactive answer in the current conversation, including memory, history, careful reasoning, reliable verification, current information, tool-assisted research, diagnostics, and follow-ups. Briefly acknowledge the specific request once before waiting, then automatically convey only the final answer.",
+        parametersJsonSchema: {
+          ...tool.parametersJsonSchema,
+          properties: {
+            message: { type: "string", description: "The complete current request, without repeating conversation history." },
+          },
+        },
+      };
+    }
+    if (tool.name === "get_background_task") {
+      return {
+        ...tool,
+        description: "Read one exact task by ID, or accept or decline the gateway's outstanding spoken result offer.",
+        parametersJsonSchema: {
+          ...tool.parametersJsonSchema,
+          required: [],
+          properties: {
+            ...tool.parametersJsonSchema.properties,
+            offer_action: {
+              type: "string",
+              enum: ["read", "later"],
+              description: "For a clear reply to the outstanding result offer only. Do not supply task_id together with this parameter.",
+            },
+          },
+        },
+      };
+    }
+    if (tool.name === "start_background_task" || tool.name === "follow_up_background_task") {
+      return {
+        ...tool,
+        description: conversationalDelegation && tool.name === "start_background_task"
+          ? "Start durable work explicitly requested in the background, an independent assignment, or a substantial standalone deliverable that does not require continuous conversation. Tools, current information, complexity, and duration alone do not justify this route. Returns quickly; the work continues while the user keeps talking or disconnects."
+          : tool.description,
+        parametersJsonSchema: {
+          ...tool.parametersJsonSchema,
+          properties: { ...tool.parametersJsonSchema.properties, voice_delivery: VOICE_DELIVERY_PARAMETER },
+        },
+      };
+    }
+    return tool;
+  });
 }
 
 export function selectOpenAIHermesLiveTools(names?: readonly LiveToolName[]) {

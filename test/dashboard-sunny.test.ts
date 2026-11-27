@@ -99,8 +99,8 @@ describe("Sunny Dashboard settings", () => {
   });
 
   it.each([
-    [false, "1a32c370990ff3e71015b7e2dbd029c013d9db0fdbeda0e82f7d1de96c330026"],
-    [true, "5edd0a922907200a7f542225527651a1ef082f1026478865f90885782d395158"],
+    [false, "49c4d2fb9782faa29775094c04fb425d9c672ffecc4ca76b37a8d1261b9383e0"],
+    [true, "990e7edfb768af15df447e2975f0b0df7d546576fc15f1cca345a6ecd3c32943"],
   ] as const)("keeps the translation aligned with the original prompt (read-only trust=%s)", (trust, hash) => {
     const { en, ru } = previewOriginalInstruction(trust);
     // A change to the upstream wording requires reviewing the matching Russian translation.
@@ -108,7 +108,7 @@ describe("Sunny Dashboard settings", () => {
     expect(ru.split("\n")).toHaveLength(en.split("\n").length);
     expect(ru).toContain(trust ? "execution_mode=parallel_read_only" : "execution_mode=exclusive");
     expect(ru).toContain("Отвечайте на языке, на котором пользователь сейчас ведёт разговор");
-    expect(ru).toContain("Если есть spoken_response, дайте одно подтверждение");
+    expect(ru).toContain("Если есть spoken_response, передайте его смысл один раз");
     expect(ru).not.toContain("дословно");
     for (const text of [en, ru]) {
       expect(text).toContain("[HERMES_LIVE_TASK_EVENT_V1:<скрыто>]");

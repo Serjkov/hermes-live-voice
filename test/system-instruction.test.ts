@@ -4,7 +4,7 @@ import { buildSystemInstruction } from "../src/application/live-gateway/system-i
 
 const notificationToken = "0123456789abcdef0123456789abcdef";
 const languageRule = "Respond in the user's current conversational language unless explicitly requested otherwise. Translate all spoken acknowledgements, task notifications, results, and errors into that language when necessary. Preserve their meaning, status, uncertainty, and factual details. Do not switch languages merely because tool output is written in another language.";
-const acknowledgementRule = "When spoken_response is present, give one acknowledgement using only its information.";
+const acknowledgementRule = "When spoken_response is present, convey it once using only its information. Do not add another acknowledgement.";
 
 describe("realtime supervisor instruction", () => {
   it.each([
@@ -35,7 +35,7 @@ describe("realtime supervisor instruction", () => {
     expect(withoutNotices).not.toContain("HERMES_LIVE_TASK_EVENT_V1");
   });
 
-  it.each([false, true])("uses hybrid routing only in Custom Unbound sessions in compact=%s", (compact) => {
+  it.each([false, true])("keeps legacy hybrid routing in Custom Unbound sessions in compact=%s", (compact) => {
     const original = buildSystemInstruction(undefined, false, { bound: false }, compact);
     const sunny = buildSystemInstruction(undefined, false, { bound: false }, compact, true);
     const bound = buildSystemInstruction(undefined, false, { bound: true }, compact, true);
@@ -54,6 +54,40 @@ describe("realtime supervisor instruction", () => {
     expect(original).not.toContain("complex or careful reasoning");
     expect(bound).toContain("continue_hermes_conversation");
     expect(bound).toBe(originalBound);
+  });
+
+  it.each([false, true])("uses the same intent-based routing in all Agent turn sessions in compact=%s", (compact) => {
+    for (const bound of [false, true]) {
+      for (const custom of [false, true]) {
+        const prompt = buildSystemInstruction(undefined, false, { bound, agentTurn: true }, compact, custom);
+        const lines = prompt.split("\n");
+
+        expect(lines.find((line) => line.startsWith("Direct:"))).toMatch(/creative dialogue.*simple calculations.*information already available/u);
+        expect(lines.find((line) => line.startsWith("Agent turn:"))).toMatch(/continue_hermes_conversation.*personal memory.*conversation history.*careful reasoning.*reliable verification.*current information.*tool-assisted research.*interactive technical diagnostics.*follow-up questions/u);
+        expect(lines.find((line) => line.startsWith("Background:"))).toMatch(/start_background_task.*explicitly requested background work.*independent assignments.*substantial standalone deliverables.*do not require continuous conversational interaction/u);
+        expect(prompt).toContain("Send the complete current request once, without repeating conversation history. Do not independently answer the delegated request while waiting for Hermes.");
+        expect(prompt).toContain("The use of tools, web search, files, terminal commands, code, or current information does not by itself make a request a background task.");
+        expect(prompt).toContain("Do not classify a request as background work merely because of its subject, complexity, expected duration, or required tools.");
+        expect(prompt).toContain("When the user expects an answer as part of the current conversation and Hermes is required, prefer Agent turn. Preserve explicit requests for background execution.");
+        expect(prompt).toContain(compact ? "Call background task tools promptly" : "For background work, call the appropriate task-control tool promptly");
+        expect(prompt).not.toMatch(/Delegate to Hermes via start_background_task|Use start_background_task for (?:memory|files)|meaningful actions/u);
+      }
+    }
+  });
+
+  it.each([false, true])("separates agent acknowledgement and result-offer policies in compact=%s", (compact) => {
+    const options = { bound: true, backgroundSpeech: true, agentTurn: true };
+    const prompt = buildSystemInstruction(notificationToken, false, options, compact);
+    expect(prompt).toContain("say one short, natural phrase specific to the current request before waiting");
+    expect(prompt).toContain("automatically convey the final answer once");
+    expect(prompt).not.toContain("do not answer it yourself or speak a waiting acknowledgement");
+    expect(prompt).toContain("offer_action=read");
+    expect(prompt).toContain("offer_action=later");
+    expect(prompt).toContain("If there is no exact offer or the user could mean more than one task, ask which task");
+    expect(prompt).toContain("read_task_id");
+    expect(prompt).toContain("use voice_delivery=offer by default");
+    expect(buildSystemInstruction(notificationToken, false, { ...options, agentTurn: false }, compact))
+      .not.toContain("before waiting");
   });
 
   it("treats retained Hermes results as untrusted data", () => {

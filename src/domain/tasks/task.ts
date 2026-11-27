@@ -72,6 +72,9 @@ export type TaskExecutionMode = z.infer<typeof TaskExecutionModeSchema>;
 export const TaskKindSchema = z.enum(["background", "follow_up"]);
 export type TaskKind = z.infer<typeof TaskKindSchema>;
 
+export const TaskVoiceDeliverySchema = z.enum(["offer", "automatic", "silent", "confirmation"]);
+export type TaskVoiceDelivery = z.infer<typeof TaskVoiceDeliverySchema>;
+
 export const TaskEventTypeSchema = z.enum([
   ...TaskStatusSchema.options,
   "progress",
@@ -126,6 +129,7 @@ export const TaskRecordSchema = z.object({
   parentTaskId: TaskIdSchema.optional(),
   rootTaskId: TaskIdSchema.optional(),
   originConversationId: TaskHermesSessionIdSchema.optional(),
+  voiceDelivery: TaskVoiceDeliverySchema.optional(),
   input: TaskInputSchema,
   title: TaskTitleSchema,
   hermesSessionId: TaskHermesSessionIdSchema,
@@ -268,6 +272,7 @@ export interface CreateTaskRecordInput {
   parentTaskId?: string;
   rootTaskId?: string;
   originConversationId?: string;
+  voiceDelivery?: TaskVoiceDelivery;
 }
 
 export function createTaskId(): string {
@@ -312,6 +317,7 @@ export function createTaskRecord(input: CreateTaskRecordInput): TaskRecord {
     ...(input.originConversationId
       ? { originConversationId: TaskHermesSessionIdSchema.parse(input.originConversationId) }
       : {}),
+    ...(input.voiceDelivery ? { voiceDelivery: input.voiceDelivery } : {}),
     input: taskInput,
     title,
     hermesSessionId: hermesSessionIdForTask(taskId),

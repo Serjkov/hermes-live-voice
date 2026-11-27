@@ -31,7 +31,7 @@ describe("Gemini Live adapter helpers", () => {
       vi.spyOn(adapter as any, "createClient").mockReturnValue({ live: { connect } });
       await adapter.connect(testConnectParams());
       expect(connect.mock.calls[0][0].config).toMatchObject({
-        systemInstruction: "test\nSpeak as Sunny.",
+        systemInstruction: expect.stringMatching(/^Speak as Sunny\.[\s\S]+test\nVoice grammar: .+masculine grammatical agreement/u),
         speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: "Charon" } } },
       });
 
@@ -40,7 +40,7 @@ describe("Gemini Live adapter helpers", () => {
       });
       vi.spyOn(original as any, "createClient").mockReturnValue({ live: { connect } });
       await original.connect(testConnectParams());
-      expect(connect.mock.calls[1][0].config.systemInstruction).toBe("test");
+      expect(connect.mock.calls[1][0].config.systemInstruction).toMatch(/^test\nVoice grammar: .+masculine grammatical agreement/u);
       expect(connect.mock.calls[1][0].config.speechConfig.voiceConfig.prebuiltVoiceConfig.voiceName).toBe("Charon");
 
       const missing = new GeminiLiveAdapter(testGeminiConfig(), undefined, {
@@ -53,7 +53,7 @@ describe("Gemini Live adapter helpers", () => {
       });
       vi.spyOn(inline as any, "createClient").mockReturnValue({ live: { connect } });
       await inline.connect(testConnectParams());
-      expect(connect.mock.calls[2][0].config.systemInstruction).toBe("test\nSpeak Russian.");
+      expect(connect.mock.calls[2][0].config.systemInstruction).toMatch(/^Speak Russian\.[\s\S]+test\nVoice grammar: Prefer natural, gender-neutral/u);
       expect(buildGeminiLiveConnectConfig("test")).not.toHaveProperty("speechConfig");
     } finally {
       await rm(directory, { recursive: true, force: true });
@@ -64,13 +64,26 @@ describe("Gemini Live adapter helpers", () => {
     expect(buildGeminiLiveConnectConfig("test instruction")).toMatchObject({
       inputAudioTranscription: {},
       outputAudioTranscription: {},
-      systemInstruction: "test instruction",
+      systemInstruction: expect.stringMatching(/^test instruction\nVoice grammar:/u),
     });
+  });
+
+  it.each([
+    ["Kore", "feminine grammatical agreement"],
+    ["Aoede", "feminine grammatical agreement"],
+    ["charon", "masculine grammatical agreement"],
+    ["Kore Custom", "gender-neutral self-reference"],
+    [undefined, "gender-neutral self-reference"],
+  ])("uses only documented grammatical agreement for %s", (voice, expected) => {
+    const { systemInstruction } = buildGeminiLiveConnectConfig("test", undefined, voice);
+    expect(systemInstruction).toContain(expected);
+    expect(systemInstruction).toContain("Do not change the gender of the user, other people, or speakers in direct quotations.");
   });
 
   it("only advertises negotiated tools and omits the tool block for a provider probe", () => {
     const scoped = buildGeminiLiveConnectConfig("test instruction", ["start_background_task"]);
     expect(scoped.tools?.[0]?.functionDeclarations.map((tool) => tool.name)).toEqual(["start_background_task"]);
+    expect(scoped.tools?.[0]?.functionDeclarations[0]?.description).toContain("Delegate meaningful work");
     expect(buildGeminiLiveConnectConfig("test instruction", [])).not.toHaveProperty("tools");
   });
 
@@ -85,7 +98,21 @@ describe("Gemini Live adapter helpers", () => {
       availableTools: ["continue_hermes_conversation", "start_background_task"],
     });
     const declarations = connect.mock.calls[0][0].config.tools[0].functionDeclarations;
-    expect(declarations[0]).toMatchObject({ name: "continue_hermes_conversation", behavior: "NON_BLOCKING" });
+    expect(declarations[0]).toMatchObject({
+      name: "continue_hermes_conversation",
+      behavior: "NON_BLOCKING",
+      description: expect.stringMatching(/interactive answer in the current conversation.*current information, tool-assisted research, diagnostics/u),
+      parametersJsonSchema: {
+        properties: { message: { description: expect.stringContaining("without repeating conversation history") } },
+      },
+    });
+    expect(declarations[1]).toMatchObject({
+      name: "start_background_task",
+      description: expect.stringMatching(/explicitly requested in the background.*independent assignment.*standalone deliverable.*complexity, and duration alone/u),
+      parametersJsonSchema: {
+        properties: { voice_delivery: { enum: ["offer", "confirmation", "automatic", "silent"] } },
+      },
+    });
     expect(declarations[1]).not.toHaveProperty("behavior");
     const call = { id: "live_call", name: "continue_hermes_conversation", args: {} };
     await live.sendToolResponse(call, { ok: true, message: "Final answer" });

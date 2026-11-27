@@ -169,7 +169,7 @@ or passed as environment variables. Existing environment variables take preceden
 | --- | --- | --- |
 | `SUNNY_PROMPT_MODE` | `original` | Set to `custom` to enable Sunny routing and optional Gemini prompt customization. |
 | `SUNNY_AGENT_TURN` | `off` | Opt into one cancellable interactive Hermes answer at a time: `bound` for selected chats only, or `hidden` to also allow a separate working chat for unbound calls. |
-| `SUNNY_PROMPT_FILE` | unset | Optional UTF-8 instruction file appended to Gemini's system instruction in `custom` mode. A configured but unreadable file fails the voice session. |
+| `SUNNY_PROMPT_FILE` | unset | Optional UTF-8 instruction file in `custom` mode. Gateway routing, speech and safety rules take precedence. A configured but unreadable file fails the voice session. |
 | `SUNNY_GEMINI_VOICE` | unset | Optional Gemini voice name, independent of the prompt mode. |
 
 For example, add these lines to the managed config, substituting the absolute
@@ -192,25 +192,44 @@ Do not claim an action was completed without a confirmed tool result. Preserve a
 Both modes instruct the conversational model to use the user's current language
 unless explicitly asked otherwise, including when conveying tool output. Separate
 out-of-band announcements and local exact speech can still use their source
-language. In `custom` mode, unbound conversations handle casual dialogue, general
-knowledge, and simple reasoning directly. They delegate to Hermes in the background
+language. With Agent turn off, unbound `custom` conversations handle casual
+dialogue, general knowledge, and simple reasoning directly. They delegate to Hermes in the background
 when a request needs careful reasoning, reliable verification, current information,
 persistent memory, personal context, external tools, or real-world actions.
 Selected Hermes chats retain their existing routing. The extra prompt file and
 voice setting apply only to Gemini. Set `SUNNY_PROMPT_MODE` to `original` to
-restore the original routing without changing the voice. Restart the gateway
+restore the original prompt mode without changing the voice. Restart the gateway
 service after changing configuration. The prompt file is read when each Gemini
 session connects. These are model instructions, not guarantees of model behavior.
+Known Gemini voices also set the assistant's grammatical agreement in both modes
+(for example, Charon is masculine, and Kore and Aoede are feminine). An unknown
+or unspecified voice uses neutral self-reference where possible.
+
+#### Spoken background results
+
+Gemini offers to read substantive background results once the conversation has
+gone quiet. A clear “yes” refers to the one outstanding offer; “later” dismisses
+the offer without discarding the result. For older or ambiguous results, ask by
+task name or check the task inbox. Short confirmations of simple actions and
+failures are announced without a follow-up question. When submitting a task,
+ask to hear its result automatically or to skip the spoken notification if
+preferred. That preference stays with the task after reconnecting; silent
+tasks still appear in the inbox.
 
 #### Pilot interactive Hermes turns
 
 The pilot needs protocol v6, Gemini Developer API with non-blocking Live
 function support, and Hermes HTTP session-chat SSE and run-stop support. The
 Sunny research used `gemini-3.8-live` and
-Hermes 0.22.5. With the pilot enabled, Gemini handles simple conversation directly,
-delegates context-dependent interactive requests to Hermes, and still uses
-background tasks for independent work or actions. Hermes returns one final answer;
-there is no partial speech. A client `response.cancel`, provider-reported
+Hermes 0.22.5. With Agent turn active, Gemini handles simple conversation directly
+and delegates interactive requests that need Hermes, such as current information,
+research, technical diagnostics, and follow-ups. It uses background tasks for
+explicit background requests, independent assignments, and substantial standalone
+deliverables that do not require ongoing conversation. Tools, complexity, and
+duration alone do not make a request a background task. Gemini is instructed to say
+one short, request-specific acknowledgement while the non-blocking call is
+pending, then speak the final answer automatically. There is no partial speech
+from Hermes. Blocking Live function calls cannot talk while waiting. A client `response.cancel`, provider-reported
 interruption, new delegated turn, or disconnect stops the interactive run
 without stopping background tasks. Automatic Gemini speech detection does not
 always report a barge-in. If Hermes does not confirm cessation, further
