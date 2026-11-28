@@ -70,6 +70,8 @@ export interface HermesSessionChatStreamOptions {
   signal: AbortSignal;
   sessionKey: string;
   instructions: string;
+  onAssistantDelta?(delta: string): void;
+  onStreamRevision?(): void;
   onSessionResolved(sessionId: string): Promise<void>;
 }
 

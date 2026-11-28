@@ -31,6 +31,7 @@ import type {
   LiveModelSession,
   LiveTaskNotification,
   LiveToolCall,
+  LiveToolResponseOptions,
 } from "../src/application/live-gateway/ports/realtime-model.port.js";
 import { startServer } from "../src/adapters/inbound/http/server.js";
 import { VOICE_LIVE_TURN_NOTE } from "../src/application/live-gateway/hermes-voice-instructions.js";
@@ -97,10 +98,10 @@ describe("live gateway WebSocket", () => {
     expect(captureHistory).toHaveBeenCalledTimes(2);
   });
 
-  it("lazily hides and reuses a working chat, handing only the final answer to the live session", async () => {
+  it.each([undefined, "final"] as const)("reuses a hidden working chat with one final answer (delivery: %s)", async (agentTurnDelivery) => {
     const config = testConfig();
     config.realtime.provider = "gemini";
-    config.sunny = { promptMode: "custom", agentTurn: "hidden", geminiVoice: "Charon" };
+    config.sunny = { promptMode: "custom", agentTurn: "hidden", geminiVoice: "Charon", agentTurnDelivery };
     const hermes = new PilotHermesHarness();
     const provider = new RecordingLiveAdapter();
     const server = await startTestServer({ config, hermes, provider });
@@ -112,6 +113,7 @@ describe("live gateway WebSocket", () => {
       systemInstruction: expect.stringMatching(/Agent turn: Use continue_hermes_conversation.*current information, tool-assisted research, interactive technical diagnostics/u),
     });
     expect(hermes.sessions.size).toBe(0);
+    expect(provider.latest.params.streamingConversation).toBeUndefined();
 
     provider.emit({ type: "text", speaker: "user", text: "Where are we?", audioTranscript: true, final: true });
     provider.emit({ type: "text", speaker: "assistant", text: "In the orchard.", audioTranscript: true, final: true });
@@ -122,6 +124,7 @@ describe("live gateway WebSocket", () => {
     hermes.agentBehavior = () => final.promise;
     provider.emit({ type: "tool_call", call });
     await waitUntil(() => hermes.agentCalls.length === 1);
+    expect(hermes.agentCalls[0]?.options.onAssistantDelta).toBeUndefined();
     expect(provider.latest.params.systemInstruction).toContain("one short, natural phrase specific to the current request");
     provider.emit({ type: "response", status: "started" });
     provider.emit({ type: "text", speaker: "assistant", text: "Let me check who planted it.", audioTranscript: true, final: true });
@@ -236,6 +239,302 @@ describe("live gateway WebSocket", () => {
     expect(provider.latest.toolResponses.items).toHaveLength(1);
     expect(hermes.agentCalls).toHaveLength(1);
     expect(hermes.hiddenCalls).toEqual([]);
+  });
+
+  it("streams one Hermes block at a time and defers background speech through the playback estimate", async () => {
+    const { hermes, provider, client } = await startStreamingAgentTest();
+    expect(provider.latest.params.streamingConversation).toBe(true);
+    expect(provider.latest.params.systemInstruction).toContain("Convey each new message fragment once");
+    expect(provider.latest.params.systemInstruction).not.toContain("convey the final answer once");
+    const taskId = await submitVoiceTask(provider, "Check in the background", "offer");
+    await waitUntil(() => hermes.startCalls.length === 1);
+    const final = deferred<HermesSessionChatResult>();
+    hermes.agentBehavior = () => final.promise;
+    const call = conversationCall("streamed", "Explain the result");
+    provider.emit({ type: "tool_call", call });
+    await waitUntil(() => hermes.agentCalls.length === 1);
+    const delta = hermes.agentCalls[0]!.options.onAssistantDelta!;
+    delta("Первый результат. ");
+    expect(provider.latest.toolResponses.items.filter((entry) => entry.call.id === call.id)).toEqual([]);
+    provider.emit({ type: "response", status: "completed" }); // Acknowledgement boundary.
+    await expect(provider.latest.toolResponses.wait((entry) => entry.call.id === call.id)).resolves
+      .toEqual({ call, response: { ok: true, message: "Первый результат." }, willContinue: true });
+    expect(final.settled).toBe(false);
+
+    delta("Второй результат. ");
+    delta("Третий результат. ");
+    hermes.complete(hermes.runIdForInput("Check in the background"), "Substantive background result");
+    await client.messages.wait("task.completed", (entry) => entry.taskId === taskId);
+    emitGeminiSpeech(provider, 600);
+    await delay(430); // turnComplete arrived, but the estimated PCM tail has not drained.
+    expect(provider.latest.toolResponses.items.filter((entry) => entry.call.id === call.id)).toHaveLength(1);
+    expect(provider.latest.notificationCalls).toEqual([]);
+
+    await expect(provider.latest.toolResponses.wait((entry) => entry.response.message === "Второй результат. Третий результат."))
+      .resolves.toMatchObject({ call, willContinue: true });
+    final.resolve({ sessionId: "session_1", content: "Первый результат.\nВторой результат. Третий результат." });
+    provider.emit({ type: "tool_call", call }); // Replaying the call cannot replay a fragment.
+    emitGeminiSpeech(provider);
+    await expect(provider.latest.toolResponses.wait((entry) => entry.silent === true)).resolves.toEqual({
+      call, response: {}, silent: true,
+    });
+    await expect(provider.latest.notifications.wait()).resolves.toMatchObject({
+      announcement: expect.stringContaining("Would you like"),
+    });
+    emitGeminiSpeech(provider);
+    provider.emit({
+      type: "tool_call",
+      call: { id: "accept-streaming-offer", name: "get_background_task", args: { offer_action: "read", include_output: true } },
+    });
+    await expect(provider.latest.toolResponses.wait((entry) => entry.call.id === "accept-streaming-offer"))
+      .resolves.toMatchObject({ response: { ok: true, task: { taskId, result: { output: "Substantive background result" } } } });
+    expect(provider.latest.toolResponses.items.filter((entry) => entry.call.id === call.id)).toHaveLength(3);
+    expect(hermes.agentCalls).toHaveLength(1);
+  });
+
+  it.each(["cancel", "barge-in"] as const)("invalidates old speech and Hermes on %s, preserving the replacement", async (mode) => {
+    const { hermes, provider, client } = await startStreamingAgentTest();
+    const previous = deferred<HermesSessionChatResult>();
+    hermes.agentBehavior = (message) => message === "First" ? previous.promise
+      : Promise.resolve({ sessionId: "session_1", content: "New answer." });
+    provider.emit({ type: "tool_call", call: conversationCall("previous", "First") });
+    await waitUntil(() => hermes.agentCalls.length === 1);
+    provider.emit({ type: "response", status: "completed" });
+    const oldStream = hermes.agentCalls[0]!.options;
+    oldStream.onAssistantDelta!("First sentence. Pending sentence. ");
+    await provider.latest.toolResponses.wait((entry) => entry.willContinue === true);
+    const oldEpoch = provider.latest.streamingRestarts.length;
+    if (mode === "cancel") {
+      send(client.socket, { type: "response.cancel" });
+    } else {
+      provider.emit({ type: "conversation_input_started" });
+    }
+    await client.messages.wait("response.cancelled");
+    expect(oldStream.signal.aborted).toBe(true);
+    oldStream.onAssistantDelta!("Late delta. ");
+    const emitRetired = (event: LiveModelEvent) => provider.emit(event, undefined, oldEpoch);
+    emitRetired({ type: "response", status: "started" });
+    emitRetired({ type: "text", text: "Stale speech", audioTranscript: true, final: true });
+    emitRetired({ type: "audio", audio: { data: "AQE=", mimeType: "audio/pcm;rate=24000" } });
+    if (mode === "barge-in") provider.emit({ type: "conversation_input_stopped" });
+    provider.emit({ type: "tool_call", call: conversationCall("replacement", "Second") });
+    emitRetired({ type: "tool_call_cancelled", callIds: ["previous"] });
+    emitRetired({ type: "response", status: "cancelled" });
+    emitRetired({ type: "response", status: "completed" });
+    expect(hermes.agentCalls).toHaveLength(1);
+    provider.emit({ type: "response", status: "completed" }); // New acknowledgement.
+    previous.resolve({ sessionId: "session_1", content: "Stale final" });
+    await expect(provider.latest.toolResponses.wait((entry) => entry.call.id === "replacement")).resolves.toMatchObject({
+      response: { ok: true, message: "New answer." }, willContinue: true,
+    });
+    expect(hermes.agentCalls[1]!.options.signal.aborted).toBe(false);
+    expect(provider.latest.toolResponses.items.filter((entry) => entry.call.id === "previous")).toMatchObject([
+      { response: { ok: true, message: "First sentence." }, willContinue: true },
+      { response: {}, silent: true },
+    ]);
+    expect(client.messages.observed).not.toContainEqual(expect.objectContaining({ type: "audio.output" }));
+    expect(JSON.stringify(client.messages.observed)).not.toContain("Stale speech");
+    expect(hermes.stopCalls).toEqual([]); // The session stream owns stop; independent runs are untouched.
+    emitGeminiSpeech(provider);
+  });
+
+  it("closes an interrupted NON_BLOCKING call while Hermes is still generating its first fragment", async () => {
+    const { hermes, provider, client } = await startStreamingAgentTest();
+    const previous = deferred<HermesSessionChatResult>();
+    hermes.agentBehavior = () => previous.promise;
+    const call = conversationCall("waiting-on-hermes", "Long answer");
+    provider.emit({ type: "tool_call", call });
+    await waitUntil(() => hermes.agentCalls.length === 1);
+    const options = hermes.agentCalls[0]!.options;
+    provider.emit({ type: "response", status: "completed" });
+    provider.emit({ type: "conversation_input_started" });
+    await client.messages.wait("response.cancelled");
+    expect(options.signal.aborted).toBe(true);
+    await expect(provider.latest.toolResponses.wait()).resolves.toEqual({ call, response: {}, silent: true });
+    options.onAssistantDelta!("This late fragment must never be sent. ");
+    previous.resolve({ sessionId: "session_1", content: "This late final answer must not be sent." });
+    provider.emit({ type: "conversation_input_stopped" });
+    emitGeminiSpeech(provider);
+    await client.messages.wait("audio.output");
+    expect(provider.latest.streamingRestarts).toEqual([]);
+    expect(provider.latest.toolResponses.items).toHaveLength(1);
+  });
+
+  it.each(["explicit", "voice", "transcript"] as const)("recovers %s input without any provider cancellation or old turn boundary", async (kind) => {
+    const { hermes, provider, client } = await startStreamingAgentTest();
+    const previous = deferred<HermesSessionChatResult>();
+    hermes.agentBehavior = () => previous.promise;
+    provider.emit({ type: "tool_call", call: conversationCall("cut", "Long answer") });
+    await waitUntil(() => hermes.agentCalls.length === 1);
+    provider.emit({ type: "response", status: "completed" });
+    await client.messages.wait("response.completed");
+    const options = hermes.agentCalls[0]!.options;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      options.onAssistantDelta!("First sentence. Second sentence. Third sentence. ");
+      await provider.latest.toolResponses.wait((entry) => entry.willContinue === true);
+      provider.emit({ type: "response", status: "started" });
+      provider.emit({ type: "audio", audio: { data: "AAA=", mimeType: "audio/pcm;rate=24000" } });
+      await client.messages.wait("audio.output");
+      if (kind === "explicit") send(client.socket, { type: "response.cancel" });
+      else if (kind === "voice") provider.emit({ type: "conversation_input_started" });
+      else provider.emit({ type: "text", speaker: "user", text: "Direct input", audioTranscript: true });
+      await client.messages.wait("response.cancelled");
+      previous.reject(new HermesChatError("unconfirmed_stop"));
+      await provider.latest.toolResponses.wait((entry) => entry.silent === true);
+
+      provider.emit({ type: "audio", audio: { data: "AQE=", mimeType: "audio/pcm;rate=24000" } }, undefined, 0);
+      await vi.advanceTimersByTimeAsync(60_000); // The cancelled generation had a live speech deadline.
+      vi.useRealTimers();
+      expect(provider.latest.closeCalls).toBe(0);
+      expect(provider.latest.streamingRestarts).toEqual([kind !== "explicit"]);
+      expect(options.signal.aborted).toBe(true);
+
+      send(client.socket, { type: "audio.input", data: "AgI=", mimeType: "audio/pcm;rate=16000" });
+      if (kind === "explicit") {
+        send(client.socket, { type: "text.input", text: "Direct input" });
+        await vi.waitFor(() => expect(provider.latest.textInputs).toContain("Direct input"));
+      } else if (kind === "voice") {
+        provider.emit({ type: "conversation_input_stopped" });
+      }
+      // Even PCM without an explicit start must reopen relay playback.
+      provider.emit({ type: "audio", audio: { data: "AwM=", mimeType: "audio/pcm;rate=24000" } });
+      provider.emit({ type: "response", status: "completed" });
+      await client.messages.wait("audio.output");
+      await client.messages.wait("response.completed");
+      await vi.waitFor(() => expect(provider.latest.audioInputs).toHaveLength(1));
+      expect(client.messages.observed.filter((entry) => entry.type === "audio.output")).toHaveLength(2);
+      expect(client.messages.observed.filter((entry) => entry.type === "response.started")).toHaveLength(2);
+
+      provider.emit({ type: "tool_call", call: conversationCall("blocked-after-cut", "Agent reply") });
+      provider.emit({ type: "response", status: "completed" });
+      await expect(provider.latest.toolResponses.wait((entry) => entry.call.id === "blocked-after-cut"))
+        .resolves.toMatchObject({ response: { ok: false, error: expect.stringContaining("did not confirm") } });
+      expect(hermes.agentCalls).toHaveLength(1);
+      await submitVoiceTask(provider, "Independent work after the interruption");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("cancels completed Hermes results between fragments on repeated Agent to Direct transitions", async () => {
+    const { hermes, provider, client } = await startStreamingAgentTest();
+    const taskId = await submitVoiceTask(provider, "Independent work", "silent");
+    for (const [index, id] of ["first", "second"].entries()) {
+      const final = deferred<HermesSessionChatResult>();
+      hermes.agentBehavior = () => final.promise;
+      const call = conversationCall(id, "Long response");
+      provider.emit({ type: "tool_call", call });
+      await waitUntil(() => hermes.agentCalls.length === index + 1);
+      provider.emit({ type: "response", status: "completed" });
+      const options = hermes.agentCalls.at(-1)!.options;
+      options.onAssistantDelta!("First sentence. An undelivered second sentence. ");
+      await provider.latest.toolResponses.wait((entry) => entry.call.id === id && entry.willContinue === true);
+      final.resolve({ sessionId: "session_1", content: "First sentence. An undelivered second sentence." });
+      emitGeminiSpeech(provider, 700);
+      await client.messages.wait("audio.output");
+      provider.emit({ type: "conversation_input_started" });
+      await client.messages.wait("response.cancelled");
+      provider.emit({ type: "response", status: "cancelled" }, undefined, index);
+      provider.emit({ type: "response", status: "completed" }, undefined, index);
+      provider.emit({ type: "conversation_input_stopped" });
+      emitGeminiSpeech(provider);
+      await client.messages.wait("audio.output");
+      await provider.latest.toolResponses.wait((entry) => entry.call.id === id && entry.silent === true);
+      expect(provider.latest.streamingRestarts).toHaveLength(index + 1);
+    }
+    await delay(1100);
+    expect(provider.latest.toolResponses.items.filter((entry) => entry.willContinue)).toHaveLength(2);
+    expect(client.messages.observed.filter((entry) => entry.type === "response.cancelled")).toHaveLength(2);
+    hermes.complete(hermes.runIdForInput("Independent work"), "Finished independently");
+    await client.messages.wait("task.completed", (entry) => entry.taskId === taskId);
+    expect(hermes.stopCalls).toEqual([]);
+  });
+
+  it("does not let a rejected old fragment send or a second barge-in close the new response", async () => {
+    const { hermes, provider, client } = await startStreamingAgentTest();
+    const previous = deferred<HermesSessionChatResult>();
+    const sendFragment = deferred<void>();
+    hermes.agentBehavior = () => previous.promise;
+    provider.latest.toolResponseBehavior = (options) => options?.willContinue ? sendFragment.promise : undefined;
+    provider.emit({ type: "tool_call", call: conversationCall("old-async", "Long response") });
+    await waitUntil(() => hermes.agentCalls.length === 1);
+    provider.emit({ type: "response", status: "completed" });
+    hermes.agentCalls[0]!.options.onAssistantDelta!("First sentence. Pending sentence. ");
+    await provider.latest.toolResponses.wait((entry) => entry.willContinue === true);
+
+    provider.emit({ type: "conversation_input_started" });
+    await client.messages.wait("response.cancelled");
+    await provider.latest.toolResponses.wait((entry) => entry.silent === true);
+    const taskInput = "Start while Hermes stop is pending";
+    const taskId = await submitVoiceTask(provider, taskInput, "silent");
+    await waitUntil(() => hermes.startCalls.some((params) => params.input === taskInput));
+    provider.emit({ type: "conversation_input_stopped" });
+    provider.emit({ type: "response", status: "started" });
+    provider.emit({ type: "audio", audio: { data: "AAE=", mimeType: "audio/pcm;rate=24000" } });
+    await client.messages.wait("audio.output");
+    sendFragment.reject(new Error("Retired socket write failed"));
+    provider.emit({ type: "conversation_input_started" }); // Interrupt the replacement Direct answer too.
+    await client.messages.wait("response.cancelled");
+    provider.emit({ type: "response", status: "cancelled" }, undefined, 1);
+    provider.emit({ type: "response", status: "completed" }, undefined, 1);
+    provider.emit({ type: "conversation_input_stopped" });
+    emitGeminiSpeech(provider);
+    await client.messages.wait("audio.output");
+    previous.reject(new HermesChatError("unconfirmed_stop"));
+    hermes.complete(hermes.runIdForInput(taskInput), "Finished independently");
+    await client.messages.wait("task.completed", (entry) => entry.taskId === taskId);
+    expect(provider.latest.streamingRestarts).toEqual([true, true]);
+    expect(provider.latest.closeCalls).toBe(0);
+    expect(client.messages.observed).not.toContainEqual(expect.objectContaining({ type: "session.error" }));
+  });
+
+  it.each(["divergence", "SSE loss"] as const)("closes silently without replaying after %s", async (failure) => {
+    const { hermes, provider, client } = await startStreamingAgentTest();
+    const final = deferred<HermesSessionChatResult>();
+    hermes.agentBehavior = () => final.promise;
+    const call = conversationCall("partial", "Give a short answer");
+    provider.emit({ type: "tool_call", call });
+    await waitUntil(() => hermes.agentCalls.length === 1);
+    provider.emit({ type: "response", status: "completed" });
+    hermes.agentCalls[0]!.options.onAssistantDelta!("Already sent. Unspeakable pending tail. ");
+    await provider.latest.toolResponses.wait();
+    if (failure === "divergence") {
+      final.resolve({ sessionId: "session_1", content: "Rewritten answer. Do not replay." });
+    } else {
+      final.reject(new HermesChatError("unconfirmed_stop"));
+    }
+    await client.messages.wait("session.error", (entry) => entry.code === "agent_speech_incomplete");
+    emitGeminiSpeech(provider);
+    await expect(provider.latest.toolResponses.wait((entry) => entry.silent === true)).resolves.toEqual({
+      call, response: {}, silent: true,
+    });
+    expect(provider.latest.toolResponses.items).toHaveLength(2);
+  });
+
+  it("aborts Hermes and restarts Gemini if a dispatched fragment never reaches a speech boundary", async () => {
+    const { hermes, provider, client } = await startStreamingAgentTest();
+    const final = deferred<HermesSessionChatResult>();
+    hermes.agentBehavior = () => final.promise;
+    provider.emit({ type: "tool_call", call: conversationCall("timeout", "Explain this") });
+    await waitUntil(() => hermes.agentCalls.length === 1);
+    provider.emit({ type: "response", status: "completed" });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const options = hermes.agentCalls[0]!.options;
+      options.signal.addEventListener("abort", () => final.reject(new HermesChatError("failed")), { once: true });
+      options.onAssistantDelta!("One sentence. Waiting tail. ");
+      await provider.latest.toolResponses.wait();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(options.signal.aborted).toBe(true);
+      await client.messages.wait("response.cancelled");
+      await client.messages.wait("session.error", (entry) => entry.code === "agent_speech_timeout");
+      expect(provider.latest.streamingRestarts).toEqual([false]);
+      expect(provider.latest.closeCalls).toBe(0);
+      expect(provider.latest.toolResponses.items.filter((entry) => entry.willContinue === true)).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("keeps protocol v3 clients in unbound compatibility mode", async () => {
@@ -2823,8 +3122,9 @@ class RecordingLiveAdapter implements LiveModelAdapter {
     return value;
   }
 
-  emit(event: LiveModelEvent, connectionIndex = this.connections.length - 1): void {
-    this.connection(connectionIndex).params.callbacks.onEvent(event);
+  emit(event: LiveModelEvent, connectionIndex = this.connections.length - 1, epoch?: number): void {
+    const session = this.connection(connectionIndex);
+    if (epoch === undefined || epoch === session.streamingRestarts.length) session.params.callbacks.onEvent(event);
   }
 
   open(connectionIndex = this.connections.length - 1): void {
@@ -2841,15 +3141,17 @@ class RecordingLiveAdapter implements LiveModelAdapter {
 }
 
 class RecordingLiveSession implements LiveModelSession {
-  readonly toolResponses = new RecordQueue<{ call: LiveToolCall; response: Record<string, unknown>; silent?: true }>();
+  readonly toolResponses = new RecordQueue<{ call: LiveToolCall; response: Record<string, unknown> } & LiveToolResponseOptions>();
   readonly notifications = new RecordQueue<LiveTaskNotification>();
   readonly notificationCalls: LiveTaskNotification[] = [];
   readonly textInputs: string[] = [];
   readonly audioInputs: LiveModelAudio[] = [];
   readonly cancelCalls: Array<{ reason?: string; truncate?: unknown }> = [];
+  readonly streamingRestarts: boolean[] = [];
   closeCalls = 0;
   textBehavior?: (text: string) => Promise<void>;
   notificationBehavior?: (notification: LiveTaskNotification) => Promise<void>;
+  toolResponseBehavior?: (options?: LiveToolResponseOptions) => Promise<void> | undefined;
   closeBehavior?: () => Promise<void>;
 
   constructor(readonly params: LiveModelConnectParams) {}
@@ -2872,8 +3174,13 @@ class RecordingLiveSession implements LiveModelSession {
     return true;
   }
 
-  async sendToolResponse(call: LiveToolCall, response: Record<string, unknown>, options?: { silent: true }): Promise<void> {
+  async restartStreamingSession(replayRecentAudio: boolean): Promise<void> {
+    this.streamingRestarts.push(replayRecentAudio);
+  }
+
+  async sendToolResponse(call: LiveToolCall, response: Record<string, unknown>, options?: LiveToolResponseOptions): Promise<void> {
     this.toolResponses.push({ call: structuredClone(call), response: structuredClone(response), ...options });
+    await this.toolResponseBehavior?.(options);
   }
 
   async sendTaskNotification(notification: LiveTaskNotification): Promise<void> {
@@ -2961,6 +3268,26 @@ async function submitVoiceTask(provider: RecordingLiveAdapter, message: string, 
 
 function conversationCall(id: string, message: string): LiveToolCall {
   return { id, name: "continue_hermes_conversation", args: { message } };
+}
+
+async function startStreamingAgentTest() {
+  const config = testConfig();
+  config.realtime.provider = "gemini";
+  config.sunny = { promptMode: "original", agentTurn: "hidden", agentTurnDelivery: "streaming" };
+  const hermes = new PilotHermesHarness();
+  const provider = new RecordingLiveAdapter();
+  const server = await startTestServer({ config, hermes, provider });
+  const client = await readyClient(server.url, { protocolVersion: 6 });
+  return { hermes, provider, client };
+}
+
+function emitGeminiSpeech(provider: RecordingLiveAdapter, milliseconds = 10): void {
+  provider.emit({ type: "response", status: "started" });
+  provider.emit({
+    type: "audio",
+    audio: { data: Buffer.alloc(48 * milliseconds).toString("base64"), mimeType: "audio/pcm;rate=24000" },
+  });
+  provider.emit({ type: "response", status: "completed" });
 }
 
 class HermesHarness implements HermesRunsPort {

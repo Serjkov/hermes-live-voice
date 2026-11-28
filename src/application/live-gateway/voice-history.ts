@@ -30,6 +30,7 @@ export class VoiceTranscript {
   private hasCompletedResponse = false;
   private hasTurnUser = false;
   private hasFinalAssistant = false;
+  private hasEndedInputActivity = false;
   private settleTimer?: ReturnType<typeof setTimeout>;
   private messages: VoiceHistoryMessage[] = [];
   private totalChars = 0;
@@ -46,7 +47,14 @@ export class VoiceTranscript {
   ) {}
 
   accept(event: LiveModelEvent): void {
-    if (event.type === "text" && event.audioTranscript) {
+    if (event.type === "conversation_input_started") {
+      // Standard transcriptions can omit `finished`. The next activity is a
+      // boundary even if Gemini produced no response to the previous one.
+      if (this.hasEndedInputActivity) this.commitUser();
+      this.hasEndedInputActivity = false;
+    } else if (event.type === "conversation_input_stopped") {
+      this.hasEndedInputActivity = true;
+    } else if (event.type === "text" && event.audioTranscript) {
       if (event.speaker === "user") {
         if (this.hasCompletedResponse && this.hasTurnUser) this.settleResponse();
         this.user = this.extend(this.user, event.text);

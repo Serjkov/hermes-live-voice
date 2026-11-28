@@ -13,6 +13,8 @@
 - Add an opt-in Sunny route for one cancellable conversational Hermes turn, using recent voice transcripts and delivering only the final answer to Gemini Live.
 - Make Sunny use the selected Gemini voice's grammatical agreement, briefly acknowledge interactive requests, and offer to read substantive background results when the conversation is idle.
 - With Sunny Agent turn active, keep requests for current information, research, and interactive diagnostics in the conversation with Hermes; reserve background tasks for explicit background requests and standalone work.
+- Add opt-in `SUNNY_AGENT_TURN_DELIVERY=streaming` for sequentially speaking Hermes answer fragments through Gemini Live. The default remains `final`.
+- Cancel streaming Agent speech independently of the Hermes run. If Gemini may still emit old audio, replace its Live connection inside the existing client session; recognize Developer API voice activity and separate standard input transcriptions across observed speech boundaries in the archive.
 
 ## 1.3.0-rc.2 - 2026-10-09
 

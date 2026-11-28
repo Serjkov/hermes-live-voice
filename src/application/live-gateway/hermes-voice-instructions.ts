@@ -6,6 +6,10 @@ export const VOICE_LIVE_TURN_NOTE = [
   "Report only verified outcomes and clearly communicate uncertainty, errors, or limitations. Respond in the user's conversational language.",
 ].join("\n\n");
 
+export const VOICE_LIVE_STREAMING_TURN_NOTE = `${VOICE_LIVE_TURN_NOTE}\n\n`
+  + "Begin the answer with complete, concise spoken sentences containing only user-facing findings. "
+  + "Do not narrate preliminary plans, progress, internal reasoning, tool arguments, or identifiers.";
+
 export function buildVoiceTaskInstructions(runInstructions?: string): string {
   if (!runInstructions) return VOICE_LIVE_TURN_NOTE;
   if (runInstructions.includes(VOICE_LIVE_TURN_NOTE)) return runInstructions;

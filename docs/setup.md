@@ -169,6 +169,7 @@ or passed as environment variables. Existing environment variables take preceden
 | --- | --- | --- |
 | `SUNNY_PROMPT_MODE` | `original` | Set to `custom` to enable Sunny routing and optional Gemini prompt customization. |
 | `SUNNY_AGENT_TURN` | `off` | Opt into one cancellable interactive Hermes answer at a time: `bound` for selected chats only, or `hidden` to also allow a separate working chat for unbound calls. |
+| `SUNNY_AGENT_TURN_DELIVERY` | `final` | Keep one final spoken answer, or opt into experimental `streaming` for sequential spoken fragments. Applies only when Agent turn is active. |
 | `SUNNY_PROMPT_FILE` | unset | Optional UTF-8 instruction file in `custom` mode. Gateway routing, speech and safety rules take precedence. A configured but unreadable file fails the voice session. |
 | `SUNNY_GEMINI_VOICE` | unset | Optional Gemini voice name, independent of the prompt mode. |
 
@@ -228,8 +229,8 @@ explicit background requests, independent assignments, and substantial standalon
 deliverables that do not require ongoing conversation. Tools, complexity, and
 duration alone do not make a request a background task. Gemini is instructed to say
 one short, request-specific acknowledgement while the non-blocking call is
-pending, then speak the final answer automatically. There is no partial speech
-from Hermes. Blocking Live function calls cannot talk while waiting. A client `response.cancel`, provider-reported
+pending. With the default `final` delivery it then speaks the final answer
+automatically. Blocking Live function calls cannot talk while waiting. A client `response.cancel`, provider-reported
 interruption, new delegated turn, or disconnect stops the interactive run
 without stopping background tasks. Automatic Gemini speech detection does not
 always report a barge-in. If Hermes does not confirm cessation, further
@@ -256,6 +257,79 @@ be found. Its turns also use Hermes' normal configured memory provider and may
 affect later recall. Use `SUNNY_AGENT_TURN=off` and reconnect after restarting
 the gateway to restore previous routing. Previously saved Hermes sessions are
 not deleted by Live Voice.
+
+#### Stream Agent turn speech through Gemini Live
+
+On a test gateway, add `SUNNY_AGENT_TURN_DELIVERY="streaming"` to its managed
+`config.env` (or set it in the gateway process environment). Keep
+`SUNNY_AGENT_TURN="bound"` for an ordinary saved Dashboard chat, or use `"hidden"`
+for an unbound Xiaozhi Desktop connection under the default identity. Restart
+the **test** gateway and reconnect. This requires protocol v6, the Hermes
+session-chat streaming capability, and a Gemini Developer API Live model with
+non-blocking tool responses. The model used in the research was
+`gemini-3.8-live` with `@google/genai` 2.28.0. Select it with
+`GEMINI_MODEL="gemini-3.8-live"` if it is available to your test account. To roll
+back delivery, remove the delivery setting or set it to `"final"`, then restart
+and reconnect. Use `SUNNY_AGENT_TURN="off"` to disable Agent turn routing entirely.
+
+Gemini acknowledges the request once. Sunny groups complete Hermes answer
+sentences and sends one block at a time. If Hermes finishes before any content
+is sent, Sunny can speak the confirmed answer in one block. After a block has
+been sent, Sunny sends only a matching final answer's unsent suffix. A rewritten
+prefix, an interrupted stream, or an uncertain speech delivery can leave the
+spoken answer incomplete; Sunny does not replay it. The text buffer is bounded
+to 16,000 characters; ask for a concise spoken answer.
+
+When a streaming turn is interrupted, the gateway drops its remaining speech
+and tries to close the tool call silently. Gemini does not expose a generation
+ID on incoming audio or a way to retract an accepted tool result. Once a
+fragment has been submitted, or if Gemini has not finished its initial
+acknowledgement, the gateway replaces the Gemini connection inside the same
+client session. It
+does not wait for Gemini's old turn or for Hermes to confirm the stop.
+For a Gemini-detected voice interruption, the new connection receives up to
+1.5 seconds of recent microphone input from memory, then new audio. A fresh
+Gemini connection loses its Live conversation context; the client connection,
+Hermes chat, and background task inbox remain in place. If Gemini misses the
+utterance or reconnection fails, repeat the request (reconnect the client if
+it was disconnected). If Hermes does not confirm stopping, only further Agent
+turns are blocked for the current client session.
+
+The gateway waits for Gemini's turn boundary and estimates the remaining PCM
+playback using sample counts and a short margin. Protocol v6 has no client
+playback acknowledgement, so this cannot account for every device's buffering.
+Xiaozhi Desktop must stop local playback on interruption and clear buffered
+audio on `response.cancelled`; the Dashboard browser client already clears its
+buffer on that message. Gemini's automatic activity detection can miss a
+barge-in, so test the client's explicit cancellation as well. Background task
+events and state remain available during speech; only announcements are deferred.
+Only Gemini output transcription is used for the voice archive. Some Hermes
+backends can label assistant text as interim only *after* emitting it as a
+delta; Sunny drops pending text when that happens, but cannot retract a block
+already spoken.
+
+**Manual check with Xiaozhi Desktop (test gateway only):**
+
+1. Connect Xiaozhi to the test gateway using its existing protocol-v6 profile
+   and keep microphone capture active. Say: «Вспомни наш разговор. Дай три
+   коротких совета по теме отдельными предложениями, без вступления». Listen
+   for one acknowledgement, then ordered sentences with no repeated final
+   answer. Repeat with `final` as a control. To compare latency, record when
+   the first substantive audio is actually heard; gateway `response.completed`
+   alone is not a playback measurement.
+2. While the first sentence is playing, interrupt with a follow-up or use the
+   client's stop-playback action that sends `response.cancel`. Verify old audio
+   stops, queued sentences do not resume, and the follow-up can use the same
+   Hermes chat. Repeat during the acknowledgement and after the first sentence.
+3. Start a separate background task and make a conversational request before
+   it finishes. Verify its inbox state updates immediately and its spoken offer
+   waits for the conversation. Repeat the interruption; the background task
+   must still finish. If voice-history import is enabled, disconnect and confirm
+   the archive contains the Gemini transcript without a second copy of the
+   Hermes answer. Repeat the cancellation in a saved Dashboard chat.
+
+Run the local automated gate with `npm run verify`; it uses fixtures and does
+not measure Xiaozhi's speaker or exercise the live Gemini API.
 
 #### Manage Sunny from Dashboard
 

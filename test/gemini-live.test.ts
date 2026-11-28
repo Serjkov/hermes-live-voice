@@ -180,6 +180,120 @@ describe("Gemini Live adapter helpers", () => {
     }
   });
 
+  it("serializes successive Gemini Live fragments on one NON_BLOCKING call and closes it silently", async () => {
+    const sendToolResponse = vi.fn();
+    const connect = vi.fn().mockResolvedValue({ sendToolResponse });
+    const adapter = new GeminiLiveAdapter(testGeminiConfig());
+    vi.spyOn(adapter as any, "createClient").mockReturnValue({ live: { connect } });
+    const onEvent = vi.fn();
+    const session = await adapter.connect({
+      ...testConnectParams(),
+      callbacks: { onEvent },
+      conversationalDelegation: true,
+      streamingConversation: true,
+      availableTools: ["continue_hermes_conversation"],
+    });
+    expect(connect.mock.calls[0][0].config.tools[0].functionDeclarations[0]).toMatchObject({
+      behavior: "NON_BLOCKING", description: expect.stringContaining("convey each fragment in order once"),
+    });
+    connect.mock.calls[0][0].callbacks.onmessage({
+      toolCall: { functionCalls: [{ id: "live_call", name: "continue_hermes_conversation", args: {} }] },
+    });
+    const { call } = onEvent.mock.calls[0][0];
+    await session.sendToolResponse(call, { ok: true, message: "First." }, { willContinue: true });
+    await session.sendToolResponse(call, { ok: true, message: "Second." }, { willContinue: true });
+    await session.sendToolResponse(call, {}, { silent: true });
+    expect(sendToolResponse.mock.calls.map(([payload]) => payload.functionResponses[0])).toEqual([
+      { id: call.id, name: call.name, response: { ok: true, message: "First." }, scheduling: "WHEN_IDLE", willContinue: true },
+      { id: call.id, name: call.name, response: { ok: true, message: "Second." }, scheduling: "WHEN_IDLE", willContinue: true },
+      { id: call.id, name: call.name, response: {}, scheduling: "SILENT", willContinue: false },
+    ]);
+  });
+
+  it("replays bounded mic input on a new socket and fences all callbacks and tool writes from the old one", async () => {
+    const onEvent = vi.fn();
+    const onClose = vi.fn();
+    const onError = vi.fn();
+    const sockets: Array<{
+      callbacks: { onmessage: (event: unknown) => void; onclose: (event: unknown) => void; onerror: (event: unknown) => void };
+      sendToolResponse: ReturnType<typeof vi.fn>;
+      sendRealtimeInput: ReturnType<typeof vi.fn>;
+      close: () => void;
+    }> = [];
+    const connect = vi.fn(({ callbacks }) => {
+      const socket = { callbacks, sendToolResponse: vi.fn(), sendRealtimeInput: vi.fn(),
+        close: () => callbacks.onclose({ code: 1000 }) };
+      sockets.push(socket);
+      return Promise.resolve(socket);
+    });
+    const adapter = new GeminiLiveAdapter(testGeminiConfig());
+    vi.spyOn(adapter as any, "createClient").mockReturnValue({ live: { connect } });
+    const session = await adapter.connect({
+      ...testConnectParams(), conversationalDelegation: true, streamingConversation: true,
+      callbacks: { onEvent, onClose, onError },
+    });
+    const tool = { toolCall: { functionCalls: [{ id: "reused", name: "continue_hermes_conversation", args: {} }] } };
+    const retired = sockets[0]!;
+    retired.callbacks.onmessage(tool);
+    const oldCall = onEvent.mock.lastCall![0].call;
+    const audio = { data: "AAE=", mimeType: "audio/pcm;rate=16000" };
+    await session.sendRealtimeAudio(audio);
+    const recovery = session.restartStreamingSession!(true);
+    const nextInput = session.sendRealtimeAudio({ ...audio, data: "AAI=" });
+    retired.callbacks.onmessage({ serverContent: { interrupted: true, turnComplete: true } });
+    retired.callbacks.onmessage({ toolCallCancellation: { ids: ["reused"] } });
+    retired.callbacks.onmessage({ serverContent: { outputTranscription: { text: "late" } } });
+    retired.callbacks.onerror(new Error("late"));
+    await recovery;
+    await nextInput;
+    expect(onEvent).toHaveBeenCalledTimes(1);
+    expect(onClose).not.toHaveBeenCalled();
+    expect(onError).not.toHaveBeenCalled();
+    const replacement = sockets[1]!;
+    expect(replacement.sendRealtimeInput.mock.calls.map(([input]) => input.audio.data)).toEqual(["AAE=", "AAI="]);
+    replacement.callbacks.onmessage(tool);
+    const newCall = onEvent.mock.lastCall![0].call;
+    expect(newCall.id).not.toEqual(oldCall.id);
+    await session.sendToolResponse(oldCall, {}, { silent: true });
+    await session.sendToolResponse(newCall, {}, { silent: true });
+    expect(retired.sendToolResponse).not.toHaveBeenCalled();
+    expect(replacement.sendToolResponse.mock.lastCall![0].functionResponses[0]).toMatchObject({
+      id: "reused", scheduling: "SILENT", willContinue: false,
+    });
+    await session.restartStreamingSession!(false);
+    expect(sockets[2]!.sendRealtimeInput).not.toHaveBeenCalled();
+    await session.close();
+  });
+
+  it("signals streaming input end and suppresses media packed with an interruption", () => {
+    expect(normalizeGeminiLiveMessage({ voiceActivity: { voiceActivityType: "ACTIVITY_END" } }, true, true, true))
+      .toEqual([{ type: "conversation_input_stopped" }]);
+    expect(normalizeGeminiLiveMessage({
+      toolCallCancellation: { ids: ["live_call"] },
+      serverContent: {
+        interrupted: true, turnComplete: true,
+        outputTranscription: { text: "Discard this" },
+        modelTurn: { parts: [{ inlineData: { data: "AAA=" } }] },
+      },
+    }, true, true, true)).toEqual([
+      { type: "tool_call_cancelled", callIds: ["live_call"] },
+      { type: "response", status: "cancelled", turnComplete: true },
+    ]);
+  });
+
+  it("accepts the Developer API's actual SDK voice activity shape in streaming mode", () => {
+    const forward = vi.fn();
+    const onMessage = createGeminiLiveEventForwarder(forward, true, true, true);
+    onMessage({ voiceActivity: { type: "ACTIVITY_START", audioOffset: "3.160s" } });
+    onMessage({ serverContent: { inputTranscription: { text: "le" } } });
+    onMessage({ voiceActivity: { type: "ACTIVITY_END", audioOffset: "4.160s" } });
+    expect(forward.mock.calls.flat()).toEqual([
+      { type: "conversation_input_started" },
+      { type: "text", speaker: "user", text: "le", audioTranscript: true },
+      { type: "conversation_input_stopped" },
+    ]);
+  });
+
   it("emits one response start per Gemini turn before assistant output", () => {
     const events: any[] = [];
     const forward = createGeminiLiveEventForwarder((event) => events.push(event));

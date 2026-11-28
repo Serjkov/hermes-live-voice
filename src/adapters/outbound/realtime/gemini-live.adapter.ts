@@ -18,9 +18,13 @@ import {
   type LiveModelSession,
   type LiveTaskNotification,
   type LiveToolCall,
+  type LiveToolResponseOptions,
 } from "../../../application/live-gateway/ports/realtime-model.port.js";
 
 const DEFAULT_PROVIDER_CLOSE_TIMEOUT_MS = 4_000;
+const STREAMING_INPUT_PREROLL_MS = 1_500;
+const STREAMING_INPUT_PREROLL_BYTES =
+  GEMINI_LIVE_INPUT_SAMPLE_RATE * Int16Array.BYTES_PER_ELEMENT * STREAMING_INPUT_PREROLL_MS / 1_000;
 const GEMINI_DEVELOPER_API_BASE_URL = "https://generativelanguage.googleapis.com/";
 const VERTEX_GLOBAL_API_BASE_URL = "https://aiplatform.googleapis.com/";
 const VERTEX_MULTI_REGIONAL_LOCATIONS = new Set(["us", "eu"]);
@@ -53,8 +57,17 @@ export class GeminiLiveAdapter implements LiveModelAdapter {
       }
     }
     const ai = this.createClient();
+    const open = (callbacks: LiveModelConnectParams["callbacks"]) =>
+      this.openSession(ai, { ...params, callbacks }, extraInstruction);
+    if (params.streamingConversation) {
+      return GeminiStreamingSession.connect(open, params.callbacks);
+    }
+    return open(params.callbacks);
+  }
+
+  private async openSession(ai: GoogleGenAI, params: LiveModelConnectParams, extraInstruction: string) {
     const forwardMessage = createGeminiLiveEventForwarder(
-      params.callbacks.onEvent, params.captureAudioTranscripts, true,
+      params.callbacks.onEvent, params.captureAudioTranscripts, true, params.streamingConversation,
     );
     const closeConfirmation = createCloseConfirmation();
     const session: any = await (ai as any).live.connect({
@@ -64,6 +77,7 @@ export class GeminiLiveAdapter implements LiveModelAdapter {
         params.availableTools,
         this.sunny?.geminiVoice,
         params.conversationalDelegation,
+        params.streamingConversation,
       ),
       callbacks: {
         onopen: () => params.callbacks.onOpen?.(),
@@ -145,10 +159,11 @@ function buildGeminiSystemInstruction(gateway: string, custom: string): string {
 
 export function createGeminiLiveEventForwarder(
   onEvent: (event: LiveModelEvent) => void, captureAudioTranscripts = false, observeInputActivity = false,
+  streamingConversation = false,
 ) {
   let responseActive = false;
   return (message: unknown): void => {
-    for (const event of normalizeGeminiLiveMessage(message, captureAudioTranscripts, observeInputActivity)) {
+    for (const event of normalizeGeminiLiveMessage(message, captureAudioTranscripts, observeInputActivity, streamingConversation)) {
       const startsAssistantResponse = event.type === "audio" ||
         (event.type === "text" && (event.speaker ?? "assistant") === "assistant");
       if (startsAssistantResponse && !responseActive) {
@@ -166,8 +181,9 @@ export function buildGeminiLiveConnectConfig(
   availableTools?: LiveModelConnectParams["availableTools"],
   voice?: string,
   conversationalDelegation = false,
+  streamingConversation = false,
 ) {
-  const functionDeclarations = selectHermesLiveToolDeclarations(availableTools, conversationalDelegation).map((tool) =>
+  const functionDeclarations = selectHermesLiveToolDeclarations(availableTools, conversationalDelegation, streamingConversation).map((tool) =>
     conversationalDelegation && tool.name === "continue_hermes_conversation"
       ? {
         ...tool,
@@ -222,13 +238,13 @@ export class GeminiLiveSession implements LiveModelSession {
   }
 
   async sendToolResponse(
-    call: LiveToolCall, response: Record<string, unknown>, options?: { silent: true },
+    call: LiveToolCall, response: Record<string, unknown>, options?: LiveToolResponseOptions,
   ): Promise<void> {
     let scheduling: FunctionResponseScheduling | undefined;
     if (this.conversationalDelegation && call.name === "continue_hermes_conversation") {
       scheduling = options?.silent ? FunctionResponseScheduling.SILENT : FunctionResponseScheduling.WHEN_IDLE;
     }
-    await this.session.sendToolResponse(buildGeminiToolResponse(call, response, scheduling));
+    await this.session.sendToolResponse(buildGeminiToolResponse(call, response, scheduling, options?.willContinue));
   }
 
   async sendTaskNotification(notification: LiveTaskNotification): Promise<void> {
@@ -267,6 +283,142 @@ export class GeminiLiveSession implements LiveModelSession {
       this.closeTimeoutMs,
       `Gemini Live session did not confirm closure within ${this.closeTimeoutMs}ms.`,
     );
+  }
+}
+
+type GeminiCallbacks = LiveModelConnectParams["callbacks"];
+type OpenGeminiSession = (callbacks: GeminiCallbacks) => Promise<GeminiLiveSession>;
+
+class GeminiStreamingSession implements LiveModelSession {
+  private epoch = 0;
+  private isClosed = false;
+  private pendingSession!: Promise<GeminiLiveSession>;
+  private activeSession?: GeminiLiveSession;
+  private readonly calls = new WeakMap<LiveToolCall, { epoch: number; original: LiveToolCall }>();
+  private readonly recentAudio: Array<{ audio: LiveModelAudio; bytes: number; time: number }> = [];
+  private recentAudioBytes = 0;
+
+  private constructor(private readonly open: OpenGeminiSession, private readonly callbacks: GeminiCallbacks) {}
+
+  static async connect(open: OpenGeminiSession, callbacks: GeminiCallbacks): Promise<GeminiStreamingSession> {
+    const streaming = new GeminiStreamingSession(open, callbacks);
+    streaming.pendingSession = streaming.openEpoch();
+    await streaming.pendingSession;
+    return streaming;
+  }
+
+  restartStreamingSession(replayRecentAudio: boolean): Promise<void> {
+    if (this.isClosed) return Promise.resolve();
+    if (!this.activeSession) return this.pendingSession.then(() => undefined);
+    const retired = this.activeSession;
+    const preroll = replayRecentAudio
+      ? this.recentAudio.filter((frame) => Date.now() - frame.time <= STREAMING_INPUT_PREROLL_MS)
+      : [];
+    this.clearRecentAudio();
+    this.activeSession = undefined;
+    this.epoch += 1;
+    // Do not wait for a close acknowledgement from a socket whose events we no
+    // longer consume. New input is serialized behind connection and audio replay.
+    void retired.close().catch(() => undefined);
+    this.pendingSession = this.openEpoch(preroll);
+    return this.pendingSession.then(() => undefined);
+  }
+
+  async sendRealtimeAudio(audio: LiveModelAudio): Promise<void> {
+    const session = await this.pendingSession;
+    if (session !== this.activeSession || this.isClosed) return;
+    const normalized = normalizePcm16Audio(audio, GEMINI_LIVE_INPUT_SAMPLE_RATE);
+    const bytes = Buffer.byteLength(normalized.data, "base64");
+    if (bytes > 0) this.rememberAudio(normalized, bytes);
+    await session.sendRealtimeAudio(normalized);
+  }
+
+  async sendText(text: string): Promise<void> {
+    const session = await this.pendingSession;
+    if (session === this.activeSession && !this.isClosed) await session.sendText(text);
+  }
+
+  async sendAudioStreamEnd(): Promise<boolean> {
+    const session = await this.pendingSession;
+    if (session === this.activeSession && !this.isClosed) await session.sendAudioStreamEnd();
+    // With automatic VAD this signals a paused audio stream. Silence may not
+    // produce any response, so do not hold the gateway's playback gate open.
+    return false;
+  }
+
+  async cancelResponse(): Promise<boolean> {
+    return false;
+  }
+
+  async sendToolResponse(call: LiveToolCall, response: Record<string, unknown>, options?: LiveToolResponseOptions) {
+    const owner = this.calls.get(call);
+    if (owner?.epoch === this.epoch && !this.isClosed) {
+      await this.activeSession?.sendToolResponse(owner.original, response, options);
+    }
+  }
+
+  async sendTaskNotification(notification: LiveTaskNotification): Promise<void> {
+    const session = await this.pendingSession;
+    if (session !== this.activeSession || this.isClosed) throw new Error("Gemini notification session was retired.");
+    await session.sendTaskNotification(notification);
+  }
+
+  async close(): Promise<void> {
+    this.isClosed = true;
+    this.clearRecentAudio();
+    await (await this.pendingSession).close();
+  }
+
+  private async openEpoch(preroll: typeof this.recentAudio = []): Promise<GeminiLiveSession> {
+    const epoch = this.epoch;
+    const isCurrent = () => this.epoch === epoch && !this.isClosed;
+    const session = await this.open({
+      onOpen: () => { if (epoch === 0 && isCurrent()) this.callbacks.onOpen?.(); },
+      onClose: (event) => { if (isCurrent()) this.callbacks.onClose?.(event); },
+      onError: (error) => { if (isCurrent()) this.callbacks.onError?.(error); },
+      onEvent: (event) => { if (isCurrent()) this.forwardEvent(epoch, event); },
+    });
+    if (!isCurrent()) return session;
+    this.activeSession = session;
+    try {
+      for (const frame of preroll) {
+        if (!isCurrent()) break;
+        await session.sendRealtimeAudio(frame.audio);
+      }
+      return session;
+    } catch (error) {
+      if (isCurrent()) void session.close().catch(() => undefined);
+      throw error;
+    }
+  }
+
+  private forwardEvent(epoch: number, event: LiveModelEvent): void {
+    // Function IDs correlate calls inside a Gemini connection only.
+    const scope = (id: string) => epoch === 0 ? id : `${epoch}:${id}`;
+    if (event.type === "tool_call") {
+      const original = event.call;
+      const call = { ...original, id: original.id ? scope(original.id) : original.id };
+      this.calls.set(call, { epoch, original });
+      event = { ...event, call };
+    } else if (event.type === "tool_call_cancelled") {
+      event = { ...event, callIds: event.callIds.map(scope) };
+    }
+    this.callbacks.onEvent(event);
+  }
+
+  private rememberAudio(audio: LiveModelAudio, bytes: number): void {
+    const time = Date.now();
+    this.recentAudio.push({ audio, bytes, time });
+    this.recentAudioBytes += bytes;
+    while (this.recentAudio.length > 0 && (this.recentAudioBytes > STREAMING_INPUT_PREROLL_BYTES
+      || time - this.recentAudio[0]!.time > STREAMING_INPUT_PREROLL_MS)) {
+      this.recentAudioBytes -= this.recentAudio.shift()!.bytes;
+    }
+  }
+
+  private clearRecentAudio(): void {
+    this.recentAudio.length = 0;
+    this.recentAudioBytes = 0;
   }
 }
 
@@ -329,6 +481,7 @@ export function buildGeminiToolResponse(
   call: LiveToolCall,
   response: Record<string, unknown>,
   scheduling?: FunctionResponseScheduling,
+  willContinue = false,
 ) {
   if (!call.id) {
     throw new Error(`Gemini Live function call ${call.name} did not include an id.`);
@@ -336,20 +489,34 @@ export function buildGeminiToolResponse(
   return {
     functionResponses: [{
       id: call.id, name: call.name, response,
-      ...(scheduling ? { scheduling, willContinue: false } : {}),
+      ...(scheduling ? { scheduling, willContinue } : {}),
     }],
   };
 }
 
 export function normalizeGeminiLiveMessage(
   message: unknown, captureAudioTranscripts = false, observeInputActivity = false,
+  streamingConversation = false,
 ): LiveModelEvent[] {
   const events: LiveModelEvent[] = [];
   const root = unwrapMessage(message);
   const serverContent = root?.serverContent ?? root?.server_content;
-  const activity = root?.voiceActivity?.voiceActivityType ?? root?.voice_activity?.voice_activity_type;
+  const voiceActivity = root?.voiceActivity ?? root?.voice_activity;
+  // The Developer API passes through `type` in SDK 2.28.0; Vertex's
+  // converter and normalized SDK objects can expose `voiceActivityType`.
+  const activity = voiceActivity?.voiceActivityType ?? voiceActivity?.voice_activity_type
+    ?? (streamingConversation ? voiceActivity?.type : undefined);
   if (observeInputActivity && activity === VoiceActivityType.ACTIVITY_START) {
     events.push({ type: "conversation_input_started" });
+  }
+  const cancelledToolCallIds = extractToolCallCancellationIds(root);
+  if (streamingConversation && cancelledToolCallIds) {
+    events.push({ type: "tool_call_cancelled", callIds: cancelledToolCallIds });
+  }
+  const isTurnComplete = serverContent?.turnComplete === true || serverContent?.turn_complete === true;
+  const isInterrupted = serverContent?.interrupted === true;
+  if (streamingConversation && isInterrupted) {
+    events.push({ type: "response", status: "cancelled", ...(isTurnComplete ? { turnComplete: true } : {}) });
   }
 
   const inputTranscription = extractTranscription(serverContent, "inputTranscription", "input_transcription");
@@ -367,6 +534,10 @@ export function normalizeGeminiLiveMessage(
   const userTranscriptEvent = standardInput ?? normalizeTranscription(interimInputTranscription, "user", false);
   if (captureAudioTranscripts && standardInput) standardInput.audioTranscript = true;
   if (userTranscriptEvent) events.push(userTranscriptEvent);
+  if (streamingConversation && activity === VoiceActivityType.ACTIVITY_END) {
+    events.push({ type: "conversation_input_stopped" });
+  }
+  if (streamingConversation && isInterrupted) return events; // Suppress media from the interrupted frame.
 
   const assistantTranscriptEvent = normalizeTranscription(outputTranscription, "assistant");
   if (assistantTranscriptEvent) {
@@ -377,8 +548,7 @@ export function normalizeGeminiLiveMessage(
   for (const call of extractFunctionCalls(root)) {
     events.push({ type: "tool_call", call });
   }
-  const cancelledToolCallIds = extractToolCallCancellationIds(root);
-  if (cancelledToolCallIds) {
+  if (!streamingConversation && cancelledToolCallIds) {
     events.push({ type: "tool_call_cancelled", callIds: cancelledToolCallIds });
   }
   const parts = extractParts(root);
@@ -413,8 +583,7 @@ export function normalizeGeminiLiveMessage(
       });
     }
   }
-  const isTurnComplete = serverContent?.turnComplete === true || serverContent?.turn_complete === true;
-  if (serverContent?.interrupted === true) {
+  if (isInterrupted) {
     events.push({
       type: "response",
       status: "cancelled",

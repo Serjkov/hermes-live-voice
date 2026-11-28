@@ -18,13 +18,22 @@ const AGENT_TURN_ROUTING_RULES = [
 const CONVERSATIONAL_LANGUAGE_RULE = "Respond in the user's current conversational language unless explicitly requested otherwise. Translate all spoken acknowledgements, task notifications, results, and errors into that language when necessary. Preserve their meaning, status, uncertainty, and factual details. Do not switch languages merely because tool output is written in another language.";
 const SPOKEN_ACKNOWLEDGEMENT_RULE = "When spoken_response is present, convey it once using only its information. Do not add another acknowledgement.";
 const AGENT_SPEECH_RULE = "For a non-blocking continue_hermes_conversation call, say one short, natural phrase specific to the current request before waiting (for example, 'Let me check our conversation'). Then wait quietly and automatically convey the final answer once in the user's language. Do not repeat the acknowledgement, guess a result, report individual tool calls, promise success, or mention the internal delegation unless asked.";
+const STREAMING_AGENT_SPEECH_RULE = [
+  "For a non-blocking continue_hermes_conversation call, say one short, natural phrase specific to the current request, then end that acknowledgement turn and wait quietly.",
+  "Convey each new message fragment once, in order, as a continuation of the same answer. A single complete message may be delivered instead. Convey an error briefly if one is provided instead of answer content. An empty closure requires no speech.",
+  "Do not answer the request yourself, guess what comes next, repeat earlier content, or add an introduction, acknowledgement, or conclusion to each fragment. Do not read internal identifiers, raw links, or tool activity.",
+  "Keep the user's language, the voice's grammatical agreement, and the facts and uncertainty of the answer. Speak naturally.",
+].join(" ");
 const BACKGROUND_SPEECH_RULE = "For background work, use voice_delivery=offer by default, confirmation only for an action needing just a brief confirmation, automatic only when the user explicitly asks to hear the result as soon as it is ready, and silent only when they ask for no spoken notice. A short answer can still be a substantive result.";
 const RESULT_OFFER_RULE = "If the user clearly accepts the outstanding offer to hear a background result, call get_background_task with offer_action=read and include_output=true, without a task_id. If they decline or say later, call it with offer_action=later, without a task_id. Do not read the result on decline. Never interpret an unrelated yes or no as an answer to the offer. If there is no exact offer or the user could mean more than one task, ask which task. For a clear request for a previous result, resolve its exact ID with list_background_tasks if necessary, then use get_background_task with include_output=true.";
 
 export function buildSystemInstruction(
   notificationToken?: string,
   trustDeclaredReadOnly = false,
-  conversation?: { bound: boolean; title?: string; voiceInputPause?: boolean; agentTurn?: boolean; backgroundSpeech?: boolean },
+  conversation?: {
+    bound: boolean; title?: string; voiceInputPause?: boolean; agentTurn?: boolean;
+    streamingConversation?: boolean; backgroundSpeech?: boolean;
+  },
   compact = false,
   sunnyCustom = false,
 ): string {
@@ -65,7 +74,7 @@ export function buildSystemInstruction(
     : [];
 
   const speechRules = [
-    ...(conversation?.agentTurn ? [AGENT_SPEECH_RULE] : []),
+    ...(conversation?.agentTurn ? [conversation.streamingConversation ? STREAMING_AGENT_SPEECH_RULE : AGENT_SPEECH_RULE] : []),
     ...(conversation?.backgroundSpeech ? [BACKGROUND_SPEECH_RULE, RESULT_OFFER_RULE] : []),
   ];
 

@@ -595,6 +595,34 @@ describe("HermesClient", () => {
     );
   });
 
+  it("projects only new assistant deltas for the current SSE message and flags an ambiguous revision", async () => {
+    const { client, stream, emit, close } = await streamChatFixture();
+    fetchMock.mockResolvedValueOnce(stream);
+    const onAssistantDelta = vi.fn();
+    const onStreamRevision = vi.fn();
+    const turn = client.streamChatSession("session_123", "Continue", {
+      ...chatStreamOptions(), onAssistantDelta, onStreamRevision,
+    });
+    emit("run.started");
+    emit("message.started", { message: { id: "msg_current", role: "assistant" } });
+    emit("assistant.delta", { message_id: "msg_current", seq: 3, delta: "First sentence. " });
+    await vi.waitFor(() => expect(onAssistantDelta).toHaveBeenCalledExactlyOnceWith("First sentence. "));
+    emit("assistant.delta", { message_id: "msg_current", seq: 3, delta: "Duplicate" });
+    emit("assistant.delta", { run_id: "run_other", message_id: "msg_current", seq: 4, delta: "Wrong run" });
+    emit("assistant.delta", { message_id: "msg_other", seq: 5, delta: "Wrong message" });
+    emit("tool.progress", { message_id: "msg_current", delta: "Private reasoning" });
+    emit("tool.started", { message_id: "msg_current", args: { command: "Private tool arguments" } });
+    emit("assistant.commentary", { already_streamed: false, text: "Private commentary" });
+    emit("assistant.commentary", { already_streamed: true, text: "Previously seen commentary" });
+    emit("assistant.completed", { message_id: "msg_current", content: "First sentence. Final tail." });
+    emit("assistant.delta", { message_id: "msg_current", seq: 10, delta: "Late delta" });
+    emit("run.completed");
+    close();
+    await expect(turn).resolves.toMatchObject({ content: "First sentence. Final tail." });
+    expect(onAssistantDelta).toHaveBeenCalledTimes(1);
+    expect(onStreamRevision).toHaveBeenCalledTimes(1);
+  });
+
   it.each([true, false])("explicitly stops Hermes before closing SSE (cancel before run id: %s)", async (cancelEarly) => {
     const { client, stream, emit, close } = await streamChatFixture();
     const controller = new AbortController();
@@ -655,6 +683,24 @@ describe("HermesClient", () => {
     emit("assistant.completed", { content: "Unconfirmed answer" });
     close();
     await expect(turn).rejects.toMatchObject({ reason: "unconfirmed_stop" });
+    expect(fetchMock.mock.lastCall?.[0]).toContain("/v1/runs/run_chat/stop");
+  });
+
+  it("invalidates queued delta text as soon as Hermes reports an SSE error", async () => {
+    const { client, stream, emit, close } = await streamChatFixture();
+    fetchMock.mockResolvedValueOnce(stream).mockResolvedValueOnce(jsonResponse({ run_id: "run_chat", status: "stopping" }));
+    const onStreamRevision = vi.fn();
+    const turn = client.streamChatSession("session_123", "Continue", {
+      ...chatStreamOptions(), onAssistantDelta: vi.fn(), onStreamRevision,
+    });
+    const rejected = expect(turn).rejects.toMatchObject({ reason: "unconfirmed_stop" });
+    emit("run.started");
+    emit("message.started", { message: { id: "msg_chat", role: "assistant" } });
+    emit("assistant.delta", { message_id: "msg_chat", delta: "Queued content. " });
+    emit("error", { message: "Private error details" });
+    await vi.waitFor(() => expect(onStreamRevision).toHaveBeenCalled());
+    close();
+    await rejected;
     expect(fetchMock.mock.lastCall?.[0]).toContain("/v1/runs/run_chat/stop");
   });
 

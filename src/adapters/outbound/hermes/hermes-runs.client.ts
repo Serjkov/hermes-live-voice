@@ -274,7 +274,10 @@ export class HermesClient implements HermesRunsPort {
     let needsApproval = false;
     let denial: Promise<unknown> | undefined;
     let content: string | undefined;
+    let assistantMessageId: string | undefined;
+    let lastDeltaSequence = 0;
     const requestStop = () => {
+      if (!stopDeadline) options.onStreamRevision?.();
       if (runId && !isTerminal && !stop) {
         // Once we have the run id, allow the control request its own time budget.
         clearTimeout(stopDeadline);
@@ -319,10 +322,30 @@ export class HermesClient implements HermesRunsPort {
             sessionKey: options.sessionKey, resolveAll: true, signal: AbortSignal.timeout(CHAT_STOP_TIMEOUT_MS / 2),
           }).catch(() => undefined);
           requestStop();
-        } else if (event.event === "assistant.completed" && typeof event.content === "string") {
+        } else if (options.onAssistantDelta && !stopDeadline && content === undefined) {
+          if (event.event === "message.started" && isRecord(event.message) && event.message.role === "assistant"
+            && isBoundedHermesIdentifier(event.message.id)) {
+            assistantMessageId ??= event.message.id;
+          }
+          if (event.event === "assistant.delta" && assistantMessageId && event.message_id === assistantMessageId
+            && typeof event.delta === "string") {
+            const sequence = typeof event.seq === "number" && Number.isSafeInteger(event.seq) ? event.seq : undefined;
+            if (sequence === undefined || sequence > lastDeltaSequence) {
+              if (sequence !== undefined) lastDeltaSequence = sequence;
+              options.onAssistantDelta(event.delta);
+            }
+          }
+          if ((event.event === "assistant.commentary" && event.already_streamed === true)
+            || event.event === "error") {
+            options.onStreamRevision?.();
+          }
+        }
+        if (event.event === "assistant.completed" && typeof event.content === "string"
+          && (!assistantMessageId || event.message_id === assistantMessageId)) {
           content = event.content.slice(0, MAX_HERMES_RUN_OUTPUT_CHARS);
         } else if (event.event === "run.completed" || event.event === "run.cancelled" || event.event === "run.failed") {
           isTerminal = true;
+          if (event.event !== "run.completed") options.onStreamRevision?.();
           if (!isBoundedHermesIdentifier(event.session_id)) break;
           await options.onSessionResolved(event.session_id);
           if (needsApproval) throw new HermesChatError("approval");

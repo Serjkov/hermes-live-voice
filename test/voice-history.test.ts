@@ -69,6 +69,22 @@ it("passes bounded new spoken context while keeping delegated speech in the full
   ]));
 });
 
+it("separates standard input deltas across observed Gemini activities, retaining intentional repetition", () => {
+  const transcript = new VoiceTranscript(() => undefined, () => undefined);
+  const forward = createGeminiLiveEventForwarder((event) => transcript.accept(event), true, true, true);
+  for (let repetition = 0; repetition < 2; repetition += 1) {
+    forward({ voiceActivity: { type: "ACTIVITY_START" } });
+    forward({ serverContent: { interimInputTranscription: { text: "Guess to discard" } } });
+    forward({ serverContent: { inputTranscription: { text: "Снеж" } } });
+    forward({ voiceActivity: { type: "ACTIVITY_END" } });
+    forward({ serverContent: { inputTranscription: { text: "ный клён" } } });
+  }
+  expect(transcript.finish().map(({ role, content }) => [role, content])).toEqual([
+    ["user", "Снежный клён"],
+    ["user", "Снежный клён"],
+  ]);
+});
+
 it("retains the exact checkpoint through a failed import and retries after restart", async () => {
   const directory = await mkdtemp(join(tmpdir(), "hermes-voice-history-"));
   directories.push(directory);

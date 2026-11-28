@@ -78,6 +78,7 @@ export type LiveModelEvent =
   | { type: "tool_call"; call: LiveToolCall }
   | { type: "tool_call_cancelled"; callIds: string[] }
   | { type: "conversation_input_started" }
+  | { type: "conversation_input_stopped" }
   | { type: "input_speech_started"; provider: "openai" | "local"; itemId?: string; audioStartMs?: number }
   | { type: "input_speech_stopped"; provider: "openai" | "local"; itemId?: string; audioEndMs?: number };
 
@@ -88,13 +89,20 @@ export interface LiveModelCallbacks {
   onError?(error: unknown): void;
 }
 
+export interface LiveToolResponseOptions {
+  silent?: true;
+  willContinue?: true;
+}
+
 export interface LiveModelSession {
   sendRealtimeAudio(audio: LiveModelAudio): Promise<void>;
   sendText(text: string): Promise<void>;
   /** Returns true when this call starts or schedules a provider response. */
   sendAudioStreamEnd(): Promise<boolean>;
   cancelResponse(reason?: string, truncate?: RealtimeResponseTruncation): Promise<boolean>;
-  sendToolResponse(call: LiveToolCall, response: Record<string, unknown>, options?: { silent: true }): Promise<void>;
+  /** Retire the uncorrelatable output stream before accepting replacement input. */
+  restartStreamingSession?(replayRecentAudio: boolean): Promise<void>;
+  sendToolResponse(call: LiveToolCall, response: Record<string, unknown>, options?: LiveToolResponseOptions): Promise<void>;
   sendTaskNotification?(notification: LiveTaskNotification): Promise<void>;
   close(): Promise<void>;
 }
@@ -103,6 +111,7 @@ export interface LiveModelConnectParams {
   sessionId: string;
   captureAudioTranscripts?: boolean;
   conversationalDelegation?: boolean;
+  streamingConversation?: boolean;
   systemInstruction: string;
   /** Only tools that can succeed for this negotiated client/session. */
   availableTools?: readonly LiveToolName[];

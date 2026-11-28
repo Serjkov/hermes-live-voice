@@ -64,6 +64,15 @@ describe("config", () => {
     expect(config.openai.inputTranscriptionLanguage).toBeUndefined();
   });
 
+  it("opts into Agent turn streaming independently of the routing mode", () => {
+    expect(loadConfig({ SUNNY_AGENT_TURN: "bound", SUNNY_AGENT_TURN_DELIVERY: "final" }).sunny)
+      .toEqual(loadConfig({ SUNNY_AGENT_TURN: "bound" }).sunny);
+    expect(loadConfig({ SUNNY_AGENT_TURN: "hidden", SUNNY_AGENT_TURN_DELIVERY: "streaming" }).sunny)
+      .toMatchObject({ agentTurn: "hidden", agentTurnDelivery: "streaming" });
+    expect(loadConfig({ SUNNY_AGENT_TURN_DELIVERY: "streaming" }).sunny?.agentTurn).toBeUndefined();
+    expect(() => loadConfig({ SUNNY_AGENT_TURN_DELIVERY: "invalid" })).toThrow(/SUNNY_AGENT_TURN_DELIVERY/u);
+  });
+
   it("matches the default local session limit to the managed single-pipeline provider", () => {
     expect(loadConfig({ HERMES_LIVE_PROVIDER: "local" }).server.maxSessions).toBe(1);
     expect(loadConfig({
