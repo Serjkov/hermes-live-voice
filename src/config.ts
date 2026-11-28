@@ -88,6 +88,7 @@ const EnvSchema = z.object({
   HERMES_LIVE_TASK_HISTORY_LIMIT: z.coerce.number().int().min(10).max(1_000).default(200),
   HERMES_LIVE_TASK_RETENTION_HOURS: z.coerce.number().int().min(1).max(8_760).default(168),
   HERMES_LIVE_TASK_POLL_INTERVAL_MS: z.coerce.number().int().min(250).max(60_000).default(2_000),
+  HERMES_LIVE_TRACE_TASK_LIFECYCLE: z.string().optional(),
   HERMES_LIVE_SAVE_VOICE_HISTORY: z.string().optional(),
   HERMES_LIVE_HISTORY_PYTHON: LocalHistoryPathSchema.optional(),
   HERMES_LIVE_HISTORY_HERMES_ROOT: LocalHistoryPathSchema.optional(),
@@ -185,6 +186,7 @@ export interface AppConfig {
     historyLimit: number;
     retentionMs: number;
     pollIntervalMs: number;
+    traceLifecycle?: boolean;
   };
   realtime: {
     provider: RealtimeProvider;
@@ -275,6 +277,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       historyLimit: parsed.HERMES_LIVE_TASK_HISTORY_LIMIT,
       retentionMs: parsed.HERMES_LIVE_TASK_RETENTION_HOURS * 60 * 60 * 1_000,
       pollIntervalMs: parsed.HERMES_LIVE_TASK_POLL_INTERVAL_MS,
+      ...(parseBool(parsed.HERMES_LIVE_TRACE_TASK_LIFECYCLE) ? { traceLifecycle: true } : {}),
     },
     realtime: {
       provider: parsed.HERMES_LIVE_PROVIDER,

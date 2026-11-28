@@ -217,6 +217,13 @@ ask to hear its result automatically or to skip the spoken notification if
 preferred. That preference stays with the task after reconnecting; silent
 tasks still appear in the inbox.
 
+Gateway handoff and completion of the Gemini speech turn are tracked separately.
+If a result offer is interrupted, the same client session can repeat it once
+after the conversation goes quiet. Accepting, dismissing, or fetching that exact
+result removes the repeat. A voice disconnect drops the pending repeat; the
+retained result remains in the inbox. A Gemini turn boundary does not confirm
+that Xiaozhi played the audio.
+
 #### Pilot interactive Hermes turns
 
 The pilot needs protocol v6, Gemini Developer API with non-blocking Live
@@ -235,6 +242,21 @@ interruption, new delegated turn, or disconnect stops the interactive run
 without stopping background tasks. Automatic Gemini speech detection does not
 always report a barge-in. If Hermes does not confirm cessation, further
 interactive turns on that voice connection are blocked.
+
+Ask for the current or most recent Agent request to get separate Hermes
+execution and voice delivery states. A completed run can have an interrupted
+answer. The status tool does not cancel work, but asking aloud may itself
+interrupt the active request before Gemini knows what the question is about.
+Sunny can continue a confirmed cancelled request in the background after an
+explicit request or agreement; the gateway reuses the original assignment.
+This starts a new task, and does not resume the old process mid-execution.
+Gemini interprets spoken consent and task references; this is not a
+client-confirmed authorization mechanism.
+
+For diagnostics, set `HERMES_LIVE_TRACE_TASK_LIFECYCLE=true` in the gateway
+environment or managed config. The opt-in info logs contain tool names, gateway
+correlation IDs, task states and notification phases, without arguments,
+results, transcripts, audio or credentials.
 
 Use `bound` to write to an ordinary selected chat. Keep the pilot off for Hermes'
 canonical Bot Chat: when its live owner takes over an HTTP turn, that stream

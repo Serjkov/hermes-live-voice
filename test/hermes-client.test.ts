@@ -626,7 +626,7 @@ describe("HermesClient", () => {
   it.each([true, false])("explicitly stops Hermes before closing SSE (cancel before run id: %s)", async (cancelEarly) => {
     const { client, stream, emit, close } = await streamChatFixture();
     const controller = new AbortController();
-    const options = chatStreamOptions(controller.signal);
+    const options = { ...chatStreamOptions(controller.signal), onRunStarted: vi.fn(), onRunTerminal: vi.fn() };
     const stopPath = "http://127.0.0.1:8642/v1/runs/run_chat/stop";
     fetchMock.mockResolvedValueOnce(stream).mockResolvedValueOnce(jsonResponse({ run_id: "run_chat", status: "stopping" }));
     const turn = client.streamChatSession("session_123", "Continue", options);
@@ -648,11 +648,34 @@ describe("HermesClient", () => {
     ));
     expect(transportSignal?.aborted).toBe(false);
     expect(fetchMock.mock.lastCall?.[1]?.signal?.aborted).toBe(false);
+    expect(options.onRunStarted).toHaveBeenCalledTimes(1);
+    expect(options.onRunTerminal).not.toHaveBeenCalled();
     emit("assistant.completed", { content: "Do not deliver" });
     emit("run.cancelled");
     close();
     await rejected;
+    expect(options.onRunTerminal).toHaveBeenCalledExactlyOnceWith("cancelled");
     expect(transportSignal?.aborted).toBe(true);
+  });
+
+  it("reports completed execution even when a concurrent abort suppresses the result", async () => {
+    const { client, stream, emit, close } = await streamChatFixture();
+    const controller = new AbortController();
+    const onRunStarted = vi.fn();
+    const onRunTerminal = vi.fn();
+    fetchMock.mockResolvedValueOnce(stream).mockResolvedValueOnce(jsonResponse({ run_id: "run_chat", status: "stopping" }));
+    const turn = client.streamChatSession("session_123", "Continue", {
+      ...chatStreamOptions(controller.signal), onRunStarted, onRunTerminal,
+    });
+    const rejected = expect(turn).rejects.toMatchObject({ reason: "failed" });
+    emit("run.started");
+    await vi.waitFor(() => expect(onRunStarted).toHaveBeenCalled());
+    controller.abort();
+    emit("assistant.completed", { content: "Not for delivery" });
+    emit("run.completed");
+    close();
+    await rejected;
+    expect(onRunTerminal).toHaveBeenCalledExactlyOnceWith("completed");
   });
 
   it("denies approval and explicitly stops only the correlated chat run", async () => {

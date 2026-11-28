@@ -72,6 +72,8 @@ export interface HermesSessionChatStreamOptions {
   instructions: string;
   onAssistantDelta?(delta: string): void;
   onStreamRevision?(): void;
+  onRunStarted?(): void;
+  onRunTerminal?(status: "completed" | "failed" | "cancelled"): void;
   onSessionResolved(sessionId: string): Promise<void>;
 }
 

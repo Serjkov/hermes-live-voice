@@ -8,6 +8,7 @@ export interface LiveToolCall {
 
 export type LiveToolName =
   | "continue_hermes_conversation"
+  | "get_agent_turn_status"
   | "start_background_task"
   | "list_background_tasks"
   | "get_background_task"

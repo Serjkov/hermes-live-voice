@@ -24,6 +24,17 @@ const HERMES_LIVE_TOOL_DEFINITIONS = [
     },
   },
   {
+    name: "get_agent_turn_status",
+    description: "Read the current or most recent interactive Hermes request, or look up an exact recent request ID. Does not start, stop, or resume work. Reports execution and voice delivery separately.",
+    parametersJsonSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        agent_request_id: { type: "string", description: "Exact Agent request ID previously returned by the gateway. Omit for the current or latest request." },
+      },
+    },
+  },
+  {
     name: "start_background_task",
     description:
       "Delegate meaningful work to Hermes Agent as a durable background task. Returns quickly; the user may keep talking or disconnect while the task continues.",
@@ -56,7 +67,7 @@ const HERMES_LIVE_TOOL_DEFINITIONS = [
   },
   {
     name: "list_background_tasks",
-    description: "List this user's working tasks first, then queued and recent tasks. A truncated response is partial; a missing task is not proof it does not exist.",
+    description: "List this user's active and recent finished background tasks separately, with exact IDs and dates. A truncated response is partial; a missing task is not proof it does not exist.",
     parametersJsonSchema: {
       type: "object",
       additionalProperties: false,
@@ -67,14 +78,14 @@ const HERMES_LIVE_TOOL_DEFINITIONS = [
         },
         summary_only: {
           type: "boolean",
-          description: "Return a short safe spoken count instead of task details when the user asks only what is running.",
+          description: "Also return a short spoken count of the requested groups.",
         },
       },
     },
   },
   {
     name: "get_background_task",
-    description: "Read the exact status or retained result of one Hermes background task.",
+    description: "Read the confirmed status or dated retained result of one exact Hermes background task.",
     parametersJsonSchema: {
       type: "object",
       additionalProperties: false,
@@ -132,13 +143,15 @@ const HERMES_LIVE_TOOL_DEFINITIONS = [
   parametersJsonSchema: Readonly<Record<string, unknown>>;
 }>;
 
-export const HERMES_LIVE_TOOL_DECLARATIONS = HERMES_LIVE_TOOL_DEFINITIONS.map((tool) => ({
+const toolDeclarations = HERMES_LIVE_TOOL_DEFINITIONS.map((tool) => ({
   name: tool.name,
   description: tool.description,
   parametersJsonSchema: tool.parametersJsonSchema,
 }));
 
-export const OPENAI_HERMES_LIVE_TOOLS = HERMES_LIVE_TOOL_DEFINITIONS.map((tool) => ({
+export const HERMES_LIVE_TOOL_DECLARATIONS = toolDeclarations.filter((tool) => tool.name !== "get_agent_turn_status");
+
+export const OPENAI_HERMES_LIVE_TOOLS = HERMES_LIVE_TOOL_DEFINITIONS.filter((tool) => tool.name !== "get_agent_turn_status").map((tool) => ({
   type: "function" as const,
   name: tool.name,
   description: tool.description,
@@ -153,6 +166,7 @@ const VOICE_DELIVERY_PARAMETER = {
 
 const COMPACT_TOOL_DESCRIPTIONS: Record<LiveToolName, string> = {
   continue_hermes_conversation: "Continue the selected saved Hermes chat for one short turn.",
+  get_agent_turn_status: "Read interactive Hermes execution and voice delivery status.",
   start_background_task: "Start durable Hermes work while the user keeps talking or disconnects.",
   list_background_tasks: "List active and recent tasks with their exact ids.",
   get_background_task: "Get one task's exact status or retained result.",
@@ -164,7 +178,8 @@ const COMPACT_TOOL_DESCRIPTIONS: Record<LiveToolName, string> = {
 export function selectHermesLiveToolDeclarations(
   names?: readonly LiveToolName[], conversationalDelegation = false, streamingConversation = false,
 ) {
-  return HERMES_LIVE_TOOL_DECLARATIONS.filter((tool) => names === undefined || names.includes(tool.name)).map((tool) => {
+  const declarations = conversationalDelegation ? toolDeclarations : HERMES_LIVE_TOOL_DECLARATIONS;
+  return declarations.filter((tool) => names === undefined || names.includes(tool.name)).map((tool) => {
     if (tool.name === "continue_hermes_conversation" && conversationalDelegation) {
       return {
         ...tool,
@@ -183,7 +198,7 @@ export function selectHermesLiveToolDeclarations(
     if (tool.name === "get_background_task") {
       return {
         ...tool,
-        description: "Read one exact task by ID, or accept or decline the gateway's outstanding spoken result offer.",
+        description: "Read one exact task and its date by ID, or explicitly accept or decline the gateway's outstanding spoken result offer. Never substitute an older result for a new request.",
         parametersJsonSchema: {
           ...tool.parametersJsonSchema,
           required: [],
@@ -198,12 +213,24 @@ export function selectHermesLiveToolDeclarations(
         },
       };
     }
+    if (tool.name === "start_background_task" && conversationalDelegation) {
+      return {
+        ...tool,
+        description: "Start durable work explicitly requested in the background, an independent assignment, or a substantial standalone deliverable. To continue a cancelled Agent turn in the background, require explicit user consent and use its exact agent_request_id as resume_agent_request_id, without message or recent_voice_context. Tools, complexity, and duration alone do not justify background routing.",
+        parametersJsonSchema: {
+          ...tool.parametersJsonSchema,
+          required: [],
+          properties: {
+            ...tool.parametersJsonSchema.properties,
+            voice_delivery: VOICE_DELIVERY_PARAMETER,
+            resume_agent_request_id: { type: "string", description: "Exact cancelled request ID from get_agent_turn_status; the gateway reuses the original assignment." },
+          },
+        },
+      };
+    }
     if (tool.name === "start_background_task" || tool.name === "follow_up_background_task") {
       return {
         ...tool,
-        description: conversationalDelegation && tool.name === "start_background_task"
-          ? "Start durable work explicitly requested in the background, an independent assignment, or a substantial standalone deliverable that does not require continuous conversation. Tools, current information, complexity, and duration alone do not justify this route. Returns quickly; the work continues while the user keeps talking or disconnects."
-          : tool.description,
         parametersJsonSchema: {
           ...tool.parametersJsonSchema,
           properties: { ...tool.parametersJsonSchema.properties, voice_delivery: VOICE_DELIVERY_PARAMETER },

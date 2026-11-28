@@ -262,8 +262,13 @@ export class HermesClient implements HermesRunsPort {
   ): Promise<HermesSessionChatResult> {
     requireHermesSessionId(sessionId);
     const body = sessionChatBody(message, options.instructions);
-    await this.ensureSessionModelReady(sessionId, options.signal);
-    options.signal.throwIfAborted();
+    try {
+      await this.ensureSessionModelReady(sessionId, options.signal);
+      options.signal.throwIfAborted();
+    } catch (error) {
+      if (options.signal.aborted) options.onRunTerminal?.("cancelled");
+      throw error;
+    }
 
     const transport = new AbortController();
     let stopDeadline: ReturnType<typeof setTimeout> | undefined;
@@ -313,6 +318,7 @@ export class HermesClient implements HermesRunsPort {
         if (done || event.event === "done") break;
         if (event.event === "run.started" && !runId && isBoundedHermesIdentifier(event.run_id)) {
           runId = event.run_id;
+          options.onRunStarted?.();
           if (stopDeadline) requestStop();
         }
         if (!runId || event.run_id !== runId) continue;
@@ -345,6 +351,8 @@ export class HermesClient implements HermesRunsPort {
           content = event.content.slice(0, MAX_HERMES_RUN_OUTPUT_CHARS);
         } else if (event.event === "run.completed" || event.event === "run.cancelled" || event.event === "run.failed") {
           isTerminal = true;
+          if (event.event === "run.completed") options.onRunTerminal?.("completed");
+          else options.onRunTerminal?.(event.event === "run.cancelled" ? "cancelled" : "failed");
           if (event.event !== "run.completed") options.onStreamRevision?.();
           if (!isBoundedHermesIdentifier(event.session_id)) break;
           await options.onSessionResolved(event.session_id);
@@ -356,6 +364,7 @@ export class HermesClient implements HermesRunsPort {
           break;
         }
       }
+      if (!isTerminal) throw new HermesChatError("unconfirmed_stop");
       throw new HermesChatError("failed");
     } catch (error) {
       if (!isTerminal && isAccepted) {
