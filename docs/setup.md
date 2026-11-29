@@ -208,9 +208,15 @@ or unspecified voice uses neutral self-reference where possible.
 
 #### Spoken background results
 
+Gemini confirms accepted background work in the same reply, before answering
+any separate conversational question. Ask about tasks for a brief overview of
+active work and up to five recent outcomes, including any relevant Agent turn's
+execution and voice status. Ask for older tasks to see more of the retained
+history.
+
 Gemini offers to read substantive background results once the conversation has
-gone quiet. A clear “yes” refers to the one outstanding offer; “later” dismisses
-the offer without discarding the result. For older or ambiguous results, ask by
+gone quiet. “Yes” or “later” must identify one outstanding offer; dismissing an
+offer does not discard the result. For older or ambiguous results, ask by
 task name or check the task inbox. Short confirmations of simple actions and
 failures are announced without a follow-up question. When submitting a task,
 ask to hear its result automatically or to skip the spoken notification if
@@ -219,8 +225,9 @@ tasks still appear in the inbox.
 
 Gateway handoff and completion of the Gemini speech turn are tracked separately.
 If a result offer is interrupted, the same client session can repeat it once
-after the conversation goes quiet. Accepting, dismissing, or fetching that exact
-result removes the repeat. A voice disconnect drops the pending repeat; the
+after the conversation goes quiet. Each offer has its own repeat limit.
+Accepting, dismissing, or fetching that exact result removes the repeat.
+A voice disconnect drops the pending repeat; the
 retained result remains in the inbox. A Gemini turn boundary does not confirm
 that Xiaozhi played the audio.
 
@@ -229,9 +236,11 @@ that Xiaozhi played the audio.
 The pilot needs protocol v6, Gemini Developer API with non-blocking Live
 function support, and Hermes HTTP session-chat SSE and run-stop support. The
 Sunny research used `gemini-3.8-live` and
-Hermes 0.22.5. With Agent turn active, Gemini handles simple conversation directly
-and delegates interactive requests that need Hermes, such as current information,
-research, technical diagnostics, and follow-ups. It uses background tasks for
+Hermes 0.22.5. With Agent turn active, Gemini answers general-knowledge
+questions and follow-ups directly when it has the necessary knowledge and
+context. It delegates interactive requests that need Hermes, such as current
+information, verification, personal memory, research, or technical diagnostics.
+It uses background tasks for
 explicit background requests, independent assignments, and substantial standalone
 deliverables that do not require ongoing conversation. Tools, complexity, and
 duration alone do not make a request a background task. Gemini is instructed to say
@@ -255,8 +264,9 @@ client-confirmed authorization mechanism.
 
 For diagnostics, set `HERMES_LIVE_TRACE_TASK_LIFECYCLE=true` in the gateway
 environment or managed config. The opt-in info logs contain tool names, gateway
-correlation IDs, task states and notification phases, without arguments,
-results, transcripts, audio or credentials.
+correlation IDs, tool response handoffs, task states, per-offer notification
+phases, and input queue counters and recovery state on backpressure. They omit
+raw arguments, results, transcripts, audio and credentials.
 
 Use `bound` to write to an ordinary selected chat. Keep the pilot off for Hermes'
 canonical Bot Chat: when its live owner takes over an HTTP turn, that stream

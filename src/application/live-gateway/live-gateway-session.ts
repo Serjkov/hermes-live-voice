@@ -73,6 +73,7 @@ const MAX_PROVIDER_TOOL_CALL_ARGS_BYTES = 100_000;
 const MAX_PROVIDER_TOOL_RESPONSE_BYTES = 256_000;
 const MAX_CACHED_PROVIDER_TOOL_RESPONSE_BYTES = 4 * 1024 * 1024;
 const MAX_PUBLIC_TASKS = 100;
+const MAX_RECENT_VOICE_TASKS = 5;
 const MAX_TOOL_RESOURCE_KEYS = 8;
 const MAX_RECENT_AGENT_REQUESTS = 8;
 const MAX_AGENT_STATUS_REQUEST_CHARS = 1_000;
@@ -89,6 +90,8 @@ export interface LiveGatewaySessionDeps {
 
 interface ProviderToolCallRecord {
   fingerprint: string;
+  tool?: LiveToolName;
+  toolSequence: number;
   state: "pending" | "done";
   cancelled: boolean;
   providerCancelled?: boolean;
@@ -141,11 +144,12 @@ interface AgentSpeechBoundary {
 interface NotificationSpeech {
   taskIds: string[];
   offerTaskId?: string;
+  kind: "offer" | "automatic" | "announcement";
   isRetry: boolean;
   hasAudio: boolean;
 }
 
-interface InterruptedResultOffer {
+interface ResultOffer {
   taskId: string;
   canRespond: boolean;
   retryAt?: number;
@@ -189,14 +193,14 @@ export class LiveGatewaySession {
   private notificationFlushRunning = false;
   private notificationRetryTimer?: ReturnType<typeof setTimeout>;
   private notificationSpeech?: NotificationSpeech;
-  private offeredResultTaskId?: string;
-  private interruptedOffer?: InterruptedResultOffer;
+  private readonly resultOffers = new Map<string, ResultOffer>();
   private notificationQuietUntil = 0;
   private notificationResponseTimer?: ReturnType<typeof setTimeout>;
   private providerResponseActive = false;
   private providerTurnResponseExpected = false;
   private userSpeaking = false;
   private messageQueue: Promise<void> = Promise.resolve();
+  private clientQueueHead?: { type: ClientMessage["type"]; startedAt: number };
   private pendingClientMessages = 0;
   private pendingClientBytes = 0;
   private clientInputOverflowed = false;
@@ -459,7 +463,7 @@ export class LiveGatewaySession {
         // state. Re-project every unread item on reconnect, but never enqueue
         // one that has already been announced for speech again.
         if (record.voiceDelivery !== "silent" && record.notification.announcedAt === undefined) {
-          this.pendingNotifications.set(record.taskId, structuredClone(record));
+          this.queueNotification(record, "reconnect");
         }
       }
       for (const record of this.pendingTaskRecords.values()) {
@@ -518,6 +522,14 @@ export class LiveGatewaySession {
       this.pendingClientBytes + bytes > MAX_PENDING_CLIENT_BYTES
     ) {
       this.clientInputOverflowed = true;
+      this.traceLifecycle("client.input_backpressure", {
+        pendingMessages: this.pendingClientMessages, pendingBytes: this.pendingClientBytes,
+        exceededMessageLimit: this.pendingClientMessages >= MAX_PENDING_CLIENT_MESSAGES,
+        exceededByteLimit: this.pendingClientBytes + bytes > MAX_PENDING_CLIENT_BYTES,
+        inFlightType: this.clientQueueHead?.type,
+        inFlightMs: this.clientQueueHead && Date.now() - this.clientQueueHead.startedAt,
+        isStreamingSessionRestarting: this.isStreamingSessionRestarting, providerEpoch: this.streamingSessionEpoch,
+      });
       this.fail(
         "client_input_backpressure",
         new Error("Client sent messages faster than the realtime session could process them."),
@@ -543,20 +555,24 @@ export class LiveGatewaySession {
 
     this.pendingClientMessages += 1;
     this.pendingClientBytes += bytes;
+    const isPreemptive = isPreemptiveClientControl(message, Boolean(this.liveSession));
+    const traceQueueHead = !isPreemptive && this.deps.config.tasks.traceLifecycle;
     const processMessage = async () => {
       try {
         if (!this.closing && !this.clientInputOverflowed) {
+          if (traceQueueHead) this.clientQueueHead = { type: message.type, startedAt: Date.now() };
           await this.handleClientMessage(message);
           this.clientMessageErrors = 0;
         }
       } catch (error) {
         this.handleClientMessageFailure(error, message.id);
       } finally {
+        if (traceQueueHead) this.clientQueueHead = undefined;
         this.pendingClientMessages -= 1;
         this.pendingClientBytes -= bytes;
       }
     };
-    if (isPreemptiveClientControl(message, Boolean(this.liveSession))) {
+    if (isPreemptive) {
       void processMessage();
     } else {
       this.messageQueue = this.messageQueue.then(processMessage, processMessage);
@@ -947,6 +963,7 @@ export class LiveGatewaySession {
   private restartStreamingSession(replayRecentAudio: boolean): void {
     this.isStreamingSessionRestarting = true;
     const epoch = ++this.streamingSessionEpoch;
+    this.traceLifecycle("provider.recovery_started", { providerEpoch: epoch, replayRecentAudio });
     this.hasStreamingVoiceActivity = false;
     const restart = this.liveSession?.restartStreamingSession?.(replayRecentAudio);
     void withAbortAndDeadline(
@@ -956,9 +973,11 @@ export class LiveGatewaySession {
     ).then(() => {
       if (epoch !== this.streamingSessionEpoch) return;
       this.isStreamingSessionRestarting = false;
+      this.traceLifecycle("provider.recovery_ready", { providerEpoch: epoch });
       this.scheduleNotificationFlush();
     }).catch(() => {
       if (this.closing || epoch !== this.streamingSessionEpoch) return;
+      this.traceLifecycle("provider.recovery_failed", { providerEpoch: epoch });
       this.fail("agent_speech_recovery_failed", new Error("Gemini streaming recovery failed. Reconnect and repeat the request."), false);
       void this.closeClientAfterCleanup(1011, "conversational speech recovery failed");
     });
@@ -1175,7 +1194,7 @@ export class LiveGatewaySession {
       }
       case "list_background_tasks": {
         const includeCompleted = booleanArg(call, "include_completed", true);
-        const summaryOnly = booleanArg(call, "summary_only", false);
+        const summaryOnly = booleanArg(call, "summary_only", true);
         return this.runTaskOperation(
           () => this.loadTaskInbox(includeCompleted),
           "Unable to read the background task inbox.",
@@ -1183,24 +1202,36 @@ export class LiveGatewaySession {
           // Working tasks precede the queue and history in a bounded voice
           // response. Reconnect snapshots still hydrate the complete inbox.
           const selected = [...records].sort((left, right) => taskInboxPriority(left) - taskInboxPriority(right));
+          const visible = summaryOnly ? [
+            ...selected.filter((record) => !isTaskNotificationState(record.status)),
+            ...selected.filter((record) => isTaskNotificationState(record.status))
+              .sort((left, right) => taskOutcomeTime(right) - taskOutcomeTime(left))
+              .slice(0, MAX_RECENT_VOICE_TASKS),
+          ] : selected;
           const tasks: PublicTaskSnapshot[] = [];
           const metadataBytes = this.isAgentTurnEnabled ? TASK_INBOX_RESPONSE_METADATA_BYTES : 2_000;
-          for (const record of selected.slice(0, MAX_PUBLIC_TASKS)) {
-            const task = projectTaskSnapshot(record);
+          for (const record of visible.slice(0, MAX_PUBLIC_TASKS)) {
+            const task = projectTaskSnapshot(record, { metadataOnly: summaryOnly });
             if (safeJsonByteLength({ tasks: [...tasks, task] }) > MAX_PROVIDER_TOOL_RESPONSE_BYTES - metadataBytes) break;
             tasks.push(task);
           }
-          const partial = truncated || tasks.length < selected.length;
+          const partial = truncated || tasks.length < visible.length;
           const agentRequest = this.isAgentTurnEnabled ? this.projectAgentRequest() : null;
+          const hasOlderTasks = visible.length < selected.length || truncated;
+          this.traceLifecycle("status.listed", {
+            includeCompleted, summaryOnly, taskCount: tasks.length,
+            hasAgentTurn: agentRequest !== null, truncated: partial, hasOlderTasks,
+          });
           return {
             ...(this.isAgentTurnEnabled ? {
               agent_turn: agentRequest,
               ...groupBackgroundTasks(tasks),
             } : {}),
             ...(summaryOnly ? {
-              spoken_response: taskInboxSpokenSummary(selected, includeCompleted)
+              spoken_response: taskInboxSpokenSummary(visible, includeCompleted)
                 + (partial ? " This list is partial. Open the task inbox for retained details." : "")
                 + (agentRequest && includeCompleted ? agentSpokenStatus(agentRequest.execution_status, agentRequest.voice_status) : ""),
+              has_older_tasks: hasOlderTasks,
             } : {}),
             ok: true,
             tasks,
@@ -1317,17 +1348,20 @@ export class LiveGatewaySession {
     let includeOutput = booleanArg(call, "include_output", false);
     const action = call.args.offer_action;
     if (action !== undefined) {
-      if (!this.hasBackgroundSpeech() || call.args.task_id !== undefined || (action !== "read" && action !== "later")) {
-        return { ok: false, error: "Choose either an exact task ID or a reply to the result offer." };
+      if (!this.hasBackgroundSpeech() || (action !== "read" && action !== "later")
+        || (call.args.task_id !== undefined && !taskId)) {
+        return { ok: false, error: "Choose whether to read or defer the result offer." };
       }
-      const offerTaskId = this.offeredResultTaskId
-        ?? (this.interruptedOffer?.canRespond ? this.interruptedOffer.taskId : undefined);
-      if (!offerTaskId) {
+      const offers = [...this.resultOffers.values()].filter((offer) => offer.canRespond && (!taskId || offer.taskId === taskId));
+      if (offers.length !== 1) {
         return { ok: false, error: "No exact result offer is active. Ask which background task the user means." };
       }
-      taskId = offerTaskId;
-      this.dismissResultOffer(taskId);
-      if (action === "later") return { ok: true, spoken_response: "Okay, you can ask for it later." };
+      taskId = offers[0]!.taskId;
+      if (action === "later") {
+        this.dismissResultOffer(taskId, "later");
+        return { ok: true, spoken_response: "Okay, you can ask for it later." };
+      }
+      this.dismissResultOffer(taskId, "offer_read");
       includeOutput = true;
     }
     if (!taskId) throw new Error("get_background_task requires task_id or offer_action.");
@@ -1337,7 +1371,7 @@ export class LiveGatewaySession {
     );
     if (!task) return { ok: false, task_id: taskId, error: "Task not found. Ask which background task the user means." };
     if (includeOutput && task.status === "completed") {
-      this.dismissResultOffer(taskId);
+      if (action === undefined) this.dismissResultOffer(taskId, "exact_read");
       if (this.hasBackgroundSpeech() && task.notification.unread && task.notification.announcedAt === undefined) {
         try {
           // An explicitly fetched result does not need a later spoken notice.
@@ -1354,12 +1388,11 @@ export class LiveGatewaySession {
     };
   }
 
-  private dismissResultOffer(taskId: string): void {
-    if (this.offeredResultTaskId === taskId) this.offeredResultTaskId = undefined;
-    if (this.interruptedOffer?.taskId === taskId) this.interruptedOffer = undefined;
+  private dismissResultOffer(taskId: string, reason: "later" | "offer_read" | "exact_read"): void {
+    this.resultOffers.delete(taskId);
     if (this.notificationSpeech?.offerTaskId === taskId) this.notificationSpeech.offerTaskId = undefined;
     this.pendingNotifications.delete(taskId);
-    this.traceLifecycle("notification.result_resolved", { taskId });
+    this.traceLifecycle("notification.result_resolved", { taskId, reason });
   }
 
   private enqueueProviderToolCall(call: LiveToolCall): void {
@@ -1427,6 +1460,8 @@ export class LiveGatewaySession {
 
     const record: ProviderToolCallRecord = {
       fingerprint,
+      tool: this.availableProviderTools().find((name) => name === call.name),
+      toolSequence: this.providerToolCalls.size + this.providerToolCallTombstones.size + 1,
       state: "pending",
       cancelled: false,
       responseDelivery: "not_started",
@@ -1464,13 +1499,15 @@ export class LiveGatewaySession {
       this.activeAgentTurn = agentTurn;
       if (agentTurn.speech) this.startAgentSpeech(agentTurn, agentTurn.speech);
     }
-    const tool = this.availableProviderTools().find((name) => name === call.name);
-    const toolSequence = this.providerToolCalls.size + this.providerToolCallTombstones.size;
+    const { tool, toolSequence } = record;
     if (tool) this.traceLifecycle("tool.received", { tool, toolSequence });
     const callEpoch = this.streamingSessionEpoch;
     const operation = async () => {
       try {
-        if (record.cancelled || callEpoch !== this.streamingSessionEpoch) return;
+        if (record.cancelled || callEpoch !== this.streamingSessionEpoch) {
+          this.traceToolDelivery(record, "skipped", record.cancelled ? "cancelled" : "provider_replaced");
+          return;
+        }
         let response: Record<string, unknown>;
         try {
           response = await this.executeToolCall(call, agentTurn);
@@ -1515,6 +1552,8 @@ export class LiveGatewaySession {
             this.providerTurnResponseExpected = true;
           }
           await this.deliverProviderToolResponse(call, response, record);
+        } else {
+          this.traceToolDelivery(record, "skipped", "cancelled");
         }
       } finally {
         if (agentTurn && !agentTurn.speech && this.activeAgentTurn === agentTurn) {
@@ -1581,11 +1620,14 @@ export class LiveGatewaySession {
     options?: LiveToolResponseOptions,
   ): Promise<void> {
     const silent = options?.silent === true;
-    if ((record.cancelled && !silent) || this.closing || !this.liveSession) return;
+    if (this.closing || !this.liveSession || (record.cancelled && !silent)) {
+      this.traceToolDelivery(record, "skipped", this.closing ? "session_closing" : !this.liveSession ? "no_provider" : "cancelled");
+      return;
+    }
     const epoch = this.streamingSessionEpoch;
     record.responseDelivery = "sending";
     try {
-      await withAbortAndDeadline(
+      const sent = await withAbortAndDeadline(
         options
           ? this.liveSession.sendToolResponse(call, response, options)
           : this.liveSession.sendToolResponse(call, response),
@@ -1593,8 +1635,15 @@ export class LiveGatewaySession {
         MAX_PROVIDER_IO_WAIT_MS,
         "Realtime provider tool response did not settle before the safety deadline.",
       );
-      if (!record.cancelled && epoch === this.streamingSessionEpoch) record.responseDelivery = "sent";
+      if (sent === false) {
+        record.responseDelivery = "not_started";
+        this.traceToolDelivery(record, "skipped", "provider_replaced");
+      } else {
+        this.traceToolDelivery(record, "sent", undefined, silent);
+        if (!record.cancelled && epoch === this.streamingSessionEpoch) record.responseDelivery = "sent";
+      }
     } catch (error) {
+      this.traceToolDelivery(record, "failed", undefined, silent);
       if (this.closing || epoch !== this.streamingSessionEpoch
         || (options?.willContinue && record.cancelled) || (silent && record.providerCancelled)) return;
       this.deps.logger.warn("failed to send realtime tool response", {
@@ -1604,6 +1653,12 @@ export class LiveGatewaySession {
       this.fail("realtime_tool_response_failed", new Error("Realtime provider could not accept the task receipt."), false);
       await this.closeClientAfterCleanup(1011, "realtime tool response failed");
     }
+  }
+
+  private traceToolDelivery(record: ProviderToolCallRecord, outcome: "sent" | "skipped" | "failed", reason?: string, silent = false): void {
+    if (record.tool) this.traceLifecycle("tool.response_" + outcome, {
+      tool: record.tool, toolSequence: record.toolSequence, reason, silent, providerEpoch: this.streamingSessionEpoch,
+    });
   }
 
   private scheduleProviderToolOperation(operation: () => Promise<void>): void {
@@ -1917,16 +1972,28 @@ export class LiveGatewaySession {
         notification,
       });
     }
-    if (!record.notification.unread && this.interruptedOffer?.taskId === record.taskId) {
-      this.interruptedOffer = undefined;
-    }
+    if (!record.notification.unread) this.resultOffers.delete(record.taskId);
     if (record.voiceDelivery !== "silent" && record.notification.unread && record.notification.announcedAt === undefined && notification) {
-      this.pendingNotifications.set(record.taskId, structuredClone(record));
+      this.queueNotification(record, "terminal");
     } else {
       this.pendingNotifications.delete(record.taskId);
       this.notificationDeliveryAttempts.delete(record.taskId);
     }
     this.scheduleNotificationFlush();
+  }
+
+  private queueNotification(record: TaskRecord, source: "terminal" | "reconnect"): void {
+    if (!this.pendingNotifications.has(record.taskId)) {
+      this.traceLifecycle("notification.queued", { taskId: record.taskId, source });
+      if (this.isVoiceBusyForNotification()) {
+        this.traceLifecycle("notification.deferred", { taskId: record.taskId, reason: "voice_busy" });
+      }
+    }
+    this.pendingNotifications.set(record.taskId, structuredClone(record));
+  }
+
+  private nextResultOfferRetry(): ResultOffer | undefined {
+    return [...this.resultOffers.values()].find((offer) => offer.retryAt !== undefined);
   }
 
   private scheduleNotificationFlush(): void {
@@ -1935,13 +2002,15 @@ export class LiveGatewaySession {
       !this.readySent ||
       this.notificationFlushRunning ||
       this.isVoiceBusyForNotification() ||
-      this.notificationRetryTimer !== undefined ||
-      (this.pendingNotifications.size === 0 && this.interruptedOffer?.retryAt === undefined)
+      this.notificationRetryTimer !== undefined
     ) {
       return;
     }
-    const quietMs = this.notificationReadyAt() - Date.now();
+    const retry = this.nextResultOfferRetry();
+    if (!retry && this.pendingNotifications.size === 0) return;
+    const quietMs = this.notificationReadyAt(retry) - Date.now();
     if (quietMs > 0) {
+      this.traceLifecycle("notification.deferred", { taskId: retry?.taskId, reason: "quiet_window", waitMs: quietMs });
       this.scheduleNotificationRetry(quietMs);
       return;
     }
@@ -1950,8 +2019,8 @@ export class LiveGatewaySession {
     });
   }
 
-  private notificationReadyAt(): number {
-    return Math.max(this.notificationQuietUntil, this.interruptedOffer?.retryAt ?? 0);
+  private notificationReadyAt(retry?: ResultOffer): number {
+    return Math.max(this.notificationQuietUntil, this.pendingNotifications.size ? 0 : retry?.retryAt ?? 0);
   }
 
   private async flushNotifications(): Promise<void> {
@@ -1965,13 +2034,14 @@ export class LiveGatewaySession {
     ) {
       return;
     }
-    if (this.interruptedOffer?.retryAt !== undefined) {
-      await this.retryInterruptedOffer(this.interruptedOffer);
+    const retry = this.nextResultOfferRetry();
+    if (retry?.retryAt !== undefined && retry.retryAt <= Date.now()) {
+      await this.retryInterruptedOffer(retry);
       return;
     }
     const candidates = [...this.pendingNotifications.values()];
     if (candidates.length === 0) return;
-    const single = this.hasBackgroundSpeech() && candidates.find(needsIndividualNotice);
+    const single = this.hasBackgroundSpeech() && (candidates.find(needsIndividualNotice) || candidates.find(hasSubstantiveResult));
     this.notificationFlushRunning = true;
     const records: TaskRecord[] = [];
     const epoch = this.streamingSessionEpoch;
@@ -2028,7 +2098,7 @@ export class LiveGatewaySession {
       }
 
       const { offerTaskId, ...notice } = this.hasBackgroundSpeech()
-        ? buildGeminiTaskNotice(records, this.offeredResultTaskId !== undefined || this.interruptedOffer?.canRespond === true)
+        ? buildGeminiTaskNotice(records)
         : { announcement: notificationDigest(records) };
       await this.sendNotificationSpeech(records.map((record) => record.taskId), notice, offerTaskId);
       for (const record of records) {
@@ -2058,7 +2128,7 @@ export class LiveGatewaySession {
       for (const record of records) {
         if (!this.claimedNotifications.has(record.taskId)) continue;
         this.releaseNotificationClaim(record.taskId);
-        if (this.interruptedOffer?.taskId !== record.taskId) this.retryNotification(record);
+        if (!this.resultOffers.has(record.taskId)) this.retryNotification(record);
       }
       if (!this.closing) {
         this.deps.logger.warn("task notification speech delivery failed", {
@@ -2072,22 +2142,23 @@ export class LiveGatewaySession {
     }
   }
 
-  private async retryInterruptedOffer(offer: InterruptedResultOffer): Promise<void> {
+  private async retryInterruptedOffer(offer: ResultOffer): Promise<void> {
     this.notificationFlushRunning = true;
     try {
       const task = await this.deps.taskSupervisor.get(this.ownerId!, offer.taskId);
-      if (this.closing || this.interruptedOffer !== offer) return;
+      if (this.closing || this.resultOffers.get(offer.taskId) !== offer) return;
       if (task?.status !== "completed" || !task.notification.unread) {
-        this.interruptedOffer = undefined;
+        this.resultOffers.delete(offer.taskId);
+        this.traceLifecycle("notification.retry_skipped", { taskId: offer.taskId, reason: "result_unavailable" });
         return;
       }
       if (this.isVoiceBusyForNotification() || this.notificationReadyAt() > Date.now()) return;
       // Consume the only replay before writing to Gemini, including ambiguous I/O failures.
       offer.retryAt = undefined;
-      const { offerTaskId, ...notice } = buildGeminiTaskNotice([task], false);
+      const { offerTaskId, ...notice } = buildGeminiTaskNotice([task]);
       if (offerTaskId === offer.taskId) await this.sendNotificationSpeech([offer.taskId], notice, offerTaskId, true);
     } catch {
-      if (this.interruptedOffer === offer) offer.retryAt = undefined;
+      if (this.resultOffers.get(offer.taskId) === offer) offer.retryAt = undefined;
       this.traceLifecycle("notification.retry_failed", { taskId: offer.taskId });
     } finally {
       this.notificationFlushRunning = false;
@@ -2098,10 +2169,13 @@ export class LiveGatewaySession {
   private async sendNotificationSpeech(
     taskIds: string[], notice: { announcement: string; read_task_id?: string }, offerTaskId?: string, isRetry = false,
   ): Promise<void> {
-    const speech: NotificationSpeech = { taskIds, offerTaskId, isRetry, hasAudio: false };
+    const kind = offerTaskId ? "offer" : notice.read_task_id ? "automatic" : "announcement";
+    const speech: NotificationSpeech = { taskIds, offerTaskId, kind, isRetry, hasAudio: false };
     this.notificationSpeech = speech;
     this.voiceHistory?.suppressNotification();
-    const context = `[HERMES_LIVE_TASK_EVENT_V1:${this.notificationToken}] ${JSON.stringify(notice)}`;
+    const context = `[HERMES_LIVE_TASK_EVENT_V1:${this.notificationToken}] ${JSON.stringify({
+      ...notice, ...(offerTaskId ? { offer_task_id: offerTaskId } : {}),
+    })}`;
     try {
       await withAbortAndDeadline(
         this.liveSession!.sendTaskNotification!({ context, announcement: notice.announcement }),
@@ -2109,7 +2183,7 @@ export class LiveGatewaySession {
         MAX_PROVIDER_IO_WAIT_MS,
         "Realtime provider task notification did not settle before the safety deadline.",
       );
-      for (const taskId of taskIds) this.traceLifecycle("notification.sent", { taskId, isRetry });
+      for (const taskId of taskIds) this.traceLifecycle("notification.sent", { taskId, kind, isRetry });
       if (this.notificationSpeech === speech) this.armNotificationResponseWatchdog();
     } catch (error) {
       if (this.notificationSpeech === speech) this.clearNotificationResponsePending("send_failed");
@@ -2150,6 +2224,7 @@ export class LiveGatewaySession {
     if (this.closing) return;
     const attempt = (this.notificationDeliveryAttempts.get(record.taskId) ?? 0) + 1;
     if (attempt >= MAX_NOTIFICATION_DELIVERY_ATTEMPTS) {
+      this.traceLifecycle("notification.retry_exhausted", { taskId: record.taskId, reason: "handoff_failed" });
       this.notificationDeliveryAttempts.delete(record.taskId);
       // Stop automatic retries for this live session while leaving the durable
       // unread inbox item untouched. A reconnect receives a fresh snapshot and
@@ -2241,7 +2316,7 @@ export class LiveGatewaySession {
     this.pendingNotifications.clear();
     this.notificationDeliveryAttempts.clear();
     this.clearNotificationResponsePending();
-    this.interruptedOffer = undefined;
+    this.resultOffers.clear();
     this.providerToolOperations.length = 0;
     this.cancelAgentTurn();
     this.abort.abort(new Error("Voice session detached."));
@@ -2391,17 +2466,24 @@ export class LiveGatewaySession {
     }
     if (!speech) return;
     const phase = outcome === "completed" && !speech.hasAudio ? "completed_without_audio" : outcome;
-    for (const taskId of speech.taskIds) this.traceLifecycle("notification." + phase, { taskId, isRetry: speech.isRetry });
+    for (const taskId of speech.taskIds) {
+      this.traceLifecycle("notification." + phase, { taskId, kind: speech.kind, hasAudio: speech.hasAudio, isRetry: speech.isRetry });
+    }
     if (!speech.offerTaskId) return;
     if (outcome === "completed" && speech.hasAudio) {
-      this.offeredResultTaskId = speech.offerTaskId;
-      this.interruptedOffer = undefined;
+      this.resultOffers.set(speech.offerTaskId, { taskId: speech.offerTaskId, canRespond: true });
     } else if (outcome === "interrupted") {
-      this.interruptedOffer = {
-        taskId: speech.offerTaskId,
-        canRespond: speech.hasAudio || (speech.isRetry && this.interruptedOffer?.canRespond === true),
+      const taskId = speech.offerTaskId;
+      const canRespond = speech.hasAudio || this.resultOffers.get(taskId)?.canRespond === true;
+      this.resultOffers.set(taskId, {
+        taskId,
+        canRespond,
         ...(speech.isRetry ? {} : { retryAt: Date.now() + INTERRUPTED_OFFER_QUIET_MS }),
-      };
+      });
+      this.traceLifecycle(speech.isRetry ? "notification.retry_exhausted" : "notification.retry_scheduled", {
+        taskId, reason: "interrupted", canRespond,
+      });
+      if (speech.isRetry && !canRespond) this.resultOffers.delete(taskId);
     }
   }
 }
@@ -2473,6 +2555,10 @@ function taskInboxPriority(record: TaskRecord): number {
   return record.status === "queued" ? 1 : 0;
 }
 
+function taskOutcomeTime(record: TaskRecord): number {
+  return [...record.events].reverse().find((event) => event.type === record.status)?.timestamp ?? record.createdAt;
+}
+
 function mergeTaskRecords(records: TaskRecord[]): TaskRecord[] {
   const newestByTaskId = new Map<string, TaskRecord>();
   for (const record of records) {
@@ -2500,8 +2586,11 @@ function notificationDigest(records: TaskRecord[]): string {
 }
 
 function needsIndividualNotice(record: TaskRecord): boolean {
-  if (record.status !== "completed" || !record.output?.trim()) return false;
-  return record.voiceDelivery === "automatic" || isShortConfirmation(record);
+  return hasSubstantiveResult(record) && (record.voiceDelivery === "automatic" || isShortConfirmation(record));
+}
+
+function hasSubstantiveResult(record: TaskRecord): boolean {
+  return record.status === "completed" && Boolean(record.output?.trim());
 }
 
 function isShortConfirmation(record: TaskRecord): boolean {
@@ -2510,9 +2599,7 @@ function isShortConfirmation(record: TaskRecord): boolean {
     && (record.output?.trim().length ?? 0) <= MAX_CONFIRMATION_CHARS;
 }
 
-function buildGeminiTaskNotice(
-  records: TaskRecord[], hasOutstandingOffer: boolean,
-): { announcement: string; offerTaskId?: string; read_task_id?: string } {
+function buildGeminiTaskNotice(records: TaskRecord[]): { announcement: string; offerTaskId?: string; read_task_id?: string } {
   if (records.length !== 1) return { announcement: notificationDigest(records) };
   const [task] = records;
   switch (task.status) {
@@ -2521,9 +2608,7 @@ function buildGeminiTaskNotice(
       if (needsIndividualNotice(task)) {
         return { announcement: "The background task is finished.", read_task_id: task.taskId };
       }
-      return hasOutstandingOffer
-        ? { announcement: "Another background result is ready. Ask for the one you want to hear." }
-        : { announcement: "The background result is ready. Would you like to hear it?", offerTaskId: task.taskId };
+      return { announcement: "The background result is ready. Would you like to hear it?", offerTaskId: task.taskId };
     case "failed":
       return { announcement: "The background task failed." };
     case "cancelled":
@@ -2706,6 +2791,7 @@ function taskInboxSpokenSummary(records: readonly TaskRecord[], includeCompleted
     ? "no background tasks are active"
     : `${active === 1 ? "one" : active} background ${active === 1 ? "task is" : "tasks are"} active`);
   if (finished > 0) parts.push(`${finished === 1 ? "one task is" : `${finished} tasks are`} finished in the inbox`);
+  else if (includeCompleted) parts.push("no recent tasks have a confirmed finished state");
   if (uncertain > 0) parts.push(`${uncertain === 1 ? "one task has" : `${uncertain} tasks have`} an uncertain state`);
   const sentence = parts.join(", and ");
   return `${sentence[0]!.toUpperCase()}${sentence.slice(1)}.`;

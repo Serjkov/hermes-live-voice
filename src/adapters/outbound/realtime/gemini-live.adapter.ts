@@ -350,11 +350,11 @@ class GeminiStreamingSession implements LiveModelSession {
     return false;
   }
 
-  async sendToolResponse(call: LiveToolCall, response: Record<string, unknown>, options?: LiveToolResponseOptions) {
+  async sendToolResponse(call: LiveToolCall, response: Record<string, unknown>, options?: LiveToolResponseOptions): Promise<void | false> {
     const owner = this.calls.get(call);
-    if (owner?.epoch === this.epoch && !this.isClosed) {
-      await this.activeSession?.sendToolResponse(owner.original, response, options);
-    }
+    const session = this.activeSession;
+    if (owner?.epoch !== this.epoch || this.isClosed || !session) return false;
+    await session.sendToolResponse(owner.original, response, options);
   }
 
   async sendTaskNotification(notification: LiveTaskNotification): Promise<void> {

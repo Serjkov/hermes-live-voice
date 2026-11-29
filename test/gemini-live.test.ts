@@ -101,7 +101,7 @@ describe("Gemini Live adapter helpers", () => {
     expect(declarations[0]).toMatchObject({
       name: "continue_hermes_conversation",
       behavior: "NON_BLOCKING",
-      description: expect.stringMatching(/interactive answer in the current conversation.*current information, tool-assisted research, diagnostics/u),
+      description: expect.stringMatching(/interactive answer requiring personal memory.*reliable verification.*current information.*requests for more detail directly/u),
       parametersJsonSchema: {
         properties: { message: { description: expect.stringContaining("without repeating conversation history") } },
       },
@@ -254,7 +254,7 @@ describe("Gemini Live adapter helpers", () => {
     replacement.callbacks.onmessage(tool);
     const newCall = onEvent.mock.lastCall![0].call;
     expect(newCall.id).not.toEqual(oldCall.id);
-    await session.sendToolResponse(oldCall, {}, { silent: true });
+    await expect(session.sendToolResponse(oldCall, {}, { silent: true })).resolves.toBe(false);
     await session.sendToolResponse(newCall, {}, { silent: true });
     expect(retired.sendToolResponse).not.toHaveBeenCalled();
     expect(replacement.sendToolResponse.mock.lastCall![0].functionResponses[0]).toMatchObject({

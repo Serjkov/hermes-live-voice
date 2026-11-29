@@ -12,6 +12,7 @@ const PUBLIC_SUMMARY_CHARS = 4_000;
 
 export interface ProjectTaskOptions {
   includeOutput?: boolean;
+  metadataOnly?: boolean;
 }
 
 export function projectTaskSnapshot(record: TaskRecord, options: ProjectTaskOptions = {}): PublicTaskSnapshot {
@@ -32,6 +33,7 @@ export function projectTaskSnapshot(record: TaskRecord, options: ProjectTaskOpti
     ...(finishedAt === undefined ? {} : { finishedAt }),
   };
 
+  if (options.metadataOnly) return snapshot;
   if (state === "completed") {
     snapshot.result = {
       summary: summarizeOutput(record.output),

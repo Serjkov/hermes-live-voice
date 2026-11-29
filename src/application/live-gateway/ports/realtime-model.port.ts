@@ -103,7 +103,8 @@ export interface LiveModelSession {
   cancelResponse(reason?: string, truncate?: RealtimeResponseTruncation): Promise<boolean>;
   /** Retire the uncorrelatable output stream before accepting replacement input. */
   restartStreamingSession?(replayRecentAudio: boolean): Promise<void>;
-  sendToolResponse(call: LiveToolCall, response: Record<string, unknown>, options?: LiveToolResponseOptions): Promise<void>;
+  /** Returns false when the provider connection that owned the call has retired. */
+  sendToolResponse(call: LiveToolCall, response: Record<string, unknown>, options?: LiveToolResponseOptions): Promise<void | false>;
   sendTaskNotification?(notification: LiveTaskNotification): Promise<void>;
   close(): Promise<void>;
 }

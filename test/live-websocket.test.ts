@@ -110,7 +110,7 @@ describe("live gateway WebSocket", () => {
       conversationalDelegation: true,
       captureAudioTranscripts: true,
       availableTools: expect.arrayContaining(["continue_hermes_conversation", "start_background_task"]),
-      systemInstruction: expect.stringMatching(/Agent turn: Use continue_hermes_conversation.*current information, tool-assisted research, interactive technical diagnostics/u),
+      systemInstruction: expect.stringMatching(/Agent turn: Use continue_hermes_conversation.*current information, tool-assisted research, or interactive technical diagnostics/u),
     });
     expect(hermes.sessions.size).toBe(0);
     expect(provider.latest.params.streamingConversation).toBeUndefined();
@@ -388,9 +388,8 @@ describe("live gateway WebSocket", () => {
     expect(summary).toMatchObject({
       active_task_ids: [activeTaskId], recent_finished_task_ids: [oldTaskId],
       agent_turn: { request: "Explain the new inventory scope", execution_status: "running" },
+      spoken_response: expect.stringMatching(/one background task is active.*one task is finished.*conversational Hermes request is running/i),
     });
-    expect(await callVoiceTool(provider, "brief-work-status", "list_background_tasks", { summary_only: true }))
-      .toMatchObject({ spoken_response: expect.stringMatching(/one background task is active.*one task is finished.*conversational Hermes request is running/i) });
     expect(await callVoiceTool(provider, "exact-new", "get_background_task", { task_id: activeTaskId, include_output: true }))
       .not.toHaveProperty("task.result");
     expect(await callVoiceTool(provider, "exact-old", "get_background_task", { task_id: oldTaskId, include_output: true }))
@@ -2173,6 +2172,7 @@ describe("transport, tool-call, and notification safety", () => {
 
   it("closes a client that outruns the bounded inbound queue", async () => {
     const provider = new RecordingLiveAdapter();
+    const logger = { ...fakeLogger(), info: vi.fn() };
     const blocked = deferred<void>();
     provider.sessionFactory = (params) => {
       const session = new RecordingLiveSession(params);
@@ -2180,14 +2180,23 @@ describe("transport, tool-call, and notification safety", () => {
       session.closeBehavior = async () => blocked.resolve();
       return session;
     };
-    const server = await startTestServer({ config: testConfig(), hermes: new HermesHarness(), provider });
+    const server = await startTestServer({
+      config: testConfig({ tasks: { traceLifecycle: true } }), hermes: new HermesHarness(), provider, logger,
+    });
     const client = await readyClient(server.url);
+    send(client.socket, { type: "text.input", text: "Blocked input that must not be logged" });
+    await waitUntil(() => provider.latest.textInputs.length === 1);
     for (let index = 0; index < 270; index += 1) {
       send(client.socket, { type: "text.input", id: `flood_${index}`, text: "queued" });
     }
     await expect(client.messages.wait("session.error", (message) => message.code === "client_input_backpressure")).resolves
       .toMatchObject({ recoverable: false });
     await expect(client.messages.waitForClose()).resolves.toMatchObject({ code: 1009 });
+    expect(logger.info).toHaveBeenCalledWith("Sunny task lifecycle", expect.objectContaining({
+      event: "client.input_backpressure", exceededMessageLimit: true, exceededByteLimit: false,
+      inFlightType: "text.input", inFlightMs: expect.any(Number), isStreamingSessionRestarting: false,
+    }));
+    expect(JSON.stringify(logger.info.mock.calls)).not.toContain("Blocked input that must not be logged");
   });
 
   it("keeps response.cancel separate from durable task cancellation", async () => {
@@ -2244,46 +2253,44 @@ describe("transport, tool-call, and notification safety", () => {
     expect(hermes.stopCalls).toEqual([]);
   });
 
-  it("returns a bounded spoken inbox count only when a provider requests summary-only status", async () => {
+  it("defaults to a spoken overview and leaves detailed history available", async () => {
     const hermes = new HermesHarness();
     const provider = new RecordingLiveAdapter();
     const server = await startTestServer({ config: testConfig(), hermes, provider });
-    await readyClient(server.url);
+    const client = await readyClient(server.url);
 
     provider.emit({
       type: "tool_call",
       call: {
         id: "summary_only_status",
         name: "list_background_tasks",
-        args: { include_completed: true, summary_only: true },
+        args: {},
       },
     });
     await expect(provider.latest.toolResponses.wait((entry) => entry.call.id === "summary_only_status")).resolves
       .toMatchObject({ response: { ok: true, tasks: [], spoken_response: "Your background task inbox is empty." } });
 
-    provider.emit({ type: "tool_call", call: backgroundTaskCall("summary_active_task", "Keep this task active") });
-    await provider.latest.toolResponses.wait((entry) => entry.call.id === "summary_active_task");
-    provider.emit({
-      type: "tool_call",
-      call: {
-        id: "summary_with_active",
-        name: "list_background_tasks",
-        args: { include_completed: true, summary_only: true },
-      },
-    });
-    await expect(provider.latest.toolResponses.wait((entry) => entry.call.id === "summary_with_active")).resolves
-      .toMatchObject({ response: { spoken_response: "One background task is active." } });
-
-    provider.emit({
-      type: "tool_call",
-      call: {
-        id: "detailed_status",
-        name: "list_background_tasks",
-        args: { include_completed: true },
-      },
-    });
-    const detailed = await provider.latest.toolResponses.wait((entry) => entry.call.id === "detailed_status");
-    expect(detailed.response).not.toHaveProperty("spoken_response");
+    const taskIds: string[] = [];
+    for (let index = 0; index < 6; index += 1) {
+      const assignment = `Historical task ${index}`;
+      const taskId = await submitVoiceTask(provider, assignment);
+      taskIds.push(taskId);
+      await waitUntil(() => hermes.startCalls.length === index + 1);
+      hermes.complete(hermes.runIdForInput(assignment), `Retained body ${index}`);
+      await client.messages.wait("task.completed", (message) => message.taskId === taskId);
+    }
+    const overview = await callVoiceTool(provider, "default-overview", "list_background_tasks");
+    expect(overview).toMatchObject({ spoken_response: expect.stringMatching(/no background tasks are active.*5 tasks are finished/i),
+      has_older_tasks: true, truncated: false });
+    expect(overview.tasks).toHaveLength(5);
+    expect(overview.tasks).not.toContainEqual(expect.objectContaining({ taskId: taskIds[0] }));
+    expect(JSON.stringify(overview)).not.toContain("Retained body");
+    const detailed = await callVoiceTool(provider, "detailed-status", "list_background_tasks", { summary_only: false });
+    expect(detailed).not.toHaveProperty("spoken_response");
+    expect(detailed.tasks).toHaveLength(6);
+    expect(detailed.tasks).toContainEqual(expect.objectContaining({
+      taskId: taskIds[0], result: expect.objectContaining({ summary: "Retained body 0" }),
+    }));
   });
 
   it("keeps the running task visible by voice behind a full newer queue", async () => {
@@ -2408,6 +2415,26 @@ describe("transport, tool-call, and notification safety", () => {
     hermes.complete(runId, "Still completed");
     await expect(client.messages.wait("task.completed", (message) => message.taskId === taskId)).resolves
       .toMatchObject({ result: { output: "Still completed" } });
+  });
+
+  it("keeps identical assignments from different voice connections independent", async () => {
+    const hermes = new HermesHarness();
+    const provider = new RecordingLiveAdapter();
+    const server = await startTestServer({ config: testConfig(), hermes, provider });
+    const firstClient = await readyClient(server.url, { protocolVersion: 6 });
+    const assignment = "Compare two versions of an educational atlas";
+    const firstTaskId = await submitVoiceTask(provider, assignment);
+    await waitUntil(() => hermes.startCalls.length === 1);
+    send(firstClient.socket, { type: "session.close" });
+    await firstClient.messages.waitForClose();
+
+    const secondClient = await readyClient(server.url, { protocolVersion: 6, expectedSnapshotReason: "reconnect" });
+    const secondTaskId = await submitVoiceTask(provider, assignment);
+    expect(secondTaskId).not.toBe(firstTaskId);
+    hermes.complete(hermes.runIdForInput(assignment), "First comparison");
+    await secondClient.messages.wait("task.completed", (message) => message.taskId === firstTaskId);
+    await secondClient.messages.wait("task.started", (message) => message.taskId === secondTaskId);
+    expect(hermes.startCalls.map((call) => call.input)).toEqual([assignment, assignment]);
   });
 
   it("waits for provider idle before injecting a generic notification with no raw task data", async () => {
@@ -2752,23 +2779,62 @@ describe("transport, tool-call, and notification safety", () => {
     await provider.latest.notifications.wait();
     emitGeminiSpeech(provider);
     await callVoiceTool(provider, "private-read-id", "get_background_task", { task_id: taskId, include_output: true });
+    await callVoiceTool(provider, "private-list-id", "list_background_tasks");
     const events = logger.info.mock.calls.filter(([message]) => message === "Sunny task lifecycle");
     if (!traceLifecycle) expect(events).toEqual([]);
     else {
       expect(events.map(([, fields]) => fields)).toEqual(expect.arrayContaining([
         expect.objectContaining({ event: "tool.received", tool: "start_background_task" }),
+        expect.objectContaining({ event: "tool.response_sent", tool: "start_background_task", toolSequence: 1 }),
         expect.objectContaining({ event: "background.state", taskId, state: "completed" }),
+        expect.objectContaining({ event: "notification.queued", taskId, source: "terminal" }),
         expect.objectContaining({ event: "notification.sent", taskId }),
-        expect.objectContaining({ event: "notification.completed", taskId }),
+        expect.objectContaining({ event: "notification.completed", taskId, hasAudio: true }),
+        expect.objectContaining({ event: "notification.result_resolved", taskId, reason: "exact_read" }),
+        expect.objectContaining({ event: "status.listed", includeCompleted: true, summaryOnly: true, taskCount: 1 }),
         expect.objectContaining({ event: "tool.finished", tool: "get_background_task", taskId }),
       ]));
-      for (const secret of [privateAssignment, privateResult, "private-read-id"]) {
+      for (const secret of [privateAssignment, privateResult, "private-read-id", "private-list-id"]) {
         expect(JSON.stringify(events)).not.toContain(secret);
       }
     }
   });
 
-  it("does not offer an arbitrary result when several tasks complete together", async () => {
+  it("keeps a second offer retryable after an audible first offer exhausts its retry", async () => {
+    const { hermes, provider, client } = await startStreamingAgentTest();
+    const firstTaskId = await submitVoiceTask(provider, "First interrupted report", "offer");
+    const secondTaskId = await submitVoiceTask(provider, "Second interrupted report", "offer");
+    const waitForOffer = (taskId: string) =>
+      provider.latest.notifications.wait((notice) => notice.context.includes(`"offer_task_id":"${taskId}"`), 3_500);
+    const interruptWithAudio = async () => {
+      provider.emit({ type: "response", status: "started" });
+      provider.emit({ type: "audio", audio: { data: "AAA=", mimeType: "audio/pcm;rate=24000" } });
+      provider.emit({ type: "conversation_input_started" });
+      await client.messages.wait("response.cancelled");
+      provider.emit({ type: "conversation_input_stopped" });
+      emitGeminiSpeech(provider);
+    };
+
+    await waitUntil(() => hermes.startCalls.length === 1);
+    hermes.complete(hermes.runIdForInput("First interrupted report"), "First result");
+    await waitForOffer(firstTaskId);
+    await interruptWithAudio();
+    await waitForOffer(firstTaskId);
+    await interruptWithAudio();
+
+    await waitUntil(() => hermes.startCalls.length === 2);
+    hermes.complete(hermes.runIdForInput("Second interrupted report"), "Second result");
+    await waitForOffer(secondTaskId);
+    await interruptWithAudio();
+    await waitForOffer(secondTaskId);
+    emitGeminiSpeech(provider);
+    expect(await callVoiceTool(provider, "read-second-offer", "get_background_task", {
+      task_id: secondTaskId, offer_action: "read",
+    })).toMatchObject({ ok: true, task: { taskId: secondTaskId, result: { output: "Second result" } } });
+    expect(provider.latest.notificationCalls).toHaveLength(4);
+  }, 11_000);
+
+  it("offers simultaneous results separately and asks for clarification on an ambiguous reply", async () => {
     const hermes = new HermesHarness();
     const provider = new RecordingLiveAdapter();
     const config = testConfig();
@@ -2784,13 +2850,17 @@ describe("transport, tool-call, and notification safety", () => {
     for (const taskId of taskIds) await client.messages.wait("task.completed", (message) => message.taskId === taskId);
     expect(provider.latest.notifications.items).toEqual([]);
     provider.emit({ type: "response", status: "completed" });
-    const notice = await provider.latest.notifications.wait();
-    expect(notice.announcement).toContain("2 background tasks");
-    expect(notice.context).not.toContain("read_task_id");
-    provider.emit({ type: "response", status: "completed" });
-    provider.emit({ type: "tool_call", call: { id: "ambiguous_yes", name: "get_background_task", args: { offer_action: "read" } } });
-    await expect(provider.latest.toolResponses.wait((entry) => entry.call.id === "ambiguous_yes"))
-      .resolves.toMatchObject({ response: { ok: false, error: expect.stringContaining("Ask which") } });
+    for (const taskId of taskIds) {
+      const notice = await provider.latest.notifications.wait();
+      expect(notice.context).toContain(`"offer_task_id":"${taskId}"`);
+      emitGeminiSpeech(provider);
+    }
+    expect(await callVoiceTool(provider, "ambiguous_yes", "get_background_task", { offer_action: "read" }))
+      .toMatchObject({ ok: false, error: expect.stringContaining("Ask which") });
+    expect(await callVoiceTool(provider, "defer-second", "get_background_task", { offer_action: "later", task_id: taskIds[1] }))
+      .toMatchObject({ ok: true });
+    expect(await callVoiceTool(provider, "accept-first", "get_background_task", { offer_action: "read" }))
+      .toMatchObject({ ok: true, task: { taskId: taskIds[0], result: { output: "First substantive result" } } });
   });
 
   it.each(["automatic", "confirmation", "silent", "offer"] as const)("retains %s voice delivery through a reconnect", async (mode) => {
