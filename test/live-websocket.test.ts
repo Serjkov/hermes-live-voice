@@ -4,6 +4,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSy
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import WebSocket, { WebSocketServer } from "ws";
+import type { LiveConnectParameters, LiveServerMessage } from "@google/genai";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AppConfig } from "../src/config.js";
 import type { Logger } from "../src/logger.js";
@@ -36,6 +37,7 @@ import type {
 import { startServer } from "../src/adapters/inbound/http/server.js";
 import { VOICE_LIVE_TURN_NOTE } from "../src/application/live-gateway/hermes-voice-instructions.js";
 import { LocalVoiceHistory } from "../src/adapters/outbound/hermes/local-voice-history.js";
+import { GeminiLiveAdapter } from "../src/adapters/outbound/realtime/gemini-live.adapter.js";
 import { createLiveModelAdapter } from "../src/adapters/outbound/realtime/factory.js";
 import { FileTaskStore } from "../src/adapters/outbound/task-store/file-task-store.js";
 import { TaskSupervisor } from "../src/application/task-supervisor/task-supervisor.js";
@@ -2027,6 +2029,72 @@ describe("realtime provider lifecycle boundaries", () => {
     await expect(client.messages.wait("session.error", (message) => message.code === "realtime_provider_closed")).resolves
       .toMatchObject({ recoverable: true });
     await expect(client.messages.waitForClose()).resolves.toMatchObject({ code: 1011 });
+  });
+
+  it("keeps the client, task subscription and history through Gemini resumption without queuing microphone frames or replaying a tool", async () => {
+    const config = testConfig({ server: { providerReadyTimeoutMs: 2_000 } });
+    config.realtime.provider = "gemini";
+    config.gemini.apiKey = "fixture";
+    config.gemini.sessionResumption = true;
+    config.voiceHistory = { hermesHome: dirname(config.tasks.stateFile) };
+    const history = { accept: vi.fn(), interrupt: vi.fn(), suppressNotification: vi.fn(), finish: vi.fn(async () => {}) };
+    const capture = vi.spyOn(LocalVoiceHistory.prototype, "capture").mockReturnValue(history);
+    const hermes = new HermesHarness();
+    const provider = new GeminiLiveAdapter(config.gemini);
+    const sockets: Array<ReturnType<typeof createSocket>> = [];
+    function createSocket(params: LiveConnectParameters) {
+      let setupComplete!: (session: object) => void;
+      const ready = new Promise<object>((resolve) => { setupComplete = resolve; });
+      const message = (event: Partial<LiveServerMessage>) => params.callbacks.onmessage(event as LiveServerMessage);
+      const close = (code: number) => params.callbacks.onclose?.({ code, reason: "" } as CloseEvent);
+      const session = { sendRealtimeInput: vi.fn(), sendToolResponse: vi.fn(), close: () => close(1000) };
+      return { params, ready, message, close, session, setup: () => setupComplete(session) };
+    }
+    vi.spyOn(provider as any, "createClient").mockReturnValue({ live: { connect: (params: LiveConnectParameters) => {
+      const socket = createSocket(params);
+      sockets.push(socket);
+      if (sockets.length === 1) socket.setup();
+      return socket.ready;
+    } } });
+    const server = await startTestServer({ config, hermes, provider });
+    const client = await readyClient(server.url, { protocolVersion: 6 });
+    const original = sockets[0]!;
+    const call = backgroundTaskCall("resumption_tool", "Isolated background assignment");
+    original.message({ toolCall: { functionCalls: [call] } });
+    await waitUntil(() => original.session.sendToolResponse.mock.calls.length === 1 && hermes.startCalls.length === 1);
+    const response = original.session.sendToolResponse.mock.calls[0]![0].functionResponses[0];
+    const taskId = response.response.task_id;
+    original.message({ serverContent: { turnComplete: true } });
+    original.message({ sessionResumptionUpdate: { resumable: true, newHandle: "fixture-private-handle" } });
+    await client.messages.wait("response.completed");
+    original.close(1006);
+    await waitUntil(() => sockets.length === 2);
+    const resumed = sockets[1]!;
+    expect(resumed.params.config?.sessionResumption).toEqual({ handle: "fixture-private-handle" });
+    for (let index = 0; index < 300; index += 1) {
+      send(client.socket, { type: "audio.input", data: "AAE=", mimeType: "audio/pcm;rate=16000" });
+    }
+    send(client.socket, { type: "task.get", id: "during_setup", taskId });
+    await expect(client.messages.wait("session.error")).resolves.toMatchObject({
+      code: "realtime_provider_input_dropped", recoverable: true,
+    });
+    await expect(client.messages.wait("task.snapshot", (event) => event.requestId === "during_setup"))
+      .resolves.toMatchObject({ tasks: [{ taskId }] });
+    expect(resumed.session.sendRealtimeInput).not.toHaveBeenCalled();
+    resumed.setup();
+    await new Promise<void>((resolve) => setTimeout(resolve, 400));
+    send(client.socket, { type: "text.input", text: "New request after recovery" });
+    await waitUntil(() => resumed.session.sendRealtimeInput.mock.calls.length === 1);
+    resumed.message({ toolCall: { functionCalls: [call] } });
+    resumed.message({ serverContent: { inputTranscription: { text: "Transcribed after recovery", finished: true } } });
+    await client.messages.wait("transcript.delta");
+    expect(history.accept).toHaveBeenCalledWith(expect.objectContaining({ text: "Transcribed after recovery", audioTranscript: true }));
+    expect(resumed.session.sendToolResponse).not.toHaveBeenCalled();
+    expect(hermes.startCalls).toHaveLength(1);
+    expect(hermes.stopCalls).toHaveLength(0);
+    expect(capture).toHaveBeenCalledTimes(1);
+    expect(history.finish).not.toHaveBeenCalled();
+    expect(client.socket.readyState).toBe(WebSocket.OPEN);
   });
 
   it("keeps accepted Hermes work durable when the realtime provider dies", async () => {

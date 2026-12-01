@@ -179,6 +179,10 @@ export class LiveGatewaySession {
   private finalAgentVoice?: { request: AgentRequest; hasAudio: boolean };
   private needsFreshResponseStart = false;
   private isStreamingSessionRestarting = false;
+  private isProviderRecovering = false;
+  private isAwaitingResumedInput = false;
+  private didReportRecoveryInputLoss = false;
+  private lastProviderReconnectEpoch = 0;
   private streamingSessionEpoch = 0;
   private hasStreamingVoiceActivity = false;
   private providerPlaybackUntil = 0;
@@ -316,6 +320,7 @@ export class LiveGatewaySession {
         ),
         availableTools: this.availableProviderTools(),
         safetyIdentifier: safetyIdentifierForSessionKey(this.sessionKey),
+        setupTimeoutMs: this.deps.config.server.providerReadyTimeoutMs,
         callbacks: {
           onOpen: () => {
             providerOpened = true;
@@ -346,6 +351,14 @@ export class LiveGatewaySession {
             if (!this.closing) {
               this.fail("realtime_provider_error", new Error("Realtime provider reported an error."), true);
             }
+          },
+          canResume: () => this.readySent && !this.closing && !this.isVoiceBusyForNotification(false)
+            && this.pendingProviderToolCalls === 0 && !this.finalAgentVoice && this.providerPlaybackUntil <= Date.now(),
+          onRecovering: (interrupted) => this.startProviderRecovery(interrupted),
+          onRecovered: (resumed) => this.finishProviderRecovery(resumed),
+          onResumedInput: () => {
+            this.isAwaitingResumedInput = false;
+            this.scheduleNotificationFlush();
           },
           onEvent: (event) => {
             if (this.closing) return;
@@ -553,6 +566,13 @@ export class LiveGatewaySession {
       return;
     }
 
+    const isProviderInput = message.type === "audio.input" || message.type === "audio.end" || message.type === "text.input";
+    const recoveryRequestId = message.type === "text.input" ? message.id : undefined;
+    if (isProviderInput && this.isProviderRecovering) {
+      this.reportRecoveryInputLoss(recoveryRequestId);
+      return;
+    }
+    const providerEpoch = this.streamingSessionEpoch;
     this.pendingClientMessages += 1;
     this.pendingClientBytes += bytes;
     const isPreemptive = isPreemptiveClientControl(message, Boolean(this.liveSession));
@@ -560,6 +580,10 @@ export class LiveGatewaySession {
     const processMessage = async () => {
       try {
         if (!this.closing && !this.clientInputOverflowed) {
+          if (isProviderInput && providerEpoch < this.lastProviderReconnectEpoch) {
+            this.reportRecoveryInputLoss(recoveryRequestId);
+            return;
+          }
           if (traceQueueHead) this.clientQueueHead = { type: message.type, startedAt: Date.now() };
           await this.handleClientMessage(message);
           this.clientMessageErrors = 0;
@@ -621,7 +645,7 @@ export class LiveGatewaySession {
           this.clearNotificationResponsePending("interrupted");
         }
         this.userSpeaking = false;
-        await this.forwardRealtimeClientInput("text", () => this.liveSession!.sendText(message.text), true);
+        await this.forwardRealtimeClientInput("text", () => this.liveSession!.sendText(message.text), true, message.id);
         return;
       case "response.cancel":
         if (this.providerResponseActive) this.voiceHistory?.interrupt();
@@ -895,7 +919,7 @@ export class LiveGatewaySession {
     } : null;
   }
 
-  private cancelAgentTurn(replayRecentAudio = false): boolean {
+  private cancelAgentTurn(replayRecentAudio = false, restartProvider = true): boolean {
     if (this.finalAgentVoice) {
       this.setAgentVoice(this.finalAgentVoice.request, "interrupted");
       this.finalAgentVoice = undefined;
@@ -909,7 +933,7 @@ export class LiveGatewaySession {
     this.setAgentVoice(turn.status, "interrupted");
     turn.abort.abort();
     if (turn.speech) {
-      this.cancelAgentSpeech(turn, turn.speech, replayRecentAudio);
+      this.cancelAgentSpeech(turn, turn.speech, replayRecentAudio, restartProvider);
       return true;
     }
     queueMicrotask(() => {
@@ -920,7 +944,7 @@ export class LiveGatewaySession {
     return true;
   }
 
-  private cancelAgentSpeech(turn: AgentTurn, speech: AgentTurnSpeech, replayRecentAudio: boolean): void {
+  private cancelAgentSpeech(turn: AgentTurn, speech: AgentTurnSpeech, replayRecentAudio: boolean, restartProvider: boolean): void {
     // turnComplete is not correlated with a FunctionResponse, so even between
     // fragments it cannot prove that Gemini has no more output for this call.
     const shouldRestartProvider = speech.hasSent || !speech.isAcknowledged || this.providerResponseActive;
@@ -931,7 +955,7 @@ export class LiveGatewaySession {
     clearTimeout(speech.boundary?.deadline);
     speech.boundary = undefined;
     if (this.closing) return;
-    this.clearStreamingPlayback();
+    if (restartProvider) this.clearStreamingPlayback();
     this.deps.logger.debug("cancelled streaming Agent speech", {
       sessionId: this.id, shouldRestartProvider, replayRecentAudio, hasSent: speech.hasSent,
       playbackMs: Math.max(0, speech.playbackUntil - Date.now()),
@@ -939,7 +963,7 @@ export class LiveGatewaySession {
     // Attempt the terminal response on the old socket before retiring it. A
     // cancelled result never waits for a possibly stalled fragment send.
     void this.finishAgentSpeech(turn, speech, true);
-    if (shouldRestartProvider) this.restartStreamingSession(replayRecentAudio);
+    if (restartProvider && shouldRestartProvider) this.restartStreamingSession(replayRecentAudio);
   }
 
   private cancelStreamingPlayback(replayRecentAudio: boolean): void {
@@ -981,6 +1005,38 @@ export class LiveGatewaySession {
       this.fail("agent_speech_recovery_failed", new Error("Gemini streaming recovery failed. Reconnect and repeat the request."), false);
       void this.closeClientAfterCleanup(1011, "conversational speech recovery failed");
     });
+  }
+
+  private startProviderRecovery(interrupted: boolean): void {
+    if (this.closing) return;
+    this.isProviderRecovering = true;
+    this.isAwaitingResumedInput = false;
+    this.didReportRecoveryInputLoss = false;
+    this.lastProviderReconnectEpoch = ++this.streamingSessionEpoch;
+    this.traceLifecycle("provider.reconnect_started", { interrupted });
+    if (!interrupted) return;
+    this.cancelAgentTurn(false, false);
+    this.userSpeaking = false;
+    this.hasStreamingVoiceActivity = false;
+    this.clearStreamingPlayback();
+    this.fail("realtime_provider_turn_interrupted", new Error("Voice connection was interrupted. Repeat the unfinished request if needed."), true);
+  }
+
+  private finishProviderRecovery(resumed: boolean): void {
+    if (this.closing) return;
+    this.isProviderRecovering = false;
+    this.isAwaitingResumedInput = resumed;
+    this.traceLifecycle("provider.reconnect_ready", { resumed });
+    if (!resumed) {
+      this.send({ type: "log", level: "warn", message: "Gemini reconnected with a fresh conversation. Previous model context is unavailable." });
+    }
+    this.scheduleNotificationFlush();
+  }
+
+  private reportRecoveryInputLoss(requestId?: string): void {
+    if (this.didReportRecoveryInputLoss && !requestId) return;
+    this.didReportRecoveryInputLoss = true;
+    this.fail("realtime_provider_input_dropped", new Error("Voice connection is recovering. Input was not sent; repeat the request when it reconnects."), true, requestId);
   }
 
   private startAgentSpeech(turn: AgentTurn, speech: AgentTurnSpeech): void {
@@ -1395,7 +1451,7 @@ export class LiveGatewaySession {
     this.traceLifecycle("notification.result_resolved", { taskId, reason });
   }
 
-  private enqueueProviderToolCall(call: LiveToolCall): void {
+  private enqueueProviderToolCall(call: LiveToolCall, resumed = false): void {
     let id: string;
     let fingerprint: string;
     try {
@@ -1415,6 +1471,7 @@ export class LiveGatewaySession {
         return;
       }
       if (existing.cancelled || existing.state !== "done") return;
+      if (resumed) return; // Never resend a receipt from a previous transport.
       if (this.isAgentTurnEnabled && call.name === "continue_hermes_conversation") return;
       if (this.hasBackgroundSpeech() && call.name === "get_background_task" && call.args.offer_action !== undefined) return;
       if (!existing.response) {
@@ -1789,7 +1846,7 @@ export class LiveGatewaySession {
       return;
     }
     if (event.type === "tool_call") {
-      this.enqueueProviderToolCall(event.call);
+      this.enqueueProviderToolCall(event.call, event.resumed);
       return;
     }
     if (event.type === "tool_call_cancelled") {
@@ -2195,8 +2252,10 @@ export class LiveGatewaySession {
     return this.notificationSpeech !== undefined;
   }
 
-  private isVoiceBusyForNotification(): boolean {
-    return this.notificationResponsePending ||
+  private isVoiceBusyForNotification(includeResumedInput = true): boolean {
+    return (includeResumedInput && this.isAwaitingResumedInput) ||
+      this.isProviderRecovering ||
+      this.notificationResponsePending ||
       this.providerResponseActive ||
       this.providerTurnResponseExpected ||
       this.activeAgentTurn !== undefined ||
@@ -2255,17 +2314,22 @@ export class LiveGatewaySession {
 
   private async forwardRealtimeClientInput(
     label: string,
-    operation: () => Promise<void>,
+    operation: () => Promise<void | false>,
     beginsResponse = false,
+    requestId?: string,
   ): Promise<void> {
     if (beginsResponse) this.providerResponseActive = true;
     try {
-      await withAbortAndDeadline(
+      const sent = await withAbortAndDeadline(
         operation(),
         this.abort.signal,
         MAX_PROVIDER_IO_WAIT_MS,
         `Realtime provider ${label} input did not settle before the safety deadline.`,
       );
+      if (sent === false) {
+        if (beginsResponse) this.providerResponseActive = false;
+        this.reportRecoveryInputLoss(requestId);
+      }
     } catch (error) {
       if (beginsResponse) this.providerResponseActive = false;
       if (this.closing) return;

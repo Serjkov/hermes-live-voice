@@ -76,7 +76,7 @@ export type LiveModelEvent =
       error?: string;
       turnComplete?: true;
     }
-  | { type: "tool_call"; call: LiveToolCall }
+  | { type: "tool_call"; call: LiveToolCall; resumed?: true }
   | { type: "tool_call_cancelled"; callIds: string[] }
   | { type: "conversation_input_started" }
   | { type: "conversation_input_stopped" }
@@ -88,6 +88,10 @@ export interface LiveModelCallbacks {
   onOpen?(): void;
   onClose?(event?: unknown): void;
   onError?(error: unknown): void;
+  canResume?(): boolean;
+  onRecovering?(interrupted: boolean): void;
+  onRecovered?(resumed: boolean): void;
+  onResumedInput?(): void;
 }
 
 export interface LiveToolResponseOptions {
@@ -96,8 +100,9 @@ export interface LiveToolResponseOptions {
 }
 
 export interface LiveModelSession {
-  sendRealtimeAudio(audio: LiveModelAudio): Promise<void>;
-  sendText(text: string): Promise<void>;
+  /** False means input was dropped during provider recovery and will not be replayed. */
+  sendRealtimeAudio(audio: LiveModelAudio): Promise<void | false>;
+  sendText(text: string): Promise<void | false>;
   /** Returns true when this call starts or schedules a provider response. */
   sendAudioStreamEnd(): Promise<boolean>;
   cancelResponse(reason?: string, truncate?: RealtimeResponseTruncation): Promise<boolean>;
@@ -114,6 +119,7 @@ export interface LiveModelConnectParams {
   captureAudioTranscripts?: boolean;
   conversationalDelegation?: boolean;
   streamingConversation?: boolean;
+  setupTimeoutMs?: number;
   systemInstruction: string;
   /** Only tools that can succeed for this negotiated client/session. */
   availableTools?: readonly LiveToolName[];

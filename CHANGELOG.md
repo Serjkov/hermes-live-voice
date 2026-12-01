@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add opt-in Gemini Developer API session resumption between settled turns. Keep the client connected during bounded provider recovery, report dropped input, and use a fresh provider session when the previous context is unsafe to restore.
 - Confirm accepted Sunny background work before answering an independent question, default to a compact task overview, keep result-offer retries independent, and keep ordinary explanations and follow-ups in Direct. Extend opt-in lifecycle tracing with tool handoff, notice outcomes, and input backpressure metadata.
 - Report Sunny's Agent execution separately from voice delivery, distinguish recent background results from new requests, and retry an interrupted result offer once in the same voice session. Add opt-in metadata-only task lifecycle tracing.
 - Use the managed Hermes checkout's installed dependencies for voice-history imports and log safe import-failure reason codes.

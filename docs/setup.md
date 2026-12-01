@@ -113,6 +113,7 @@ Common settings:
 | `HERMES_LIVE_PROVIDER` | `openai` unless setup preserves/detects another hosted provider | `openai`, `gemini`, `local`, or `mock` |
 | `HERMES_LIVE_LOCAL_URL` | `ws://127.0.0.1:8765/v1/realtime` | Hugging Face realtime endpoint |
 | `GEMINI_MODEL` | `gemini-3.1-flash-live-preview` | Gemini Live model |
+| `GEMINI_LIVE_SESSION_RESUMPTION` | `false` | Opt in to Gemini Developer API socket recovery within a voice session |
 | `OPENAI_REALTIME_MODEL` | `gpt-realtime-2` | OpenAI Realtime model |
 | `OPENAI_REALTIME_TURN_DETECTION` | `server_vad` | Automatic turns; `disabled` is manual submission |
 | `HERMES_LIVE_HOST` / `HERMES_LIVE_PORT` | `127.0.0.1` / first free port from `8788` | Gateway listener |
@@ -125,6 +126,31 @@ Common settings:
 | `OPENAI_REALTIME_INPUT_TRANSCRIPTION_LANGUAGE` | unset | Optional lowercase ISO-639-1 language hint |
 
 Use [.env.example](../.env.example) for containers and `hermes-live print-config` to inspect every resolved value with secrets redacted. `HERMES_LIVE_CONFIG_FILE` selects a different managed file.
+
+### Recover a Gemini Live connection
+
+For the Gemini Developer API, set `GEMINI_LIVE_SESSION_RESUMPTION="true"` in the
+gateway's managed `config.env`, or set the process environment variable to
+`true`. The setting applies after restarting the gateway. To roll back, remove
+the setting or set it to `"false"` and restart. Process environment values
+override the managed file. Enterprise/Vertex sessions keep their previous
+behavior.
+
+During recovery the client WebSocket, background task inbox, and voice history
+capture are kept. Repeat any speech or text sent during the interruption:
+input is dropped with a recoverable error rather than buffered or replayed.
+Between settled turns Gemini may restore the model context. An active or
+cancelled turn, an unusable handle, or unexpected output immediately after a
+resume can require a fresh model conversation instead. Explicit cancellation
+that replaces a streaming socket also starts a fresh Gemini conversation.
+Task inbox events still arrive during recovery; spoken task notices wait for
+new user input after a successful resume.
+
+Recovery does not prevent idle timeouts or keep the old socket alive. The
+resumption handle is kept only in memory for the current voice session. A
+gateway restart or a new client voice session starts with a fresh Gemini
+context. If the bounded recovery fails, the client receives the existing
+provider-closed error.
 
 ### Save unbound Gemini conversations
 

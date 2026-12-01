@@ -115,6 +115,7 @@ const EnvSchema = z.object({
   GEMINI_API_KEY: z.string().optional(),
   GOOGLE_API_KEY: z.string().optional(),
   GEMINI_MODEL: z.string().default("gemini-3.1-flash-live-preview"),
+  GEMINI_LIVE_SESSION_RESUMPTION: z.string().optional(),
   GOOGLE_GENAI_USE_ENTERPRISE: z.string().optional(),
   GOOGLE_CLOUD_PROJECT: GoogleCloudProjectSchema,
   GOOGLE_CLOUD_LOCATION: GoogleCloudLocationSchema.default("us-central1"),
@@ -206,6 +207,7 @@ export interface AppConfig {
     project?: string;
     location: string;
     apiVersion?: string;
+    sessionResumption?: boolean;
   };
   openai: {
     apiKey?: string;
@@ -296,6 +298,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       ...(parsed.GOOGLE_CLOUD_PROJECT ? { project: parsed.GOOGLE_CLOUD_PROJECT } : {}),
       location: parsed.GOOGLE_CLOUD_LOCATION,
       ...(parsed.GOOGLE_GENAI_API_VERSION ? { apiVersion: parsed.GOOGLE_GENAI_API_VERSION } : {}),
+      ...(parseBool(parsed.GEMINI_LIVE_SESSION_RESUMPTION) ? { sessionResumption: true } : {}),
     },
     openai: {
       ...(parsed.OPENAI_API_KEY ? { apiKey: parsed.OPENAI_API_KEY } : {}),

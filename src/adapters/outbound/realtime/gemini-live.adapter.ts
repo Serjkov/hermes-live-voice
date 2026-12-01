@@ -1,4 +1,4 @@
-import { Behavior, FunctionResponseScheduling, GoogleGenAI, Modality, VoiceActivityType } from "@google/genai";
+import { Behavior, FunctionResponseScheduling, GoogleGenAI, Modality, VoiceActivityType, type LiveServerMessage } from "@google/genai";
 import { readFile } from "node:fs/promises";
 import { GEMINI_LIVE_INPUT_SAMPLE_RATE, normalizePcm16Audio } from "../../../domain/audio/pcm.js";
 import {
@@ -9,6 +9,7 @@ import {
 } from "../../../config.js";
 import { selectHermesLiveToolDeclarations } from "../../../application/live-gateway/tool-definitions.js";
 import { describeGeminiVoiceGrammar } from "./gemini-voice-instruction.js";
+import { GeminiRecoveringSession, type GeminiConnectionCallbacks } from "./gemini-recovering-session.js";
 import {
   requireLiveTaskNotification,
   type LiveModelAdapter,
@@ -57,36 +58,44 @@ export class GeminiLiveAdapter implements LiveModelAdapter {
       }
     }
     const ai = this.createClient();
-    const open = (callbacks: LiveModelConnectParams["callbacks"]) =>
-      this.openSession(ai, { ...params, callbacks }, extraInstruction);
+    const open = (connection: GeminiConnectionCallbacks) => this.openSession(ai, params, extraInstruction, connection);
+    const openLogicalSession = (callbacks: LiveModelConnectParams["callbacks"]) =>
+      this.config.sessionResumption && !this.config.enterprise
+        ? GeminiRecoveringSession.connect(open, callbacks, params.setupTimeoutMs)
+        : open(callbacks);
     if (params.streamingConversation) {
-      return GeminiStreamingSession.connect(open, params.callbacks);
+      return GeminiStreamingSession.connect(openLogicalSession, params.callbacks);
     }
-    return open(params.callbacks);
+    return openLogicalSession(params.callbacks);
   }
 
-  private async openSession(ai: GoogleGenAI, params: LiveModelConnectParams, extraInstruction: string) {
+  private async openSession(
+    ai: GoogleGenAI, params: LiveModelConnectParams, extraInstruction: string, connection: GeminiConnectionCallbacks,
+  ) {
     const forwardMessage = createGeminiLiveEventForwarder(
-      params.callbacks.onEvent, params.captureAudioTranscripts, true, params.streamingConversation,
+      connection.onEvent, params.captureAudioTranscripts, true, params.streamingConversation,
     );
     const closeConfirmation = createCloseConfirmation();
+    const config = buildGeminiLiveConnectConfig(
+      buildGeminiSystemInstruction(params.systemInstruction, extraInstruction),
+      params.availableTools,
+      this.sunny?.geminiVoice,
+      params.conversationalDelegation,
+      params.streamingConversation,
+    );
     const session: any = await (ai as any).live.connect({
       model: this.config.model,
-      config: buildGeminiLiveConnectConfig(
-        buildGeminiSystemInstruction(params.systemInstruction, extraInstruction),
-        params.availableTools,
-        this.sunny?.geminiVoice,
-        params.conversationalDelegation,
-        params.streamingConversation,
-      ),
+      config: connection.resumption ? { ...config, sessionResumption: connection.resumption } : config,
       callbacks: {
-        onopen: () => params.callbacks.onOpen?.(),
+        onopen: () => connection.onOpen?.(),
         onclose: (event: unknown) => {
           closeConfirmation.confirm();
-          params.callbacks.onClose?.(event);
+          connection.onClose?.(event);
         },
-        onerror: (event: unknown) => params.callbacks.onError?.(event),
-        onmessage: forwardMessage,
+        onerror: (event: unknown) => connection.onError?.(event),
+        onmessage: (message: LiveServerMessage) => {
+          if (connection.acceptMessage?.(message) !== false) forwardMessage(message);
+        },
       },
     });
     return new GeminiLiveSession(session, closeConfirmation, this.closeTimeoutMs, params.conversationalDelegation);
@@ -287,13 +296,13 @@ export class GeminiLiveSession implements LiveModelSession {
 }
 
 type GeminiCallbacks = LiveModelConnectParams["callbacks"];
-type OpenGeminiSession = (callbacks: GeminiCallbacks) => Promise<GeminiLiveSession>;
+type OpenGeminiSession = (callbacks: GeminiCallbacks) => Promise<LiveModelSession>;
 
 class GeminiStreamingSession implements LiveModelSession {
   private epoch = 0;
   private isClosed = false;
-  private pendingSession!: Promise<GeminiLiveSession>;
-  private activeSession?: GeminiLiveSession;
+  private pendingSession!: Promise<LiveModelSession>;
+  private activeSession?: LiveModelSession;
   private readonly calls = new WeakMap<LiveToolCall, { epoch: number; original: LiveToolCall }>();
   private readonly recentAudio: Array<{ audio: LiveModelAudio; bytes: number; time: number }> = [];
   private recentAudioBytes = 0;
@@ -324,18 +333,18 @@ class GeminiStreamingSession implements LiveModelSession {
     return this.pendingSession.then(() => undefined);
   }
 
-  async sendRealtimeAudio(audio: LiveModelAudio): Promise<void> {
+  async sendRealtimeAudio(audio: LiveModelAudio): Promise<void | false> {
     const session = await this.pendingSession;
     if (session !== this.activeSession || this.isClosed) return;
     const normalized = normalizePcm16Audio(audio, GEMINI_LIVE_INPUT_SAMPLE_RATE);
     const bytes = Buffer.byteLength(normalized.data, "base64");
-    if (bytes > 0) this.rememberAudio(normalized, bytes);
-    await session.sendRealtimeAudio(normalized);
+    if (await session.sendRealtimeAudio(normalized) === false) return false;
+    if (bytes > 0 && session === this.activeSession && !this.isClosed) this.rememberAudio(normalized, bytes);
   }
 
-  async sendText(text: string): Promise<void> {
+  async sendText(text: string): Promise<void | false> {
     const session = await this.pendingSession;
-    if (session === this.activeSession && !this.isClosed) await session.sendText(text);
+    if (session === this.activeSession && !this.isClosed) return session.sendText(text);
   }
 
   async sendAudioStreamEnd(): Promise<boolean> {
@@ -347,20 +356,20 @@ class GeminiStreamingSession implements LiveModelSession {
   }
 
   async cancelResponse(): Promise<boolean> {
-    return false;
+    return this.activeSession?.cancelResponse() ?? false;
   }
 
   async sendToolResponse(call: LiveToolCall, response: Record<string, unknown>, options?: LiveToolResponseOptions): Promise<void | false> {
     const owner = this.calls.get(call);
     const session = this.activeSession;
     if (owner?.epoch !== this.epoch || this.isClosed || !session) return false;
-    await session.sendToolResponse(owner.original, response, options);
+    return session.sendToolResponse(owner.original, response, options);
   }
 
   async sendTaskNotification(notification: LiveTaskNotification): Promise<void> {
     const session = await this.pendingSession;
     if (session !== this.activeSession || this.isClosed) throw new Error("Gemini notification session was retired.");
-    await session.sendTaskNotification(notification);
+    await session.sendTaskNotification!(notification);
   }
 
   async close(): Promise<void> {
@@ -369,7 +378,7 @@ class GeminiStreamingSession implements LiveModelSession {
     await (await this.pendingSession).close();
   }
 
-  private async openEpoch(preroll: typeof this.recentAudio = []): Promise<GeminiLiveSession> {
+  private async openEpoch(preroll: typeof this.recentAudio = []): Promise<LiveModelSession> {
     const epoch = this.epoch;
     const isCurrent = () => this.epoch === epoch && !this.isClosed;
     const session = await this.open({
@@ -377,6 +386,14 @@ class GeminiStreamingSession implements LiveModelSession {
       onClose: (event) => { if (isCurrent()) this.callbacks.onClose?.(event); },
       onError: (error) => { if (isCurrent()) this.callbacks.onError?.(error); },
       onEvent: (event) => { if (isCurrent()) this.forwardEvent(epoch, event); },
+      canResume: () => isCurrent() && this.callbacks.canResume?.() !== false,
+      onRecovering: (interrupted) => {
+        if (!isCurrent()) return;
+        this.clearRecentAudio();
+        this.callbacks.onRecovering?.(interrupted);
+      },
+      onRecovered: (resumed) => { if (isCurrent()) this.callbacks.onRecovered?.(resumed); },
+      onResumedInput: () => { if (isCurrent()) this.callbacks.onResumedInput?.(); },
     });
     if (!isCurrent()) return session;
     this.activeSession = session;
