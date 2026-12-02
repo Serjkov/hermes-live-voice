@@ -3,6 +3,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { LiveServerMessage } from "@google/genai";
+import { DIRECT_MUSIC_TOOLS } from "../src/application/live-gateway/ports/direct-music.port.js";
 import {
   buildGeminiClientOptions,
   buildGeminiLiveConnectConfig,
@@ -85,6 +86,74 @@ describe("Gemini Live adapter helpers", () => {
     expect(scoped.tools?.[0]?.functionDeclarations.map((tool) => tool.name)).toEqual(["start_background_task"]);
     expect(scoped.tools?.[0]?.functionDeclarations[0]?.description).toContain("Delegate meaningful work");
     expect(buildGeminiLiveConnectConfig("test instruction", [])).not.toHaveProperty("tools");
+  });
+
+  it("schedules only confirmed unrequested music actions silently on Gemini 3.8 Live", async () => {
+    const sendToolResponse = vi.fn();
+    const connect = vi.fn().mockResolvedValue({ sendToolResponse });
+    const adapter = new GeminiLiveAdapter(testGeminiConfig({ model: "models/gemini-3.8-live" }));
+    vi.spyOn(adapter as any, "createClient").mockReturnValue({ live: { connect } });
+    const live = await adapter.connect({
+      ...testConnectParams(),
+      silentMusicSuccess: true,
+      conversationalDelegation: true,
+      availableTools: [...DIRECT_MUSIC_TOOLS, "continue_hermes_conversation", "start_background_task"],
+    });
+    const config = connect.mock.calls[0][0].config;
+    expect(config.systemInstruction).toContain("without a spoken preamble");
+    expect(config.systemInstruction).toContain("Still answer other parts of a combined request normally.");
+    const declarations = config.tools[0].functionDeclarations;
+    expect(declarations.filter((tool: { behavior?: string }) => tool.behavior === "NON_BLOCKING")
+      .map((tool: { name: string }) => tool.name)).toEqual([
+      "continue_hermes_conversation", "music_play", "music_control", "music_volume",
+    ]);
+    expect(declarations.find((tool: { name: string }) => tool.name === "music_play")).toMatchObject({
+      description: expect.stringContaining("Do not announce success unless requested"),
+      parametersJsonSchema: { properties: { report_result: { type: "boolean" } } },
+    });
+    for (const [index, [name, args, response, scheduling]] of ([
+      ["music_play", {}, { ok: true }, "SILENT"],
+      ["music_control", {}, { ok: true }, "SILENT"],
+      ["music_volume", { report_result: false }, { ok: true }, "SILENT"],
+      ["music_play", { report_result: true }, { ok: true }, "WHEN_IDLE"],
+      ["music_play", {}, { ok: true, delegated: true }, "WHEN_IDLE"],
+      ["music_control", {}, { ok: false, code: "choose_player" }, "WHEN_IDLE"],
+      ["music_control", {}, { ok: false, code: "outcome_unknown" }, "WHEN_IDLE"],
+      ["music_volume", {}, { ok: false, code: "unavailable" }, "WHEN_IDLE"],
+      ["music_status", {}, { ok: true, track: "Music" }, undefined],
+      ["start_background_task", {}, { ok: true }, undefined],
+      ["continue_hermes_conversation", {}, { ok: true }, "WHEN_IDLE"],
+    ] as const).entries()) {
+      const id = `call_${index}`;
+      await live.sendToolResponse({ id, name, args }, response);
+      expect(sendToolResponse).toHaveBeenLastCalledWith({
+        functionResponses: [{ id, name, response, ...(scheduling ? { scheduling, willContinue: false } : {}) }],
+      });
+    }
+  });
+
+  it.each([
+    ["3.8 default behavior", { model: "gemini-3.8-live" }, false],
+    ["3.1 Flash", {}, true],
+    ["3.8 Extended Thinking", { model: "gemini-3.8-live-extended-thinking" }, true],
+    ["2.5 Flash", { model: "gemini-2.5-flash-native-audio-preview-12-2025" }, true],
+    ["Vertex", { model: "gemini-3.8-live", enterprise: true, project: "fixture-project" }, true],
+    ["other API version", { model: "gemini-3.8-live", apiVersion: "v1alpha" }, true],
+  ] as const)("preserves declaration and wire scheduling on %s", async (_label, config, silentMusicSuccess) => {
+    const sendToolResponse = vi.fn();
+    const connect = vi.fn().mockResolvedValue({ sendToolResponse });
+    const adapter = new GeminiLiveAdapter(testGeminiConfig(config));
+    vi.spyOn(adapter as any, "createClient").mockReturnValue({ live: { connect } });
+    const live = await adapter.connect({ ...testConnectParams(), availableTools: ["music_play"], silentMusicSuccess });
+    const sessionConfig = connect.mock.calls[0][0].config;
+    const [tool] = sessionConfig.tools[0].functionDeclarations;
+    expect(tool).not.toHaveProperty("behavior");
+    expect(Boolean(tool.parametersJsonSchema.properties.report_result)).toBe(silentMusicSuccess);
+    expect(sessionConfig.systemInstruction.includes("unless the user explicitly asks to hear the result")).toBe(silentMusicSuccess);
+    await live.sendToolResponse({ id: "music", name: "music_play", args: {} }, { ok: true });
+    expect(sendToolResponse).toHaveBeenCalledWith({
+      functionResponses: [{ id: "music", name: "music_play", response: { ok: true } }],
+    });
   });
 
   it("sends one final Gemini tool response or silently closes a cancelled interactive call", async () => {

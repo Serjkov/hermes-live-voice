@@ -308,6 +308,7 @@ export class LiveGatewaySession {
         ...(this.voiceHistory ? { captureAudioTranscripts: true } : {}),
         ...(this.isAgentTurnEnabled ? { conversationalDelegation: true } : {}),
         ...(this.isAgentStreaming() ? { streamingConversation: true } : {}),
+        ...(this.deps.directMusic && this.deps.config.directMusic?.silentSuccess ? { silentMusicSuccess: true } : {}),
         systemInstruction: buildSystemInstruction(
           this.notificationToken,
           this.deps.config.tasks.trustDeclaredReadOnly === true,

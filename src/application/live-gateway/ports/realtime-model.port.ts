@@ -122,6 +122,7 @@ export interface LiveModelConnectParams {
   captureAudioTranscripts?: boolean;
   conversationalDelegation?: boolean;
   streamingConversation?: boolean;
+  silentMusicSuccess?: boolean;
   setupTimeoutMs?: number;
   systemInstruction: string;
   /** Only tools that can succeed for this negotiated client/session. */

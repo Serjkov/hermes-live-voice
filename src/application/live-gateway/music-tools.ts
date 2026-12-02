@@ -1,5 +1,5 @@
 import { z } from "zod/v3";
-import type { DirectMusicTool } from "./ports/direct-music.port.js";
+import { isDirectMusicTool, type DirectMusicTool } from "./ports/direct-music.port.js";
 
 const mediaTypes = ["track", "artist", "album", "playlist", "radio", "favorites", "wave", "genre"] as const;
 const controlActions = ["pause", "resume", "stop", "next", "previous", "shuffle", "repeat", "seek", "transfer"] as const;
@@ -8,17 +8,18 @@ const repeatModes = ["off", "one", "all"] as const;
 const trackVersions = ["original", "karaoke", "live", "remix", "cover"] as const;
 const text = z.string().trim().min(1).max(160).regex(/^[^\p{Cc}]+$/u).optional();
 const integer = z.number().int().safe().optional();
+const reportResult = z.boolean().optional();
 
 export const musicInputs = {
   music_play: z.object({
     query: text, artist: text, media_type: z.enum(mediaTypes).optional(),
-    player: text, provider: text, version: z.enum(trackVersions).optional(),
+    player: text, provider: text, version: z.enum(trackVersions).optional(), report_result: reportResult,
   }).strict(),
   music_control: z.object({
     action: z.enum(controlActions), player: text, target_player: text, position: integer,
-    enabled: z.boolean().optional(), repeat: z.enum(repeatModes).optional(),
+    enabled: z.boolean().optional(), repeat: z.enum(repeatModes).optional(), report_result: reportResult,
   }).strict(),
-  music_volume: z.object({ action: z.enum(volumeActions), player: text, level: integer }).strict(),
+  music_volume: z.object({ action: z.enum(volumeActions), player: text, level: integer, report_result: reportResult }).strict(),
   music_status: z.object({ player: text, list_players: z.boolean().optional() }).strict(),
 };
 
@@ -47,8 +48,36 @@ export const musicDeclarations = [
 
 export const DIRECT_MUSIC_INSTRUCTION =
   "Use music_* for simple music requests. Delegate complex sequences or memory-based selection normally. "
-  + "Keep confirmations short in the user's language. Never retry or delegate a failed music call yourself; "
+  + "Call music actions without a spoken preamble. Keep any feedback short in the user's language. "
+  + "Never retry or delegate a failed music call yourself; "
   + "the gateway handles safe fallback. If outcome is unknown, explain briefly and check status if needed.";
+
+export const SILENT_MUSIC_SUCCESS_INSTRUCTION =
+  "For music_play, music_control and music_volume, say nothing about a confirmed success (ok=true, no delegated=true) "
+  + "unless the user explicitly asks to hear the result; then set report_result=true and briefly say the result after it arrives. "
+  + "Always answer music_status and speak up about errors, ambiguities, clarification, unknown outcomes or a Hermes handoff. "
+  + "Still answer other parts of a combined request normally.";
+
+export function isMusicAction(name: string): boolean {
+  return isDirectMusicTool(name) && name !== "music_status";
+}
+
+export function describeMusicTool(tool: typeof musicDeclarations[number], silentSuccess: boolean) {
+  if (!isMusicAction(tool.name)) return tool;
+  const description = `${tool.description} Call without a spoken preamble.`;
+  if (!silentSuccess) return { ...tool, description };
+  return {
+    ...tool,
+    description: `${description} Do not announce success unless requested.`,
+    parametersJsonSchema: {
+      ...tool.parametersJsonSchema,
+      properties: {
+        ...tool.parametersJsonSchema.properties,
+        report_result: { ...boolean, description: "True only if the user explicitly asks to hear the result." },
+      },
+    },
+  };
+}
 
 function declareMusic(name: DirectMusicTool, description: string, properties: Record<string, unknown>, required: string[] = []) {
   return { name, description, parametersJsonSchema: { type: "object", properties, required, additionalProperties: false } };

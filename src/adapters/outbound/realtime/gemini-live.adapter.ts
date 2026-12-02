@@ -8,7 +8,9 @@ import {
   type AppConfig,
 } from "../../../config.js";
 import { selectHermesLiveToolDeclarations } from "../../../application/live-gateway/tool-definitions.js";
-import { DIRECT_MUSIC_INSTRUCTION, musicDeclarations } from "../../../application/live-gateway/music-tools.js";
+import {
+  DIRECT_MUSIC_INSTRUCTION, SILENT_MUSIC_SUCCESS_INSTRUCTION, describeMusicTool, isMusicAction, musicDeclarations,
+} from "../../../application/live-gateway/music-tools.js";
 import type { Logger } from "../../../logger.js";
 import { describeGeminiVoiceGrammar } from "./gemini-voice-instruction.js";
 import { GeminiRecoveringSession, type GeminiConnectionCallbacks } from "./gemini-recovering-session.js";
@@ -31,6 +33,8 @@ const STREAMING_INPUT_PREROLL_BYTES =
 const GEMINI_DEVELOPER_API_BASE_URL = "https://generativelanguage.googleapis.com/";
 const VERTEX_GLOBAL_API_BASE_URL = "https://aiplatform.googleapis.com/";
 const VERTEX_MULTI_REGIONAL_LOCATIONS = new Set(["us", "eu"]);
+
+type MusicSuccessDelivery = "spoken" | "instruction" | "scheduled";
 
 interface ProviderCloseConfirmation {
   readonly promise: Promise<void>;
@@ -79,12 +83,14 @@ export class GeminiLiveAdapter implements LiveModelAdapter {
       connection.onEvent, params.captureAudioTranscripts, true, params.streamingConversation,
     );
     const closeConfirmation = createCloseConfirmation();
+    const musicDelivery = getMusicSuccessDelivery(this.config, params.silentMusicSuccess);
     const config = buildGeminiLiveConnectConfig(
       buildGeminiSystemInstruction(params.systemInstruction, extraInstruction),
       params.availableTools,
       this.sunny?.geminiVoice,
       params.conversationalDelegation,
       params.streamingConversation,
+      musicDelivery,
     );
     const session: any = await (ai as any).live.connect({
       model: this.config.model,
@@ -103,7 +109,10 @@ export class GeminiLiveAdapter implements LiveModelAdapter {
         },
       },
     });
-    return new GeminiLiveSession(session, closeConfirmation, this.closeTimeoutMs, params.conversationalDelegation);
+    const scheduledMusicTools = config.tools?.[0]?.functionDeclarations
+      .filter((tool) => isMusicAction(tool.name) && "behavior" in tool && tool.behavior === Behavior.NON_BLOCKING)
+      .map((tool) => tool.name) ?? [];
+    return new GeminiLiveSession(session, closeConfirmation, this.closeTimeoutMs, params.conversationalDelegation, scheduledMusicTools);
   }
 
   private logUsage(sessionId: string, usage: NonNullable<LiveServerMessage["usageMetadata"]>, turnComplete?: boolean): void {
@@ -199,14 +208,28 @@ export function createGeminiLiveEventForwarder(
   };
 }
 
+function getMusicSuccessDelivery(config: AppConfig["gemini"], silentSuccess = false): MusicSuccessDelivery {
+  if (!silentSuccess) return "spoken";
+  // Extended Thinking supports async functions but not response scheduling.
+  const isSupported = !config.enterprise && (config.apiVersion ?? "v1beta") === "v1beta"
+    && config.model.replace(/^models\//u, "") === "gemini-3.8-live";
+  return isSupported ? "scheduled" : "instruction";
+}
+
 export function buildGeminiLiveConnectConfig(
   systemInstruction: string,
   availableTools?: LiveModelConnectParams["availableTools"],
   voice?: string,
   conversationalDelegation = false,
   streamingConversation = false,
+  musicDelivery: MusicSuccessDelivery = "spoken",
 ) {
-  const music = musicDeclarations.filter((tool) => availableTools?.includes(tool.name));
+  const music = musicDeclarations.filter((tool) => availableTools?.includes(tool.name)).map((tool) => {
+    const declaration = describeMusicTool(tool, musicDelivery !== "spoken");
+    return musicDelivery === "scheduled" && isMusicAction(tool.name)
+      ? { ...declaration, behavior: Behavior.NON_BLOCKING }
+      : declaration;
+  });
   const hermes = selectHermesLiveToolDeclarations(availableTools, conversationalDelegation, streamingConversation).map((tool) =>
     conversationalDelegation && tool.name === "continue_hermes_conversation"
       ? {
@@ -215,11 +238,14 @@ export function buildGeminiLiveConnectConfig(
       }
       : tool);
   const functionDeclarations = [...hermes, ...music];
+  const musicInstruction = music.length ? `\n${DIRECT_MUSIC_INSTRUCTION}` : "";
+  const silenceInstruction = musicDelivery !== "spoken" && music.some((tool) => isMusicAction(tool.name))
+    ? `\n${SILENT_MUSIC_SUCCESS_INSTRUCTION}` : "";
   return {
     responseModalities: [Modality.AUDIO],
     inputAudioTranscription: {},
     outputAudioTranscription: {},
-    systemInstruction: `${systemInstruction}\n${describeGeminiVoiceGrammar(voice)}${music.length ? `\n${DIRECT_MUSIC_INSTRUCTION}` : ""}`,
+    systemInstruction: `${systemInstruction}\n${describeGeminiVoiceGrammar(voice)}${musicInstruction}${silenceInstruction}`,
     ...(voice ? { speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: voice } } } } : {}),
     ...(functionDeclarations.length > 0 ? { tools: [{ functionDeclarations }] } : {}),
   };
@@ -233,6 +259,7 @@ export class GeminiLiveSession implements LiveModelSession {
     private readonly closeConfirmation: ProviderCloseConfirmation,
     private readonly closeTimeoutMs = DEFAULT_PROVIDER_CLOSE_TIMEOUT_MS,
     private readonly conversationalDelegation = false,
+    private readonly scheduledMusicTools: readonly string[] = [],
   ) {}
 
   async sendRealtimeAudio(audio: LiveModelAudio): Promise<void> {
@@ -268,6 +295,9 @@ export class GeminiLiveSession implements LiveModelSession {
     let scheduling: FunctionResponseScheduling | undefined;
     if (this.conversationalDelegation && call.name === "continue_hermes_conversation") {
       scheduling = options?.silent ? FunctionResponseScheduling.SILENT : FunctionResponseScheduling.WHEN_IDLE;
+    } else if (this.scheduledMusicTools.includes(call.name)) {
+      const isUnrequestedSuccess = response.ok === true && response.delegated !== true && call.args.report_result !== true;
+      scheduling = isUnrequestedSuccess ? FunctionResponseScheduling.SILENT : FunctionResponseScheduling.WHEN_IDLE;
     }
     await this.session.sendToolResponse(buildGeminiToolResponse(call, response, scheduling, options?.willContinue));
   }

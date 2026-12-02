@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add opt-in silent success for direct music actions. Skip spoken preambles and keep status, errors, Hermes handoffs, and explicitly requested confirmations audible.
 - Add opt-in Gemini Live tools for direct Music Assistant playback, volume and status over Streamable HTTP MCP. Keep Hermes delegation available for safe fallback, without replaying a command whose outcome is unknown.
 - Add opt-in Gemini Developer API session resumption between settled turns. Keep the client connected during bounded provider recovery, report dropped input, and use a fresh provider session when the previous context is unsafe to restore.
 - Confirm accepted Sunny background work before answering an independent question, default to a compact task overview, keep result-offer retries independent, and keep ordinary explanations and follow-ups in Direct. Extend opt-in lifecycle tracing with tool handoff, notice outcomes, and input backpressure metadata.

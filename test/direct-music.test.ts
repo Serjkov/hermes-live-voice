@@ -32,7 +32,9 @@ describe("Direct music configuration", () => {
   };
   it("requires both switches, a usable URL and Gemini; keeps the optional configuration non-fatal", () => {
     expect(loadConfig({}).directMusic).toBeUndefined();
-    expect(loadConfig(env).directMusic).toMatchObject({ timeoutMs: 5_000, fallbackToHermes: true });
+    expect(loadConfig(env).directMusic).toMatchObject({ timeoutMs: 5_000, fallbackToHermes: true, silentSuccess: false });
+    expect(loadConfig({ ...env, DIRECT_MCP_MUSIC_SILENT_SUCCESS: "false" }).directMusic?.silentSuccess).toBe(false);
+    expect(loadConfig({ ...env, DIRECT_MCP_MUSIC_SILENT_SUCCESS: "true" }).directMusic?.silentSuccess).toBe(true);
     expect(loadConfig({ ...env, DIRECT_MCP_ENABLED: "false" }).directMusic).toBeUndefined();
     expect(loadConfig({ ...env, DIRECT_MCP_MUSIC_ENABLED: "false" }).directMusic).toBeUndefined();
     expect(loadConfig({ ...env, MUSIC_ASSISTANT_MCP_URL: "" }).directMusic).toBeUndefined();
@@ -58,7 +60,7 @@ describe("Direct music configuration", () => {
 describe("Music Assistant over Streamable HTTP", () => {
   it("searches by exact title, prefers a visible library original, and plays it on the explicitly named speaker", async () => {
     const { call, fixture } = await setup({ token: "fixture-token", defaultPlayer: "speaker_a" });
-    const result = await call("music_play", { query: "Californication", player: "кухня" });
+    const result = await call("music_play", { query: "Californication", player: "кухня", report_result: true });
     expect(result.response).toMatchObject({ ok: true, player: "Кухня", track: "Californication", artist: "Red Hot Chili Peppers" });
     expect(fixture.calls).toEqual([
       { name: "players_list_players", args: {} },
@@ -159,9 +161,10 @@ describe("Music Assistant over Streamable HTTP", () => {
   it("handles outages and expired sessions, reconnecting and reusing a replacement session", async () => {
     const { call, fixture, adapter } = await setup({ defaultPlayer: "speaker_a" });
     fixture.switches.offline = true;
-    const unavailable = await call("music_control", { action: "next" });
+    const unavailable = await call("music_control", { action: "next", report_result: true });
     expect(unavailable.response).toMatchObject({ ok: false, code: "unavailable" });
     expect(unavailable.fallbackRequest).toContain('"action":"next"');
+    expect(unavailable.fallbackRequest).not.toContain("report_result");
     expect(JSON.stringify(unavailable)).not.toContain("private upstream error");
     fixture.switches.offline = false;
     expect((await call("music_status")).response.ok).toBe(true);

@@ -128,6 +128,7 @@ const EnvSchema = z.object({
   SUNNY_GEMINI_VOICE: z.string().trim().max(128).optional(),
   DIRECT_MCP_ENABLED: z.string().optional(),
   DIRECT_MCP_MUSIC_ENABLED: z.string().optional(),
+  DIRECT_MCP_MUSIC_SILENT_SUCCESS: z.string().optional(),
   MUSIC_ASSISTANT_MCP_URL: z.string().optional(),
   MUSIC_ASSISTANT_MCP_TOKEN: z.string().optional(),
   MUSIC_ASSISTANT_DEFAULT_PLAYER: z.string().optional(),
@@ -156,6 +157,7 @@ export interface AppConfig {
     defaultPlayer?: string;
     yandexProvider?: string;
     fallbackToHermes: boolean;
+    silentSuccess?: boolean;
     timeoutMs: number;
   };
   voiceHistory?: {
@@ -259,6 +261,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
           defaultPlayer: parsed.MUSIC_ASSISTANT_DEFAULT_PLAYER?.trim() || undefined,
           yandexProvider: yandexProvider && /^yandex_music(?:--[a-z0-9]{8})?$/iu.test(yandexProvider) ? yandexProvider : undefined,
           fallbackToHermes: parseBool(parsed.DIRECT_MCP_FALLBACK_TO_HERMES),
+          silentSuccess: parseBool(parsed.DIRECT_MCP_MUSIC_SILENT_SUCCESS),
           timeoutMs: parsed.DIRECT_MCP_TIMEOUT_MS,
         },
       } : {}),

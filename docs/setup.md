@@ -199,6 +199,7 @@ voice sessions; each session remembers only its own last selected speaker.
 | --- | --- | --- |
 | `DIRECT_MCP_ENABLED` | `false` | Enable Direct MCP. |
 | `DIRECT_MCP_MUSIC_ENABLED` | `false` | Enable the Music Assistant adapter; both switches must be on. |
+| `DIRECT_MCP_MUSIC_SILENT_SUCCESS` | `false` | Skip spoken confirmation for successful direct playback, control and volume commands unless the user asks to hear the result. |
 | `MUSIC_ASSISTANT_MCP_URL` | unset | Full Streamable HTTP endpoint. [FastMCP](https://www.music-assistant.io/plugins/fastmcp-server/) defaults to `/mcp/v1`; the built-in MCP server uses `/mcp`. A missing or malformed URL leaves the feature disabled. |
 | `MUSIC_ASSISTANT_MCP_TOKEN` | unset | Bearer token for the selected endpoint. Use HTTPS if sending a token outside an isolated network. |
 | `MUSIC_ASSISTANT_DEFAULT_PLAYER` | unset | Exact Music Assistant player name or ID, used after an explicitly named, last selected, or uniquely playing speaker. If selection is still ambiguous, Sunny asks which speaker to use. |
@@ -224,6 +225,7 @@ voice sessions; each session remembers only its own last selected speaker.
    HERMES_LIVE_PROVIDER=gemini
    DIRECT_MCP_ENABLED=true
    DIRECT_MCP_MUSIC_ENABLED=true
+   DIRECT_MCP_MUSIC_SILENT_SUCCESS=false
    MUSIC_ASSISTANT_MCP_URL=https://music.example/mcp/v1
    MUSIC_ASSISTANT_MCP_TOKEN=
    MUSIC_ASSISTANT_DEFAULT_PLAYER="Living Room"
@@ -244,6 +246,28 @@ voice sessions; each session remembers only its own last selected speaker.
    restart the test gateway. Reconnect Sunny to negotiate the previous tool
    set. A Hermes task accepted before the switch change remains an ordinary
    durable task.
+
+#### Silent confirmation for music commands
+
+Set `DIRECT_MCP_MUSIC_SILENT_SUCCESS=true`, restart the gateway and open a
+new voice session. Sunny is instructed to use the direct tool without a spoken
+preamble. A confirmed play, control or volume action needs no spoken
+confirmation. Status questions, errors, clarification, uncertain outcomes,
+Hermes handoffs and explicitly requested confirmations still get a reply.
+For example, compare “Pause the music”, “Pause and tell me if it worked”,
+and “Pause the music and explain what barge-in means”. Sunny should only
+announce the pause result in the second case and still answer the question
+in the third.
+
+On `gemini-3.8-live` via the Gemini Developer API (`v1beta`, the SDK default),
+only the three music action declarations opt into `NON_BLOCKING` for this
+feature. Confirmed successes use `FunctionResponse.scheduling=SILENT`;
+other action results use `WHEN_IDLE`. Other model/API combinations, including
+Gemini 3.1 Flash Live Preview and Gemini 3.8 Live Extended Thinking, rely on
+the system instruction and may occasionally speak despite it. The gateway
+does not filter audio or change the execution mode of other tools. See
+[Gemini Live tool use](https://ai.google.dev/gemini-api/docs/live-tools).
+Set the flag back to `false` to restore normal success confirmations.
 
 #### What the endpoint can do
 

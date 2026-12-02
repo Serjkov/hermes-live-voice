@@ -69,13 +69,14 @@ afterEach(async () => {
 });
 
 describe("live gateway WebSocket", () => {
-  it("adds only the Direct Music functions to an unbound Gemini session and logs actual usage and receipt sizes", async () => {
+  it.each([false, true])("keeps Direct Music scoped to negotiated tools and preserves unrelated audio (silent success: %s)", async (silentSuccess) => {
     const music = await startMusicMcpFixture();
     try {
       const config = testConfig();
       config.realtime.provider = "gemini";
       config.gemini.apiKey = "fixture";
-      config.directMusic = { url: music.url, defaultPlayer: "speaker_a", fallbackToHermes: true, timeoutMs: 1_000 };
+      config.gemini.model = "gemini-3.8-live";
+      config.directMusic = { url: music.url, defaultPlayer: "speaker_a", fallbackToHermes: true, silentSuccess, timeoutMs: 1_000 };
       const logger = fakeLogger();
       const hermes = new HermesHarness();
       const provider = new GeminiLiveAdapter(config.gemini, undefined, config.sunny, logger);
@@ -94,13 +95,25 @@ describe("live gateway WebSocket", () => {
       expect(names).toContain("start_background_task");
       expect(names).not.toContain("unrelated_tool");
       expect(music.methods).toEqual([]);
-      params.callbacks.onmessage({
+      const toolCall: Partial<LiveServerMessage> = {
         toolCall: { functionCalls: [{ id: "music_fixture", name: "music_play", args: { query: "Californication" } }] },
-      } as Partial<LiveServerMessage> as LiveServerMessage);
+      };
+      params.callbacks.onmessage(toolCall as LiveServerMessage);
       await vi.waitFor(() => expect(sendToolResponse).toHaveBeenCalledTimes(1));
-      const response = sendToolResponse.mock.calls[0][0].functionResponses[0].response;
+      const receipt = sendToolResponse.mock.calls[0][0].functionResponses[0];
+      const { response } = receipt;
       expect(response).toMatchObject({ ok: true, track: "Californication" });
+      expect(receipt.scheduling).toBe(silentSuccess ? "SILENT" : undefined);
+      params.callbacks.onmessage(toolCall as LiveServerMessage);
+      await vi.waitFor(() => expect(sendToolResponse).toHaveBeenCalledTimes(2));
+      expect(sendToolResponse.mock.calls[1][0].functionResponses[0]).toEqual(receipt);
+      expect(music.calls.filter((call) => call.name === "playback_play_media")).toHaveLength(1);
       expect(hermes.startCalls).toHaveLength(0);
+      // Gemini can answer the other half of a compound request after the receipt.
+      params.callbacks.onmessage({
+        serverContent: { modelTurn: { parts: [{ inlineData: { data: "AAE=", mimeType: "audio/pcm;rate=24000" } }] } },
+      } as Partial<LiveServerMessage> as LiveServerMessage);
+      await expect(client.messages.wait("audio.output")).resolves.toMatchObject({ data: "AAE=" });
       params.callbacks.onmessage({ usageMetadata: { promptTokenCount: 123, toolUsePromptTokenCount: 17 } } as LiveServerMessage);
       expect(logger.debug).toHaveBeenCalledWith("Gemini Live usage", expect.objectContaining({ promptTokenCount: 123, toolUsePromptTokenCount: 17 }));
       expect(logger.debug).toHaveBeenCalledWith("Direct music response sent", expect.objectContaining({
