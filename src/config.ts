@@ -126,6 +126,14 @@ const EnvSchema = z.object({
   SUNNY_PROMPT_FILE: z.string().max(MAX_STATE_FILE_PATH_CHARS).optional(),
   SUNNY_PROMPT_TEXT: z.string().max(MAX_SUNNY_PROMPT_CHARS).optional(),
   SUNNY_GEMINI_VOICE: z.string().trim().max(128).optional(),
+  DIRECT_MCP_ENABLED: z.string().optional(),
+  DIRECT_MCP_MUSIC_ENABLED: z.string().optional(),
+  MUSIC_ASSISTANT_MCP_URL: z.string().optional(),
+  MUSIC_ASSISTANT_MCP_TOKEN: z.string().optional(),
+  MUSIC_ASSISTANT_DEFAULT_PLAYER: z.string().optional(),
+  MUSIC_ASSISTANT_YANDEX_PROVIDER: z.string().optional(),
+  DIRECT_MCP_FALLBACK_TO_HERMES: z.string().default("true"),
+  DIRECT_MCP_TIMEOUT_MS: z.coerce.number().int().min(100).max(30_000).catch(5_000),
 
   OPENAI_API_KEY: z.string().optional(),
   OPENAI_REALTIME_BASE_URL: OpenAIRealtimeBaseUrlSchema.default("wss://api.openai.com/v1/realtime"),
@@ -142,6 +150,14 @@ const EnvSchema = z.object({
 export type RealtimeProvider = "local" | "gemini" | "openai" | "mock";
 
 export interface AppConfig {
+  directMusic?: {
+    url: string;
+    token?: string;
+    defaultPlayer?: string;
+    yandexProvider?: string;
+    fallbackToHermes: boolean;
+    timeoutMs: number;
+  };
   voiceHistory?: {
     hermesHome: string;
     python?: string;
@@ -229,8 +245,23 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const hermesApiKey = parsed.HERMES_AGENT_API_SERVER_KEY || parsed.HERMES_API_KEY;
   const enterprise = parseBool(parsed.GOOGLE_GENAI_USE_ENTERPRISE);
   const realtimeModel = selectedRealtimeModel(parsed.HERMES_LIVE_PROVIDER, parsed.GEMINI_MODEL, parsed.OPENAI_REALTIME_MODEL);
+  const musicUrl = parseSafeConfiguredUrl(parsed.MUSIC_ASSISTANT_MCP_URL?.trim() ?? "");
+  const musicToken = parsed.MUSIC_ASSISTANT_MCP_TOKEN?.trim();
+  const yandexProvider = parsed.MUSIC_ASSISTANT_YANDEX_PROVIDER?.trim();
 
   return {
+    ...(parsed.HERMES_LIVE_PROVIDER === "gemini" && parseBool(parsed.DIRECT_MCP_ENABLED)
+      && parseBool(parsed.DIRECT_MCP_MUSIC_ENABLED) && musicUrl && ["http:", "https:"].includes(musicUrl.protocol)
+      && !musicUrl.href.includes("#") && (!musicToken || /^[A-Za-z0-9._~+\/=-]+$/u.test(musicToken)) ? {
+        directMusic: {
+          url: musicUrl.href,
+          token: musicToken || undefined,
+          defaultPlayer: parsed.MUSIC_ASSISTANT_DEFAULT_PLAYER?.trim() || undefined,
+          yandexProvider: yandexProvider && /^yandex_music(?:--[a-z0-9]{8})?$/iu.test(yandexProvider) ? yandexProvider : undefined,
+          fallbackToHermes: parseBool(parsed.DIRECT_MCP_FALLBACK_TO_HERMES),
+          timeoutMs: parsed.DIRECT_MCP_TIMEOUT_MS,
+        },
+      } : {}),
     ...(parseBool(parsed.HERMES_LIVE_SAVE_VOICE_HISTORY) ? {
       voiceHistory: {
         hermesHome: LocalHistoryPathSchema.parse(env.HERMES_HOME ?? join(homedir(), ".hermes")),

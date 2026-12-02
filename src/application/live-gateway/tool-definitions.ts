@@ -1,4 +1,4 @@
-import type { LiveToolName } from "./ports/realtime-model.port.js";
+import type { HermesLiveToolName, LiveToolName } from "./ports/realtime-model.port.js";
 
 const TASK_ID_SCHEMA = {
   type: "string",
@@ -164,7 +164,7 @@ const VOICE_DELIVERY_PARAMETER = {
   description: "Spoken completion preference: offer for substantive results (default), confirmation for simple actions, automatic or silent only at the user's explicit request.",
 };
 
-const COMPACT_TOOL_DESCRIPTIONS: Record<LiveToolName, string> = {
+const COMPACT_TOOL_DESCRIPTIONS: Record<HermesLiveToolName, string> = {
   continue_hermes_conversation: "Continue the selected saved Hermes chat for one short turn.",
   get_agent_turn_status: "Read interactive Hermes execution and voice delivery status.",
   start_background_task: "Start durable Hermes work while the user keeps talking or disconnects.",

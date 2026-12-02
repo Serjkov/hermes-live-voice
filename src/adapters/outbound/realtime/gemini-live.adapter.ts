@@ -8,6 +8,8 @@ import {
   type AppConfig,
 } from "../../../config.js";
 import { selectHermesLiveToolDeclarations } from "../../../application/live-gateway/tool-definitions.js";
+import { DIRECT_MUSIC_INSTRUCTION, musicDeclarations } from "../../../application/live-gateway/music-tools.js";
+import type { Logger } from "../../../logger.js";
 import { describeGeminiVoiceGrammar } from "./gemini-voice-instruction.js";
 import { GeminiRecoveringSession, type GeminiConnectionCallbacks } from "./gemini-recovering-session.js";
 import {
@@ -41,6 +43,7 @@ export class GeminiLiveAdapter implements LiveModelAdapter {
     private readonly config: AppConfig["gemini"],
     private readonly closeTimeoutMs = DEFAULT_PROVIDER_CLOSE_TIMEOUT_MS,
     private readonly sunny?: AppConfig["sunny"],
+    private readonly logger?: Logger,
   ) {}
 
   async connect(params: LiveModelConnectParams): Promise<LiveModelSession> {
@@ -94,11 +97,22 @@ export class GeminiLiveAdapter implements LiveModelAdapter {
         },
         onerror: (event: unknown) => connection.onError?.(event),
         onmessage: (message: LiveServerMessage) => {
-          if (connection.acceptMessage?.(message) !== false) forwardMessage(message);
+          if (connection.acceptMessage?.(message) === false) return;
+          if (message?.usageMetadata) this.logUsage(params.sessionId, message.usageMetadata, message.serverContent?.turnComplete);
+          forwardMessage(message);
         },
       },
     });
     return new GeminiLiveSession(session, closeConfirmation, this.closeTimeoutMs, params.conversationalDelegation);
+  }
+
+  private logUsage(sessionId: string, usage: NonNullable<LiveServerMessage["usageMetadata"]>, turnComplete?: boolean): void {
+    const { promptTokenCount, responseTokenCount, toolUsePromptTokenCount, cachedContentTokenCount,
+      thoughtsTokenCount, totalTokenCount } = usage;
+    this.logger?.debug("Gemini Live usage", {
+      sessionId, turnComplete: turnComplete === true, promptTokenCount, responseTokenCount, toolUsePromptTokenCount,
+      cachedContentTokenCount, thoughtsTokenCount, totalTokenCount,
+    });
   }
 
   private assertConfigured(): void {
@@ -192,18 +206,20 @@ export function buildGeminiLiveConnectConfig(
   conversationalDelegation = false,
   streamingConversation = false,
 ) {
-  const functionDeclarations = selectHermesLiveToolDeclarations(availableTools, conversationalDelegation, streamingConversation).map((tool) =>
+  const music = musicDeclarations.filter((tool) => availableTools?.includes(tool.name));
+  const hermes = selectHermesLiveToolDeclarations(availableTools, conversationalDelegation, streamingConversation).map((tool) =>
     conversationalDelegation && tool.name === "continue_hermes_conversation"
       ? {
         ...tool,
         behavior: Behavior.NON_BLOCKING,
       }
       : tool);
+  const functionDeclarations = [...hermes, ...music];
   return {
     responseModalities: [Modality.AUDIO],
     inputAudioTranscription: {},
     outputAudioTranscription: {},
-    systemInstruction: `${systemInstruction}\n${describeGeminiVoiceGrammar(voice)}`,
+    systemInstruction: `${systemInstruction}\n${describeGeminiVoiceGrammar(voice)}${music.length ? `\n${DIRECT_MUSIC_INSTRUCTION}` : ""}`,
     ...(voice ? { speechConfig: { voiceConfig: { prebuiltVoiceConfig: { voiceName: voice } } } } : {}),
     ...(functionDeclarations.length > 0 ? { tools: [{ functionDeclarations }] } : {}),
   };

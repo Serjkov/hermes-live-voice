@@ -223,6 +223,11 @@ async function main(): Promise<void> {
       JSON.stringify(
         {
           ...config,
+          directMusic: config.directMusic && {
+            ...config.directMusic,
+            url: publicBaseUrl(config.directMusic.url),
+            token: redact(config.directMusic.token),
+          },
           sunny: { ...config.sunny, promptText: redact(config.sunny?.promptText) },
           hermes: {
             ...config.hermes,

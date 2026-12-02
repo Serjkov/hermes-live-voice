@@ -25,6 +25,7 @@ import { realtimeClientCapabilities } from "./client-capabilities.js";
 import { AgentSpeechBuffer } from "./agent-speech-buffer.js";
 import { VOICE_LIVE_STREAMING_TURN_NOTE, VOICE_LIVE_TURN_NOTE } from "./hermes-voice-instructions.js";
 import type { ClientConnectionPort, ClientInboundFrame } from "./ports/client-connection.port.js";
+import { DIRECT_MUSIC_TOOLS, isDirectMusicTool, type DirectMusicSession, type DirectMusicTool } from "./ports/direct-music.port.js";
 import { HermesChatError, type HermesRunsPort, type HermesSessionSummary } from "./ports/hermes-runs.port.js";
 import type { TaskSupervisorPort } from "./ports/task-supervisor.port.js";
 import {
@@ -85,6 +86,7 @@ export interface LiveGatewaySessionDeps {
   taskSupervisor: TaskSupervisorPort;
   liveModel: LiveModelAdapter;
   logger: Logger;
+  directMusic?: DirectMusicSession;
   captureVoiceHistory?: () => VoiceHistoryCapture;
 }
 
@@ -98,6 +100,7 @@ interface ProviderToolCallRecord {
   responseDelivery: "not_started" | "sending" | "sent";
   response?: Record<string, unknown>;
   responseBytes?: number;
+  musicAbort?: AbortController;
 }
 
 interface AgentTurn {
@@ -987,6 +990,7 @@ export class LiveGatewaySession {
   private restartStreamingSession(replayRecentAudio: boolean): void {
     this.isStreamingSessionRestarting = true;
     const epoch = ++this.streamingSessionEpoch;
+    this.cancelPendingMusicTools();
     this.traceLifecycle("provider.recovery_started", { providerEpoch: epoch, replayRecentAudio });
     this.hasStreamingVoiceActivity = false;
     const restart = this.liveSession?.restartStreamingSession?.(replayRecentAudio);
@@ -1013,6 +1017,7 @@ export class LiveGatewaySession {
     this.isAwaitingResumedInput = false;
     this.didReportRecoveryInputLoss = false;
     this.lastProviderReconnectEpoch = ++this.streamingSessionEpoch;
+    this.cancelPendingMusicTools();
     this.traceLifecycle("provider.reconnect_started", { interrupted });
     if (!interrupted) return;
     this.cancelAgentTurn(false, false);
@@ -1162,7 +1167,50 @@ export class LiveGatewaySession {
       tools.unshift("continue_hermes_conversation");
     }
     if (this.protocolVersion >= 6) tools.push("pause_voice_input");
+    if (this.deps.directMusic && this.deps.config.realtime.provider === "gemini") tools.push(...DIRECT_MUSIC_TOOLS);
     return tools;
+  }
+
+  private async executeMusicTool(
+    tool: DirectMusicTool, call: LiveToolCall, record: ProviderToolCallRecord, receivedAt: number, callEpoch: number,
+  ): Promise<Record<string, unknown>> {
+    if (!record.musicAbort || !this.deps.directMusic) {
+      return { ok: false, code: "unsupported", error: "Direct music control is not available." };
+    }
+    const startedAt = performance.now();
+    const signal = AbortSignal.any([this.abort.signal, record.musicAbort.signal]);
+    const result = await this.deps.directMusic.execute(tool, call.args, signal);
+    let response = result.response;
+    let fallback = "none";
+    const fallbackStartedAt = performance.now();
+    if (result.fallbackRequest && this.deps.config.directMusic?.fallbackToHermes
+      && !signal.aborted && callEpoch === this.streamingSessionEpoch) {
+      try {
+        await this.executeToolCall({
+          name: "start_background_task",
+          args: { message: result.fallbackRequest, title: "Music Assistant", voice_delivery: "confirmation" },
+        });
+        fallback = "accepted";
+        response = { ok: true, delegated: true, message: "Music request handed off; playback is not confirmed yet." };
+      } catch {
+        fallback = "failed";
+        response = { ok: false, code: "fallback_unconfirmed", error: "I could not confirm the handoff. Do not retry automatically." };
+      }
+    }
+    this.deps.logger.debug("Direct music finished", {
+      sessionId: this.id, tool, toolSequence: record.toolSequence, ...result.metrics,
+      queuedMs: startedAt - receivedAt, directMs: fallbackStartedAt - startedAt,
+      totalMs: performance.now() - receivedAt, fallback, code: result.response.code,
+    });
+    return response;
+  }
+
+  private cancelPendingMusicTools(): void {
+    for (const record of this.providerToolCalls.values()) {
+      if (!record.musicAbort || record.state !== "pending") continue;
+      record.cancelled = true;
+      record.musicAbort.abort();
+    }
   }
 
   private executeToolCall(call: LiveToolCall, agentTurn?: AgentTurn): Promise<Record<string, unknown>> {
@@ -1452,6 +1500,7 @@ export class LiveGatewaySession {
   }
 
   private enqueueProviderToolCall(call: LiveToolCall, resumed = false): void {
+    const receivedAt = performance.now();
     let id: string;
     let fingerprint: string;
     try {
@@ -1557,6 +1606,10 @@ export class LiveGatewaySession {
       if (agentTurn.speech) this.startAgentSpeech(agentTurn, agentTurn.speech);
     }
     const { tool, toolSequence } = record;
+    if (tool && isDirectMusicTool(tool)) {
+      record.musicAbort = new AbortController();
+      this.deps.logger.debug("Direct music received", { sessionId: this.id, tool, toolSequence });
+    }
     if (tool) this.traceLifecycle("tool.received", { tool, toolSequence });
     const callEpoch = this.streamingSessionEpoch;
     const operation = async () => {
@@ -1567,7 +1620,9 @@ export class LiveGatewaySession {
         }
         let response: Record<string, unknown>;
         try {
-          response = await this.executeToolCall(call, agentTurn);
+          response = isDirectMusicTool(call.name)
+            ? await this.executeMusicTool(call.name, call, record, receivedAt, callEpoch)
+            : await this.executeToolCall(call, agentTurn);
         } catch (error) {
           const publicMessage = error instanceof PublicTaskOperationError
             ? error.message
@@ -1649,6 +1704,7 @@ export class LiveGatewaySession {
         return;
       }
       record.providerCancelled = true;
+      record.musicAbort?.abort();
       if (this.activeAgentTurn?.record === record) this.cancelAgentTurn(true);
       if (record.responseDelivery === "sending") {
         if (record.cancelled) continue;
@@ -1697,6 +1753,9 @@ export class LiveGatewaySession {
         this.traceToolDelivery(record, "skipped", "provider_replaced");
       } else {
         this.traceToolDelivery(record, "sent", undefined, silent);
+        if (record.musicAbort) this.deps.logger.debug("Direct music response sent", {
+          sessionId: this.id, tool: record.tool, toolSequence: record.toolSequence, responseBytes: safeJsonByteLength(response),
+        });
         if (!record.cancelled && epoch === this.streamingSessionEpoch) record.responseDelivery = "sent";
       }
     } catch (error) {

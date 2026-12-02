@@ -1,4 +1,5 @@
 import type { RealtimeResponseTruncation } from "../../../domain/protocol/client-protocol.js";
+import type { DirectMusicTool } from "./direct-music.port.js";
 
 export interface LiveToolCall {
   id?: string;
@@ -6,7 +7,7 @@ export interface LiveToolCall {
   args: Record<string, unknown>;
 }
 
-export type LiveToolName =
+export type HermesLiveToolName =
   | "continue_hermes_conversation"
   | "get_agent_turn_status"
   | "start_background_task"
@@ -15,6 +16,8 @@ export type LiveToolName =
   | "follow_up_background_task"
   | "stop_background_task"
   | "pause_voice_input";
+
+export type LiveToolName = HermesLiveToolName | DirectMusicTool;
 
 export interface LiveModelAudio {
   data: string;

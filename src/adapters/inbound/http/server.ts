@@ -19,6 +19,7 @@ import { TaskSupervisor } from "../../../application/task-supervisor/task-superv
 import type { LiveModelAdapter } from "../../../application/live-gateway/ports/realtime-model.port.js";
 import { HermesClient } from "../../outbound/hermes/hermes-runs.client.js";
 import { LocalVoiceHistory } from "../../outbound/hermes/local-voice-history.js";
+import { MusicAssistantAdapter } from "../../outbound/mcp/music-assistant.adapter.js";
 import { createLiveModelAdapter } from "../../outbound/realtime/factory.js";
 import { FileTaskStore } from "../../outbound/task-store/file-task-store.js";
 import type { Logger } from "../../../logger.js";
@@ -72,7 +73,7 @@ export async function startServer({
     assertRealtimeProviderConfig(config);
   }
   const hermes = providedHermes ?? new HermesClient(config.hermes);
-  const liveModel = providedLiveModel ?? createLiveModelAdapter(config);
+  const liveModel = providedLiveModel ?? createLiveModelAdapter(config, logger);
   const voiceHistory = config.voiceHistory && config.realtime.provider === "gemini"
     ? new LocalVoiceHistory(config.voiceHistory, config.tasks.stateFile, logger)
     : undefined;
@@ -136,6 +137,9 @@ export async function startServer({
     throw error;
   }
   const sessions = new Set<LiveGatewaySession>();
+  const directMusic = config.realtime.provider === "gemini" && config.directMusic
+    ? new MusicAssistantAdapter(config.directMusic)
+    : undefined;
 
   const server = createServer(async (req, res) => {
     try {
@@ -191,6 +195,7 @@ export async function startServer({
         liveModel,
         taskSupervisor,
         logger,
+        ...(directMusic ? { directMusic: directMusic.createSession() } : {}),
         ...(voiceHistory ? { captureVoiceHistory: () => voiceHistory.capture() } : {}),
       });
       sessions.add(session);
@@ -266,6 +271,11 @@ export async function startServer({
           await closeWebSocketServer(wss);
         } catch (error) {
           shutdownFailures.push(error);
+        }
+        try {
+          await directMusic?.close();
+        } catch {
+          shutdownFailures.push(new Error("Direct MCP client cleanup failed."));
         }
         try {
           server.closeAllConnections();

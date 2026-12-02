@@ -186,6 +186,109 @@ that had not yet reached the checkpoint. Import warnings include a reason code
 without logging transcript text or raw Python errors. Disabling the option also
 pauses pending retries.
 
+### Direct Music Assistant tools for Gemini Live
+
+The gateway can route simple music requests directly from Gemini Live to Music
+Assistant without a Hermes Agent turn. It adds `music_play`, `music_control`,
+`music_volume`, and `music_status` alongside the existing Hermes tools, also
+in unbound voice sessions. The Music Assistant catalog, player IDs, media URIs
+and raw results stay in the gateway. The connection is lazy and reused across
+voice sessions; each session remembers only its own last selected speaker.
+
+| Setting | Default | Purpose |
+| --- | --- | --- |
+| `DIRECT_MCP_ENABLED` | `false` | Enable Direct MCP. |
+| `DIRECT_MCP_MUSIC_ENABLED` | `false` | Enable the Music Assistant adapter; both switches must be on. |
+| `MUSIC_ASSISTANT_MCP_URL` | unset | Full Streamable HTTP endpoint. [FastMCP](https://www.music-assistant.io/plugins/fastmcp-server/) defaults to `/mcp/v1`; the built-in MCP server uses `/mcp`. A missing or malformed URL leaves the feature disabled. |
+| `MUSIC_ASSISTANT_MCP_TOKEN` | unset | Bearer token for the selected endpoint. Use HTTPS if sending a token outside an isolated network. |
+| `MUSIC_ASSISTANT_DEFAULT_PLAYER` | unset | Exact Music Assistant player name or ID, used after an explicitly named, last selected, or uniquely playing speaker. If selection is still ambiguous, Sunny asks which speaker to use. |
+| `MUSIC_ASSISTANT_YANDEX_PROVIDER` | unset | Optional exact Yandex Music provider instance ID (for example `yandex_music--Ab12Cd34`). FastMCP uses it to look up and verify the virtual My Wave and My Favorites playlists even when they are not searchable in the library. |
+| `DIRECT_MCP_FALLBACK_TO_HERMES` | `true` | Submit an eligible pre-write failure to the existing Hermes background task route once, if the request has enough speaker context. Complex, memory-based requests continue to use normal Hermes delegation. |
+| `DIRECT_MCP_TIMEOUT_MS` | `5000` | Direct-operation deadline in milliseconds, including time queued inside the adapter. Range `100`–`30000`; invalid values use the default. |
+
+#### Enable and test
+
+1. Use a separate test gateway with an existing test Hermes API configuration.
+   From the fork checkout, run `npm ci` and `npm run build` (development
+   requires Node 22.12 or newer). Keep your existing Gemini model, voice and
+   prompt configuration. The project `.env` is not loaded automatically:
+   pass variables into the gateway process or add them to its separate managed
+   config using the existing `KEY="value"` syntax.
+2. Provide the test Music Assistant endpoint and token through that same
+   config. The token must have access to the chosen speaker and the appropriate
+   search, player, playback, volume, and queue tools in the existing Music
+   Assistant permissions. Use the endpoint URL printed by the configured
+   Music Assistant plugin; no server changes are required if it is already set up.
+
+   ```dotenv
+   HERMES_LIVE_PROVIDER=gemini
+   DIRECT_MCP_ENABLED=true
+   DIRECT_MCP_MUSIC_ENABLED=true
+   MUSIC_ASSISTANT_MCP_URL=https://music.example/mcp/v1
+   MUSIC_ASSISTANT_MCP_TOKEN=
+   MUSIC_ASSISTANT_DEFAULT_PLAYER="Living Room"
+   DIRECT_MCP_FALLBACK_TO_HERMES=true
+   DIRECT_MCP_TIMEOUT_MS=5000
+   ```
+
+3. Run `node dist/cli.js print-config` in the same environment to confirm
+   `directMusic` is present and credentials are redacted. Start the test
+   instance with `node dist/cli.js serve`. Open a fresh Sunny voice session
+   against that gateway. Try a song by title and artist, pause/resume, next
+   track, volume up, current track, and a second speaker. Open a separate
+   voice session to verify that it does not inherit the previous speaker.
+   Test My Wave with the actual Yandex account and test playback on the
+   external speaker. Validate ordinary dialogue and a non-musical Hermes
+   request with the MCP endpoint unreachable from the test gateway.
+4. To return to the previous behavior, set either switch to `false` and
+   restart the test gateway. Reconnect Sunny to negotiate the previous tool
+   set. A Hermes task accepted before the switch change remains an ordinary
+   durable task.
+
+#### What the endpoint can do
+
+- Both supported contracts can search tracks, artists and albums; play named
+  playlists and radio stations exposed through their catalog; alter playback,
+  shuffle, repeat, seek, set or adjust volume, mute/unmute, and report
+  speakers and current playback. An unspecified request resumes an existing
+  paused queue, keeps an already playing queue, or tries My Wave and favorites
+  on an idle speaker. With no suitable source it reports the limitation.
+- FastMCP 2.10.14 exposes queue transfer when permitted. Its MCP surface
+  lists saved playlists and radio stations but does not offer a global search
+  for those media types or a generic favorite-track list. It can play a
+  visible favorites playlist. The built-in contract can instead queue up to
+  five favorite tracks when no matching playlist is found, and does not
+  expose queue transfer. Genre browsing or seed discovery is not available
+  through the supported tool contracts; a configured Hermes route may handle it.
+- Search uses the returned title, artist, source URI and any visible edition
+  markers. Unrequested karaoke, live recordings, remixes and covers are filtered
+  when identifiable. Track versions not exposed by the MCP server cannot
+  be identified reliably. A source must be identifiable from the results;
+  a library row may hide its underlying provider. The FastMCP compact player and
+  queue results can omit the album and do not always contain the artist.
+  The gateway omits missing metadata rather than guessing it.
+- The gateway does not repeat a sent playback command after timeout or loss
+  of connection. If the result is uncertain, ask for player status before
+  issuing a new command. A fallback receipt confirms that Hermes accepted
+  the request, not that playback has started.
+
+#### Measure real latency and token use
+
+Set `HERMES_LIVE_LOG_LEVEL=debug` in the test gateway process environment
+for both runs. Compare identical commands on the same model, speaker and
+network with direct mode off and on, using fresh voice sessions with
+comparable history. Record the time from the end of the user command to the
+first audible playback change; report warm and cold runs separately.
+Use `Direct music received`, `Direct music finished`, and
+`Direct music response sent`, correlated by `sessionId` and `toolSequence`,
+for measured stage times, the number of attempted `tools/list` and
+`tools/call` requests (excluding handshake and notifications), fallback
+outcome, and JSON response bytes (excluding Gemini's response envelope).
+`Gemini Live usage` records the SDK's reported token counts in either run
+when Gemini sends `usageMetadata`, including tool prompt tokens if present.
+Compare matching turns; do not sum partial/repeated usage snapshots or treat
+omitted counters as zero. Response size is in bytes, not tokens.
+
 ### Sunny customization
 
 The optional settings below can be stored as JSON strings in the managed config

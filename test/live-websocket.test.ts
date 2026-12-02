@@ -38,6 +38,8 @@ import { startServer } from "../src/adapters/inbound/http/server.js";
 import { VOICE_LIVE_TURN_NOTE } from "../src/application/live-gateway/hermes-voice-instructions.js";
 import { LocalVoiceHistory } from "../src/adapters/outbound/hermes/local-voice-history.js";
 import { GeminiLiveAdapter } from "../src/adapters/outbound/realtime/gemini-live.adapter.js";
+import { startMusicMcpFixture } from "./fixtures/music-assistant-mcp.js";
+import { DIRECT_MUSIC_TOOLS } from "../src/application/live-gateway/ports/direct-music.port.js";
 import { createLiveModelAdapter } from "../src/adapters/outbound/realtime/factory.js";
 import { FileTaskStore } from "../src/adapters/outbound/task-store/file-task-store.js";
 import { TaskSupervisor } from "../src/application/task-supervisor/task-supervisor.js";
@@ -67,6 +69,109 @@ afterEach(async () => {
 });
 
 describe("live gateway WebSocket", () => {
+  it("adds only the Direct Music functions to an unbound Gemini session and logs actual usage and receipt sizes", async () => {
+    const music = await startMusicMcpFixture();
+    try {
+      const config = testConfig();
+      config.realtime.provider = "gemini";
+      config.gemini.apiKey = "fixture";
+      config.directMusic = { url: music.url, defaultPlayer: "speaker_a", fallbackToHermes: true, timeoutMs: 1_000 };
+      const logger = fakeLogger();
+      const hermes = new HermesHarness();
+      const provider = new GeminiLiveAdapter(config.gemini, undefined, config.sunny, logger);
+      const sendToolResponse = vi.fn();
+      let params!: LiveConnectParameters;
+      vi.spyOn(provider as any, "createClient").mockReturnValue({ live: { connect: async (connection: LiveConnectParameters) => {
+        params = connection;
+        connection.callbacks.onopen?.();
+        return { sendToolResponse, close: () => params.callbacks.onclose?.({} as CloseEvent) };
+      } } });
+      const server = await startTestServer({ config, hermes, provider, logger });
+      const client = await readyClient(server.url, { protocolVersion: 6 });
+      const declarations = params.config?.tools?.[0] as { functionDeclarations: { name: string }[] };
+      const names = declarations.functionDeclarations.map((tool) => tool.name);
+      expect(names.filter((name) => name.startsWith("music_"))).toEqual(DIRECT_MUSIC_TOOLS);
+      expect(names).toContain("start_background_task");
+      expect(names).not.toContain("unrelated_tool");
+      expect(music.methods).toEqual([]);
+      params.callbacks.onmessage({
+        toolCall: { functionCalls: [{ id: "music_fixture", name: "music_play", args: { query: "Californication" } }] },
+      } as Partial<LiveServerMessage> as LiveServerMessage);
+      await vi.waitFor(() => expect(sendToolResponse).toHaveBeenCalledTimes(1));
+      const response = sendToolResponse.mock.calls[0][0].functionResponses[0].response;
+      expect(response).toMatchObject({ ok: true, track: "Californication" });
+      expect(hermes.startCalls).toHaveLength(0);
+      params.callbacks.onmessage({ usageMetadata: { promptTokenCount: 123, toolUsePromptTokenCount: 17 } } as LiveServerMessage);
+      expect(logger.debug).toHaveBeenCalledWith("Gemini Live usage", expect.objectContaining({ promptTokenCount: 123, toolUsePromptTokenCount: 17 }));
+      expect(logger.debug).toHaveBeenCalledWith("Direct music response sent", expect.objectContaining({
+        responseBytes: Buffer.byteLength(JSON.stringify(response)),
+      }));
+      client.socket.terminate();
+      await server.close();
+    } finally {
+      await music.close();
+    }
+  });
+
+  it.each([true, false])("uses Hermes only for a safe pre-write failure with fallback %s", async (fallbackToHermes) => {
+    const music = await startMusicMcpFixture();
+    try {
+      const config = testConfig();
+      config.realtime.provider = "gemini";
+      config.directMusic = { url: music.url, defaultPlayer: "speaker_a", fallbackToHermes, timeoutMs: 500 };
+      const hermes = new HermesHarness();
+      const provider = new RecordingLiveAdapter();
+      const server = await startTestServer({ config, hermes, provider });
+      const client = await readyClient(server.url, { protocolVersion: 6 });
+      music.switches.offline = true;
+      const request = { action: "next" };
+      const result = await callVoiceTool(provider, "pre_write_failure", "music_control", request);
+      if (fallbackToHermes) {
+        expect(result).toMatchObject({ ok: true, delegated: true });
+        await vi.waitFor(() => expect(hermes.startCalls).toHaveLength(1));
+        expect(JSON.stringify(hermes.startCalls[0])).toContain('speaker_a');
+      } else {
+        expect(result).toMatchObject({ ok: false, code: "unavailable" });
+      }
+      music.switches.offline = false;
+      music.switches.hangTool = "playback_next_track";
+      const unknown = await callVoiceTool(provider, "write_ambiguous", "music_control", request);
+      expect(unknown).toMatchObject({ code: "outcome_unknown", ok: false });
+      expect(await callVoiceTool(provider, "write_ambiguous", "music_control", request)).toEqual(unknown);
+      expect(music.calls.filter((call) => call.name === "playback_next_track")).toHaveLength(1);
+      expect(hermes.startCalls).toHaveLength(fallbackToHermes ? 1 : 0);
+      expect(client.socket.readyState).toBe(WebSocket.OPEN);
+      client.socket.terminate();
+      await server.close();
+    } finally {
+      await music.close();
+    }
+  });
+
+  it("does not dispatch a write or fallback when Gemini cancels a call during search", async () => {
+    const music = await startMusicMcpFixture();
+    try {
+      const config = testConfig();
+      config.realtime.provider = "gemini";
+      config.directMusic = { url: music.url, defaultPlayer: "speaker_a", fallbackToHermes: true, timeoutMs: 1_000 };
+      const hermes = new HermesHarness();
+      const provider = new RecordingLiveAdapter();
+      const server = await startTestServer({ config, hermes, provider });
+      const client = await readyClient(server.url, { protocolVersion: 6 });
+      music.switches.blackoutReads = true;
+      provider.emit({ type: "tool_call", call: { id: "cancel_music", name: "music_play", args: { query: "Californication" } } });
+      await vi.waitFor(() => expect(music.calls.some((item) => item.name === "library_search_tracks")).toBe(true));
+      provider.emit({ type: "tool_call_cancelled", callIds: ["cancel_music"] });
+      expect(await callVoiceTool(provider, "status_after_cancel", "music_status")).toMatchObject({ ok: true });
+      expect(music.calls.some((item) => item.name === "playback_play_media")).toBe(false);
+      expect(hermes.startCalls).toHaveLength(0);
+      client.socket.terminate();
+      await server.close();
+    } finally {
+      await music.close();
+    }
+  });
+
   it("finishes opt-in unbound Gemini voice history on a normal close and on disconnect", async () => {
     const config = testConfig();
     config.realtime.provider = "gemini";
