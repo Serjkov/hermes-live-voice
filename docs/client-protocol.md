@@ -146,6 +146,40 @@ Server conversation events are:
 - `response.started`, `response.completed`, `response.cancelled`, and `response.failed`;
 - bounded `log` and `session.error` messages.
 
+### Optional relay voice lifecycle
+
+A trusted v6 server-side relay can offer `X-Hermes-Live-Voice-Lifecycle: 1` in
+the WebSocket upgrade request. Send the lifecycle frames below only if the
+gateway echoes the header in the upgrade response. `session.start` remains
+the first JSON frame; after it, activation may be sent before `session.ready`.
+The gateway only echoes the header when ducking is configured. Proxies must
+forward both upgrade headers for the extension to work.
+
+```json
+{"type":"voice.lifecycle","interaction":1,"event":{"kind":"activated","deviceId":"02:00:00:00:00:02","source":"detect","relayDelayMs":0}}
+{"type":"voice.lifecycle","interaction":1,"event":{"kind":"output_drained","generation":1}}
+{"type":"voice.lifecycle","interaction":1,"event":{"kind":"ended"}}
+```
+
+- `deviceId` is the exact ID authenticated by the relay. The first activation
+  fixes it for the connection. `interaction` is a positive, strictly increasing
+  counter for activations on that connection. Sources are `detect`, `start`,
+  and `wake_word_detected` (a wake-word interruption). `relayDelayMs`, if
+  supplied, is elapsed relay time between receipt and forwarding.
+- The gateway includes `playbackGeneration` on `response.started` and a matching
+  `response.completed` when it expects a drain. Echo that generation for the
+  interaction where the response started, after the audio encoder and send
+  queue have drained. A completed audio-less response may carry a generation
+  without a preceding start. An output drain is an estimate input for the
+  gateway; it does not acknowledge physical playback.
+- Send `ended` only for an unambiguous end of the interaction, never for a
+  microphone stop, an interruption, or a provider turn boundary. The stock
+  Xiaozhi clients do not expose an independent end event, so the supplied
+  relay patch uses the existing `session.close`/socket close on disconnect.
+- Unnegotiated clients use the original v6 frames with no
+  `playbackGeneration`. An older gateway ignores the upgrade request header
+  and receives no lifecycle frames.
+
 ## Task Controls
 
 All task controls require a unique request `id`. They are owner-scoped; a valid-looking task id owned by another scope is treated as not found.

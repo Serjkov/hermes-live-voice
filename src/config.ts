@@ -1,6 +1,7 @@
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { z } from "zod/v3";
+import { VoiceDeviceIdSchema } from "./domain/protocol/voice-lifecycle.js";
 
 export const MAX_COMPATIBLE_AUDIO_FRAME_BYTES = 5_900_000;
 export const MAX_COMPATIBLE_TEXT_CHARS = 1_000_000;
@@ -135,6 +136,11 @@ const EnvSchema = z.object({
   MUSIC_ASSISTANT_YANDEX_PROVIDER: z.string().optional(),
   DIRECT_MCP_FALLBACK_TO_HERMES: z.string().default("true"),
   DIRECT_MCP_TIMEOUT_MS: z.coerce.number().int().min(100).max(30_000).catch(5_000),
+  AUDIO_DUCKING_ENABLED: z.string().optional(),
+  AUDIO_DUCKING_PLAYERS: z.string().max(32_768).catch("").optional(),
+  AUDIO_DUCKING_VOLUME_PERCENT: z.coerce.number().int().min(1).max(99).catch(25),
+  AUDIO_DUCKING_IDLE_MS: z.coerce.number().int().min(100).max(30_000).catch(2_000),
+  AUDIO_DUCKING_TIMEOUT_MS: z.coerce.number().int().min(1_000).max(600_000).catch(120_000),
 
   OPENAI_API_KEY: z.string().optional(),
   OPENAI_REALTIME_BASE_URL: OpenAIRealtimeBaseUrlSchema.default("wss://api.openai.com/v1/realtime"),
@@ -150,15 +156,25 @@ const EnvSchema = z.object({
 
 export type RealtimeProvider = "local" | "gemini" | "openai" | "mock";
 
+export interface MusicAssistantConnectionConfig {
+  url: string;
+  token?: string;
+  timeoutMs: number;
+}
+
 export interface AppConfig {
-  directMusic?: {
-    url: string;
-    token?: string;
+  audioDucking?: {
+    music: MusicAssistantConnectionConfig;
+    players: Readonly<Record<string, string>>;
+    volumePercent: number;
+    idleMs: number;
+    timeoutMs: number;
+  };
+  directMusic?: MusicAssistantConnectionConfig & {
     defaultPlayer?: string;
     yandexProvider?: string;
     fallbackToHermes: boolean;
     silentSuccess?: boolean;
-    timeoutMs: number;
   };
   voiceHistory?: {
     hermesHome: string;
@@ -250,19 +266,30 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const musicUrl = parseSafeConfiguredUrl(parsed.MUSIC_ASSISTANT_MCP_URL?.trim() ?? "");
   const musicToken = parsed.MUSIC_ASSISTANT_MCP_TOKEN?.trim();
   const yandexProvider = parsed.MUSIC_ASSISTANT_YANDEX_PROVIDER?.trim();
+  const musicConnection = musicUrl && ["http:", "https:"].includes(musicUrl.protocol)
+    && !musicUrl.href.includes("#") && (!musicToken || /^[A-Za-z0-9._~+\/=-]+$/u.test(musicToken))
+    ? { url: musicUrl.href, token: musicToken || undefined, timeoutMs: parsed.DIRECT_MCP_TIMEOUT_MS }
+    : undefined;
+  const duckingPlayers = parseBool(parsed.AUDIO_DUCKING_ENABLED) && readDuckingPlayers(parsed.AUDIO_DUCKING_PLAYERS);
 
   return {
+    ...(musicConnection && duckingPlayers ? {
+      audioDucking: {
+        music: musicConnection,
+        players: duckingPlayers,
+        volumePercent: parsed.AUDIO_DUCKING_VOLUME_PERCENT,
+        idleMs: parsed.AUDIO_DUCKING_IDLE_MS,
+        timeoutMs: parsed.AUDIO_DUCKING_TIMEOUT_MS,
+      },
+    } : {}),
     ...(parsed.HERMES_LIVE_PROVIDER === "gemini" && parseBool(parsed.DIRECT_MCP_ENABLED)
-      && parseBool(parsed.DIRECT_MCP_MUSIC_ENABLED) && musicUrl && ["http:", "https:"].includes(musicUrl.protocol)
-      && !musicUrl.href.includes("#") && (!musicToken || /^[A-Za-z0-9._~+\/=-]+$/u.test(musicToken)) ? {
+      && parseBool(parsed.DIRECT_MCP_MUSIC_ENABLED) && musicConnection ? {
         directMusic: {
-          url: musicUrl.href,
-          token: musicToken || undefined,
+          ...musicConnection,
           defaultPlayer: parsed.MUSIC_ASSISTANT_DEFAULT_PLAYER?.trim() || undefined,
           yandexProvider: yandexProvider && /^yandex_music(?:--[a-z0-9]{8})?$/iu.test(yandexProvider) ? yandexProvider : undefined,
           fallbackToHermes: parseBool(parsed.DIRECT_MCP_FALLBACK_TO_HERMES),
           silentSuccess: parseBool(parsed.DIRECT_MCP_MUSIC_SILENT_SUCCESS),
-          timeoutMs: parsed.DIRECT_MCP_TIMEOUT_MS,
         },
       } : {}),
     ...(parseBool(parsed.HERMES_LIVE_SAVE_VOICE_HISTORY) ? {
@@ -472,6 +499,16 @@ export function makeSessionKey(prefix: string, profileId: string, userLabel: str
 
 function parseBool(value: string | undefined): boolean {
   return value ? ["1", "true", "yes", "on"].includes(value.trim().toLowerCase()) : false;
+}
+
+function readDuckingPlayers(source: string | undefined): Record<string, string> | undefined {
+  if (!source) return undefined;
+  try {
+    const players = z.record(VoiceDeviceIdSchema, z.string().regex(/^[^\s\p{C}]{1,256}$/u)).parse(JSON.parse(source));
+    return Object.keys(players).length > 0 ? players : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function withoutTrailingSlash(url: string): string {

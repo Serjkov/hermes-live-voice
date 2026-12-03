@@ -9,6 +9,7 @@ import {
   type ClientMessage,
   type RealtimeResponseTruncation,
 } from "../../domain/protocol/client-protocol.js";
+import type { VoiceLifecycleMessage } from "../../domain/protocol/voice-lifecycle.js";
 import {
   serverMessage,
   type PublicConversation,
@@ -23,6 +24,8 @@ import {
 import { TaskVoiceDeliverySchema, type TaskExecutionMode, type TaskRecord, type TaskVoiceDelivery } from "../../domain/tasks/index.js";
 import { realtimeClientCapabilities } from "./client-capabilities.js";
 import { AgentSpeechBuffer } from "./agent-speech-buffer.js";
+import type { AudioDuckingController } from "./audio-ducking-controller.js";
+import type { AudioDuckingSession } from "./audio-ducking-session.js";
 import { VOICE_LIVE_STREAMING_TURN_NOTE, VOICE_LIVE_TURN_NOTE } from "./hermes-voice-instructions.js";
 import type { ClientConnectionPort, ClientInboundFrame } from "./ports/client-connection.port.js";
 import { DIRECT_MUSIC_TOOLS, isDirectMusicTool, type DirectMusicSession, type DirectMusicTool } from "./ports/direct-music.port.js";
@@ -87,6 +90,7 @@ export interface LiveGatewaySessionDeps {
   liveModel: LiveModelAdapter;
   logger: Logger;
   directMusic?: DirectMusicSession;
+  audioDucking?: AudioDuckingController;
   captureVoiceHistory?: () => VoiceHistoryCapture;
 }
 
@@ -162,6 +166,8 @@ export class LiveGatewaySession {
   private readonly id = `live_${randomUUID().replaceAll("-", "")}`;
   private readonly notificationToken = randomUUID().replaceAll("-", "");
   private readonly abort = new AbortController();
+  private audioDucking?: AudioDuckingSession;
+  private pendingDuckingActivation?: VoiceLifecycleMessage;
   private liveSession?: LiveModelSession;
   private pendingLiveConnect?: Promise<LiveModelSession>;
   private starting = false;
@@ -265,6 +271,9 @@ export class LiveGatewaySession {
     let unsubscribe: (() => void) | undefined;
     try {
       this.protocolVersion = message.protocolVersion;
+      if (this.protocolVersion === 6) this.audioDucking = this.deps.audioDucking?.createSession(this.id);
+      if (this.pendingDuckingActivation) this.audioDucking?.accept(this.pendingDuckingActivation);
+      this.pendingDuckingActivation = undefined;
       this.profileId = this.deps.config.server.trustClientIdentity
         ? message.profileId ?? this.deps.config.server.defaultProfileId
         : this.deps.config.server.defaultProfileId;
@@ -353,6 +362,7 @@ export class LiveGatewaySession {
               error: "realtime_provider_error",
             });
             if (!this.closing) {
+              this.audioDucking?.failResponse();
               this.fail("realtime_provider_error", new Error("Realtime provider reported an error."), true);
             }
           },
@@ -490,6 +500,7 @@ export class LiveGatewaySession {
       for (const event of providerEvents) this.dispatchLiveModelEvent(event);
       this.scheduleNotificationFlush();
     } catch (error) {
+      void this.audioDucking?.close();
       void this.finishVoiceHistory();
       if (this.pendingLiveConnect) {
         const lateConnect = this.pendingLiveConnect;
@@ -570,6 +581,12 @@ export class LiveGatewaySession {
       return;
     }
 
+    if (message.type === "voice.lifecycle") {
+      // Negotiated relay events do not wait behind provider setup or microphone writes.
+      if (this.starting || this.readySent) this.audioDucking?.accept(message);
+      else if (this.deps.audioDucking && message.event.kind === "activated") this.pendingDuckingActivation = message;
+      return;
+    }
     const isProviderInput = message.type === "audio.input" || message.type === "audio.end" || message.type === "text.input";
     const recoveryRequestId = message.type === "text.input" ? message.id : undefined;
     if (isProviderInput && this.isProviderRecovering) {
@@ -607,7 +624,7 @@ export class LiveGatewaySession {
     }
   }
 
-  private async handleClientMessage(message: ClientMessage): Promise<void> {
+  private async handleClientMessage(message: Exclude<ClientMessage, { type: "voice.lifecycle" }>): Promise<void> {
     if (message.type === "session.start") {
       await this.start(message);
       return;
@@ -643,6 +660,7 @@ export class LiveGatewaySession {
         return;
       case "text.input":
         validateText(message.text, this.deps.config.server.maxTextChars, "Text input");
+        this.audioDucking?.observeInput(true);
         if (!this.cancelAgentTurn() && this.isAgentStreaming()) this.cancelStreamingPlayback(false);
         if (this.hasBackgroundSpeech()) {
           this.deferBackgroundSpeech();
@@ -652,6 +670,7 @@ export class LiveGatewaySession {
         await this.forwardRealtimeClientInput("text", () => this.liveSession!.sendText(message.text), true, message.id);
         return;
       case "response.cancel":
+        this.audioDucking?.interrupt();
         if (this.providerResponseActive) this.voiceHistory?.interrupt();
         if (this.cancelAgentTurn()) {
           this.send({ type: "log", level: "info", message: "Hermes conversational cancellation requested" });
@@ -978,6 +997,7 @@ export class LiveGatewaySession {
   }
 
   private clearStreamingPlayback(): void {
+    this.audioDucking?.cancelResponse();
     this.voiceHistory?.accept({ type: "response", status: "cancelled", turnComplete: true });
     this.providerResponseActive = false;
     this.providerTurnResponseExpected = false;
@@ -1025,6 +1045,7 @@ export class LiveGatewaySession {
     this.userSpeaking = false;
     this.hasStreamingVoiceActivity = false;
     this.clearStreamingPlayback();
+    this.audioDucking?.failResponse();
     this.fail("realtime_provider_turn_interrupted", new Error("Voice connection was interrupted. Repeat the unfinished request if needed."), true);
   }
 
@@ -1855,8 +1876,11 @@ export class LiveGatewaySession {
         // The relay requires a fresh response.started to leave discard mode.
         this.startProviderResponse({ type: "response", status: "started" });
       }
-      if (this.isAgentStreaming() && isPcmMimeType(event.audio.mimeType)) {
-        this.trackProviderPlayback(event.audio.data, requirePcmSampleRate(event.audio.mimeType));
+      if ((this.isAgentStreaming() || this.audioDucking) && isPcmMimeType(event.audio.mimeType)) {
+        const sampleRate = requirePcmSampleRate(event.audio.mimeType);
+        const durationMs = pcmDurationMs(event.audio.data, sampleRate);
+        this.audioDucking?.observeOutput(durationMs);
+        if (this.isAgentStreaming()) this.trackProviderPlayback(durationMs);
         if (speech) {
           speech.playbackUntil = this.providerPlaybackUntil;
           if (speech.boundary) speech.boundary.hasAudio = true;
@@ -1880,6 +1904,7 @@ export class LiveGatewaySession {
       }
       this.voiceHistory?.accept(event);
       if ((event.speaker ?? "assistant") === "user") {
+        this.audioDucking?.observeInput();
         if (speech?.isAcknowledged && !this.hasStreamingVoiceActivity && !this.userSpeaking) {
           this.cancelAgentTurn(true);
         }
@@ -1906,6 +1931,7 @@ export class LiveGatewaySession {
       return;
     }
     if (event.type === "tool_call") {
+      this.audioDucking?.observeToolCall();
       this.enqueueProviderToolCall(event.call, event.resumed);
       return;
     }
@@ -1914,6 +1940,7 @@ export class LiveGatewaySession {
       return;
     }
     if (event.type === "conversation_input_started") {
+      this.audioDucking?.observeInput(true);
       if (this.isAgentStreaming()) this.hasStreamingVoiceActivity = true;
       this.voiceHistory?.accept(event);
       this.userSpeaking = true;
@@ -1933,6 +1960,7 @@ export class LiveGatewaySession {
       return;
     }
     if (event.type === "input_speech_started") {
+      this.audioDucking?.observeInput(true);
       this.cancelAgentTurn();
       this.userSpeaking = true;
       const itemId = publicProviderIdentifier(event.itemId);
@@ -1957,6 +1985,8 @@ export class LiveGatewaySession {
       this.startProviderResponse(event);
       return;
     }
+    if (event.status === "cancelled") this.audioDucking?.cancelResponse();
+    if (event.status === "failed") this.audioDucking?.failResponse();
 
     if (speech && event.status === "cancelled") {
       this.cancelAgentTurn(true);
@@ -1992,7 +2022,12 @@ export class LiveGatewaySession {
         error: "Realtime provider response failed. Check the gateway logs.",
       });
     } else if (event.status === "completed") {
-      this.send({ type: "response.completed", ...(responseId ? { responseId } : {}) });
+      const playbackGeneration = this.audioDucking?.completeResponse();
+      this.send({
+        type: "response.completed",
+        ...(responseId ? { responseId } : {}),
+        ...(playbackGeneration ? { playbackGeneration } : {}),
+      });
     } else {
       this.send({ type: "response.cancelled", ...(responseId ? { responseId } : {}) });
     }
@@ -2006,7 +2041,12 @@ export class LiveGatewaySession {
     if (event.scope !== "task_notification") this.providerTurnResponseExpected = false;
     this.providerResponseActive = true;
     const responseId = publicProviderIdentifier(event.responseId);
-    this.send({ type: "response.started", ...(responseId ? { responseId } : {}) });
+    const playbackGeneration = this.audioDucking?.beginResponse();
+    this.send({
+      type: "response.started",
+      ...(responseId ? { responseId } : {}),
+      ...(playbackGeneration ? { playbackGeneration } : {}),
+    });
   }
 
   private observeAgentSpeechBoundary(
@@ -2031,11 +2071,9 @@ export class LiveGatewaySession {
     this.advanceAgentSpeech();
   }
 
-  private trackProviderPlayback(base64Pcm: string, sampleRate: number): void {
+  private trackProviderPlayback(durationMs: number): void {
     // turnComplete does not measure the device queue. Estimate the PCM tail
     // at real-time playback speed and add the margin only once per queue.
-    const durationMs = Buffer.byteLength(base64Pcm, "base64")
-      * 1_000 / (Int16Array.BYTES_PER_ELEMENT * sampleRate);
     const estimatedTail = this.providerPlaybackUntil - AGENT_PLAYBACK_MARGIN_MS;
     this.providerPlaybackUntil = Math.max(Date.now(), estimatedTail) + durationMs + AGENT_PLAYBACK_MARGIN_MS;
   }
@@ -2446,6 +2484,8 @@ export class LiveGatewaySession {
     this.abort.abort(new Error("Voice session detached."));
 
     const operations: Promise<unknown>[] = [];
+    const restoreVolume = this.audioDucking?.close();
+    if (restoreVolume) operations.push(restoreVolume);
     if (this.isAgentTurnEnabled) {
       operations.push(withDeadline(this.conversationOperation, MAX_PROVIDER_CLOSE_WAIT_MS,
         "Hermes conversational shutdown did not settle before the close deadline.").catch(() => {
@@ -2764,6 +2804,10 @@ function decodeBase64Audio(data: string, maxBytes: number): Buffer {
 
 function validateText(value: string, maxChars: number, label: string): void {
   if (value.length > maxChars) throw new Error(`${label} exceeds HERMES_LIVE_MAX_TEXT_CHARS.`);
+}
+
+function pcmDurationMs(base64Pcm: string, sampleRate: number): number {
+  return Buffer.byteLength(base64Pcm, "base64") * 1_000 / (Int16Array.BYTES_PER_ELEMENT * sampleRate);
 }
 
 function clientInboundFrameBytes(frame: ClientInboundFrame): number {

@@ -9,6 +9,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AppConfig } from "../src/config.js";
 import type { Logger } from "../src/logger.js";
 import type { ApprovalChoice } from "../src/domain/protocol/client-protocol.js";
+import { VOICE_LIFECYCLE_HEADER, VOICE_LIFECYCLE_VERSION } from "../src/domain/protocol/voice-lifecycle.js";
 import type { HermesRunEvent } from "../src/domain/protocol/server-protocol.js";
 import {
   HermesChatError,
@@ -69,6 +70,116 @@ afterEach(async () => {
 });
 
 describe("live gateway WebSocket", () => {
+  it.each([false, true])("negotiates ducking only when enabled and accepts a wake before provider readiness (enabled: %s)", async (enabled) => {
+    const music = await startMusicMcpFixture();
+    try {
+      const speaker = music.catalog.players[0]!;
+      Object.assign(speaker, { state: "playing", volume_level: 60 });
+      const config = testConfig();
+      config.realtime.provider = "gemini";
+      if (enabled) config.audioDucking = duckingConfig(music.url);
+      const provider = new RecordingLiveAdapter({ autoOpen: false });
+      const hermes = new HermesHarness();
+      const server = await startTestServer({ config, hermes, provider });
+      const { socket, messages, upgradeHeaders } = await connectClient(server.url, { voiceLifecycle: true });
+      expect(upgradeHeaders[VOICE_LIFECYCLE_HEADER]).toBe(enabled ? VOICE_LIFECYCLE_VERSION : undefined);
+      send(socket, { type: "session.start", protocolVersion: 6 });
+      sendDuckingActivation(socket);
+
+      await vi.waitFor(() => expect(provider.connections).toHaveLength(1));
+      if (enabled) await vi.waitFor(() => expect(speaker.volume_level).toBe(15));
+      else expect(music.methods).toEqual([]);
+      expect(messages.observed.some(({ type }) => type === "session.ready")).toBe(false);
+      expect(provider.latest.params.availableTools?.filter((name) => name.startsWith("music_"))).toEqual([]);
+      provider.open();
+      await messages.wait("session.ready");
+      provider.emit({ type: "response", status: "started" });
+      const response = await messages.wait("response.started");
+      expect(response.playbackGeneration).toBe(enabled ? 1 : undefined);
+      provider.emit({ type: "response", status: "completed" });
+      const complete = await messages.wait("response.completed");
+      send(socket, { type: "voice.lifecycle", interaction: 1, event: { kind: "output_drained", generation: 1 } });
+      expect(complete.playbackGeneration).toBe(response.playbackGeneration);
+      if (enabled) await vi.waitFor(() => expect(speaker.volume_level).toBe(60));
+      else expect(music.methods).toEqual([]);
+      expect(hermes.startCalls).toEqual([]);
+      expect(hermes.chatCalls).toEqual([]);
+      expect(provider.latest.textInputs).toEqual([]);
+    } finally {
+      await music.close();
+    }
+  });
+
+  it("uses the ducked player's user volume for voice commands and restores it before closing MCP", async () => {
+    const music = await startMusicMcpFixture();
+    try {
+      const speaker = music.catalog.players[0]!;
+      Object.assign(speaker, { state: "playing", volume_level: 60 });
+      const config = testConfig();
+      config.realtime.provider = "gemini";
+      config.audioDucking = duckingConfig(music.url);
+      config.directMusic = { ...config.audioDucking.music, fallbackToHermes: true, silentSuccess: true };
+      const provider = new RecordingLiveAdapter();
+      const hermes = new HermesHarness();
+      const server = await startTestServer({ config, hermes, provider });
+      const legacy = await readyClient(server.url, { protocolVersion: 6 });
+      provider.emit({ type: "response", status: "started" }, 0);
+      expect(await legacy.messages.wait("response.started")).toEqual({ type: "response.started" });
+      expect(music.methods).toEqual([]);
+      const relay = await connectClient(server.url, { voiceLifecycle: true });
+      send(relay.socket, { type: "session.start", protocolVersion: 6 });
+      await relay.messages.wait("session.ready");
+      sendDuckingActivation(relay.socket);
+      await vi.waitFor(() => expect(speaker.volume_level).toBe(15));
+      provider.emit({ type: "tool_call", call: { id: "volume_set", name: "music_volume", args: { action: "set", level: 40 } } });
+      expect((await provider.latest.toolResponses.wait()).response).toMatchObject({ ok: true, volume: 40 });
+      expect(speaker.volume_level).toBe(10);
+      provider.emit({ type: "tool_call", call: { id: "volume_up", name: "music_volume", args: { action: "up", level: 20 } } });
+      expect((await provider.latest.toolResponses.wait()).response).toMatchObject({ ok: true, volume: 60 });
+      expect(speaker.volume_level).toBe(15);
+      await server.close();
+      expect(speaker.volume_level).toBe(60);
+      expect(music.methods.filter((method) => method === "initialize")).toHaveLength(1);
+      expect(music.terminated).toHaveLength(1);
+      expect(hermes.startCalls).toEqual([]);
+    } finally {
+      await music.close();
+    }
+  });
+
+  it("continues forwarding voice while an unacknowledged MCP write times out, then reconciles on disconnect", async () => {
+    const music = await startMusicMcpFixture();
+    try {
+      const speaker = music.catalog.players[0]!;
+      Object.assign(speaker, { state: "playing", volume_level: 60 });
+      music.switches.hangTool = "volume_volume_set";
+      const config = testConfig();
+      config.realtime.provider = "gemini";
+      config.audioDucking = duckingConfig(music.url);
+      const provider = new RecordingLiveAdapter();
+      const hermes = new HermesHarness();
+      const logger = fakeLogger();
+      const server = await startTestServer({ config, hermes, provider, logger });
+      const { socket, messages } = await connectClient(server.url, { voiceLifecycle: true });
+      send(socket, { type: "session.start", protocolVersion: 6 });
+      await messages.wait("session.ready");
+      sendDuckingActivation(socket);
+      await vi.waitFor(() => expect(speaker.volume_level).toBe(15));
+      const pcm = Buffer.alloc(320).toString("base64");
+      send(socket, { type: "audio.input", data: pcm, mimeType: "audio/pcm;rate=16000" });
+      await vi.waitFor(() => expect(provider.latest.audioInputs.map(({ data }) => data)).toEqual([pcm]));
+      expect(logger.warn).not.toHaveBeenCalledWith("Audio ducking MCP operation failed", expect.any(Object));
+      await vi.waitFor(() => expect(logger.warn).toHaveBeenCalledWith("Audio ducking MCP operation failed", expect.any(Object)), { timeout: 2_000 });
+      music.switches.hangTool = "";
+      socket.terminate();
+      await vi.waitFor(() => expect(speaker.volume_level).toBe(60));
+      expect(music.calls.filter(({ name }) => name === "volume_volume_set").map(({ args }) => args.level)).toEqual([15, 60]);
+      expect(hermes.startCalls).toEqual([]);
+    } finally {
+      await music.close();
+    }
+  });
+
   it.each([false, true])("keeps Direct Music scoped to negotiated tools and preserves unrelated audio (silent success: %s)", async (silentSuccess) => {
     const music = await startMusicMcpFixture();
     try {
@@ -3297,17 +3408,33 @@ async function startTestServer(options: {
 
 async function connectClient(
   serverUrl: string,
-  options: { origin?: string | false } = {},
-): Promise<{ socket: WebSocket; messages: SocketMessages }> {
+  options: { origin?: string | false; voiceLifecycle?: boolean } = {},
+) {
   const websocketUrl = toWebSocketUrl(serverUrl);
   const parsed = new URL(websocketUrl);
   const defaultOrigin = `${parsed.protocol === "wss:" ? "https:" : "http:"}//${parsed.host}`;
-  const headers = options.origin === false ? {} : { origin: options.origin ?? defaultOrigin };
+  const headers = {
+    ...(options.origin === false ? {} : { origin: options.origin ?? defaultOrigin }),
+    ...(options.voiceLifecycle ? { [VOICE_LIFECYCLE_HEADER]: VOICE_LIFECYCLE_VERSION } : {}),
+  };
   const socket = new WebSocket(websocketUrl, { headers });
+  let upgradeHeaders: Record<string, unknown> = {};
+  socket.once("upgrade", (response) => { upgradeHeaders = response.headers; });
   openSockets.push(socket);
   const messages = new SocketMessages(socket);
   await waitForOpen(socket);
-  return { socket, messages };
+  return { socket, messages, upgradeHeaders };
+}
+
+function duckingConfig(url: string): NonNullable<AppConfig["audioDucking"]> {
+  return { music: { url, timeoutMs: 1_000 }, players: { room_a: "speaker_a" }, volumePercent: 25, idleMs: 100, timeoutMs: 120_000 };
+}
+
+function sendDuckingActivation(socket: WebSocket): void {
+  send(socket, {
+    type: "voice.lifecycle", interaction: 1,
+    event: { kind: "activated", deviceId: "room_a", source: "detect" },
+  });
 }
 
 async function readyClient(

@@ -15,6 +15,7 @@ import type { HermesRunsPort } from "../../../application/live-gateway/ports/her
 import type { TaskSupervisorPort } from "../../../application/live-gateway/ports/task-supervisor.port.js";
 import { buildVoiceTaskInstructions } from "../../../application/live-gateway/hermes-voice-instructions.js";
 import { LiveGatewaySession } from "../../../application/live-gateway/live-gateway-session.js";
+import { AudioDuckingController } from "../../../application/live-gateway/audio-ducking-controller.js";
 import { TaskSupervisor } from "../../../application/task-supervisor/task-supervisor.js";
 import type { LiveModelAdapter } from "../../../application/live-gateway/ports/realtime-model.port.js";
 import { HermesClient } from "../../outbound/hermes/hermes-runs.client.js";
@@ -30,6 +31,7 @@ import {
   HERMES_LIVE_PROTOCOL_VERSION,
   HERMES_LIVE_SUPPORTED_PROTOCOL_VERSIONS,
 } from "../../../domain/protocol/version.js";
+import { VOICE_LIFECYCLE_HEADER, VOICE_LIFECYCLE_VERSION } from "../../../domain/protocol/voice-lifecycle.js";
 import { realtimeClientCapabilities } from "../../../application/live-gateway/client-capabilities.js";
 import { negotiateHermesApprovalCompatibility } from "../../../application/live-gateway/hermes-approval-compatibility.js";
 import { HERMES_LIVE_SERVICE_ID } from "../../../service-identity.js";
@@ -137,9 +139,10 @@ export async function startServer({
     throw error;
   }
   const sessions = new Set<LiveGatewaySession>();
-  const directMusic = config.realtime.provider === "gemini" && config.directMusic
-    ? new MusicAssistantAdapter(config.directMusic)
-    : undefined;
+  const directMusic = config.realtime.provider === "gemini" ? config.directMusic : undefined;
+  const musicConnection = directMusic ?? config.audioDucking?.music;
+  const music = musicConnection && new MusicAssistantAdapter(musicConnection);
+  const audioDucking = music && config.audioDucking && new AudioDuckingController(config.audioDucking, music, logger);
 
   const server = createServer(async (req, res) => {
     try {
@@ -158,6 +161,11 @@ export async function startServer({
   });
 
   const wss = new WebSocketServer({ noServer: true, maxPayload: clientWebSocketMaxPayload(config) });
+  const supportsVoiceLifecycle = (req: IncomingMessage) =>
+    audioDucking !== undefined && req.headers[VOICE_LIFECYCLE_HEADER] === VOICE_LIFECYCLE_VERSION;
+  wss.on("headers", (headers, req) => {
+    if (supportsVoiceLifecycle(req)) headers.push(`${VOICE_LIFECYCLE_HEADER}: ${VOICE_LIFECYCLE_VERSION}`);
+  });
   server.on("upgrade", (req, socket, head) => {
     let url: URL;
     try {
@@ -195,7 +203,8 @@ export async function startServer({
         liveModel,
         taskSupervisor,
         logger,
-        ...(directMusic ? { directMusic: directMusic.createSession() } : {}),
+        ...(directMusic && music ? { directMusic: music.createSession(audioDucking) } : {}),
+        ...(audioDucking && supportsVoiceLifecycle(req) ? { audioDucking } : {}),
         ...(voiceHistory ? { captureVoiceHistory: () => voiceHistory.capture() } : {}),
       });
       sessions.add(session);
@@ -273,7 +282,12 @@ export async function startServer({
           shutdownFailures.push(error);
         }
         try {
-          await directMusic?.close();
+          await audioDucking?.close();
+        } catch {
+          shutdownFailures.push(new Error("Audio ducking cleanup failed."));
+        }
+        try {
+          await music?.close();
         } catch {
           shutdownFailures.push(new Error("Direct MCP client cleanup failed."));
         }

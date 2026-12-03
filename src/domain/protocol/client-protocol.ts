@@ -1,4 +1,5 @@
 import { z } from "zod/v3";
+import { VoiceLifecycleMessageSchema } from "./voice-lifecycle.js";
 
 const REQUEST_ID_MAX_CHARS = 128;
 const CLIENT_METADATA_MAX_CHARS = 256;
@@ -174,6 +175,7 @@ export const ClientMessageSchema = z.discriminatedUnion("type", [
   TaskStopMessageSchema,
   TaskNotificationAckMessageSchema,
   SessionCloseMessageSchema,
+  VoiceLifecycleMessageSchema,
 ]).superRefine((message, context) => {
   if (message.type === "session.start" && message.protocolVersion < 4 && message.conversation !== undefined) {
     context.addIssue({

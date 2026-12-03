@@ -223,6 +223,14 @@ async function main(): Promise<void> {
       JSON.stringify(
         {
           ...config,
+          audioDucking: config.audioDucking && {
+            ...config.audioDucking,
+            music: {
+              ...config.audioDucking.music,
+              url: publicBaseUrl(config.audioDucking.music.url),
+              token: redact(config.audioDucking.music.token),
+            },
+          },
           directMusic: config.directMusic && {
             ...config.directMusic,
             url: publicBaseUrl(config.directMusic.url),

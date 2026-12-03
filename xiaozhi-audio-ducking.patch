@@ -1,0 +1,244 @@
+diff --git a/app.js b/app.js
+index 77ea245..3b5dc44 100644
+--- a/app.js
++++ b/app.js
+@@ -650,6 +650,25 @@ wssXiaozhi.on('connection', (ws, req) => {
+   let ttsTextQueue = [];
+   let lastTtsTime = 0;
+   let currentTtsDelay = 0;
++  let pendingDuckingActivation = null;
++  let duckingDrain = null;
++  let isDeviceListening = false;
++  let expectsAutomaticListen = false;
++  let listenMode;
++
++  function isHermesVoiceConnection() {
++    return provider instanceof HermesLiveProvider || pendingHermes !== null
++      || (!provider && (deviceConfig.llm_backend || LLM_BACKEND) === 'hermes_live');
++  }
++
++  function activateDucking(source) {
++    const relay = provider instanceof HermesLiveProvider ? provider : pendingHermes;
++    const receivedAt = performance.now();
++    if (relay) relay.activateDucking(source, receivedAt);
++    else pendingDuckingActivation = { source, receivedAt };
++    isDeviceListening = true;
++    expectsAutomaticListen = false;
++  }
+ 
+   function queueTtsText(text) {
+     if (!text) return;
+@@ -706,12 +725,20 @@ wssXiaozhi.on('connection', (ws, req) => {
+           if (ttsTextQueue.length > 4) currentTtsDelay = Math.max(500, textToSend.length * 30);
+         }
+ 
+-        if (audioOutputQueue.length > 0) {
++        const hadAudio = audioOutputQueue.length > 0;
++        if (hadAudio) {
+           const chunkToSend = audioOutputQueue.shift();
+           if (ws.readyState === WebSocket.OPEN) ws.send(chunkToSend);
+-        } else if ((modelDone || !isSpeaking) && ttsTextQueue.length === 0) {
++        }
++        if (duckingDrain && audioOutputQueue.length === 0 && encoder.writableLength === 0) {
++          provider?.sendAudioDrained(duckingDrain);
++          duckingDrain = null;
++        }
++        if (!hadAudio && (modelDone || !isSpeaking) && ttsTextQueue.length === 0 && !duckingDrain) {
+           if (isSpeaking) {
+             isSpeaking = false;
++            if (listenMode === 'manual') isDeviceListening = false;
++            else expectsAutomaticListen = true;
+             const payload = { type: 'tts', state: 'stop', session_id: sessionId };
+             logger.debug(`[${sessionId}] Sending to Xiaozhi: ${JSON.stringify(payload)}`);
+             if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(payload));
+@@ -782,8 +809,13 @@ wssXiaozhi.on('connection', (ws, req) => {
+       }
+ 
+       if (activeBackend === 'hermes_live') {
+-          newProvider = new HermesLiveProvider(config);
++          newProvider = new HermesLiveProvider(config, macAddress);
+           pendingHermes = newProvider;
++          if (pendingDuckingActivation) {
++              const { source, receivedAt } = pendingDuckingActivation;
++              pendingDuckingActivation = null;
++              newProvider.activateDucking(source, receivedAt);
++          }
+       } else if (activeBackend === 'gemini') {
+           config.apiKey = GEMINI_API_KEY;
+           config.model = deviceConfig.gemini_model || GEMINI_MODEL;
+@@ -870,15 +902,22 @@ wssXiaozhi.on('connection', (ws, req) => {
+           }
+       });
+ 
+-      newProvider.on('turn_complete', () => {
++      newProvider.on('ducking_response_started', () => { duckingDrain = null; });
++
++      newProvider.on('turn_complete', (boundary) => {
+           if (outputTranscriptionBuffer.length > 0 && deviceConfig.output_transcription) {
+               queueTtsText(outputTranscriptionBuffer);
+               outputTranscriptionBuffer = '';
+           }
+           modelDone = true;
++          if (boundary && newProvider instanceof HermesLiveProvider) {
++              duckingDrain = boundary;
++              scheduleAudioSend(); // Silent responses may never have started the send interval.
++          }
+       });
+ 
+       newProvider.on('interrupted', () => {
++          duckingDrain = null;
+           if (activeBackend === 'hermes_live') outputTranscriptionBuffer = '';
+           if (ws.readyState === WebSocket.OPEN) {
+               ws.send(JSON.stringify({ type: 'abort', session_id: sessionId, reason: 'interrupted' }));
+@@ -1107,12 +1146,27 @@ wssXiaozhi.on('connection', (ws, req) => {
+               startSession();
+             }
+           }
++        } else if (data.type === 'listen' && isHermesVoiceConnection()) {
++          if (data.state === 'detect') {
++            activateDucking('detect');
++          } else if (data.state === 'start') {
++            // Auto/realtime can resume listening after every TTS without a new wake word.
++            if (!isDeviceListening && !(expectsAutomaticListen && data.mode !== 'manual')) activateDucking('start');
++            isDeviceListening = true;
++            expectsAutomaticListen = false;
++            listenMode = data.mode;
++            provider?.resumeAudio();
++          } else if (data.state === 'stop') {
++            isDeviceListening = false;
++            provider?.endAudio();
++          }
+         } else if (data.type === 'listen' && data.state === 'start' && !provider) {
+           // You can also start gemini session strictly when client sends listen: start
+-        } else if (data.type === 'listen' && provider instanceof HermesLiveProvider) {
+-          if (data.state === 'stop') provider.endAudio();
+-          else if (data.state === 'start') provider.resumeAudio();
+         } else if (data.type === 'abort') {
++          if (data.reason === 'wake_word_detected' && isHermesVoiceConnection()) {
++            activateDucking('wake_word_detected');
++          }
++          duckingDrain = null;
+           if (provider instanceof HermesLiveProvider) outputTranscriptionBuffer = '';
+           logger.info(`[${sessionId}] Received abort from device. Clearing queues.`);
+           if (provider && typeof provider.interrupt === 'function') {
+diff --git a/providers/hermes-live.js b/providers/hermes-live.js
+index eaa747f..cbdb0b8 100644
+--- a/providers/hermes-live.js
++++ b/providers/hermes-live.js
+@@ -4,9 +4,11 @@ const { randomUUID } = require('node:crypto');
+ const INPUT = 'audio/pcm;rate=16000';
+ const OUTPUT = 'audio/pcm;rate=24000';
+ const FRAME = 2880; // 60ms, mono PCM16 at 24kHz
++const VOICE_LIFECYCLE_HEADER = 'x-hermes-live-voice-lifecycle';
++const VOICE_LIFECYCLE_VERSION = '1';
+ 
+ class HermesLiveProvider extends LLMProvider {
+-    constructor(config) {
++    constructor(config, deviceId) {
+         super(config);
+         this.ws = null;
+         this.ready = false;
+@@ -17,6 +19,11 @@ class HermesLiveProvider extends LLMProvider {
+         this.tail = Buffer.alloc(0);
+         this.timer = null;
+         this.closeTimer = null;
++        this.deviceId = deviceId;
++        this.voiceLifecycle = false;
++        this.interaction = 0;
++        this.pendingActivation = null;
++        this.playbackBoundary = null;
+     }
+     send(message) {
+         if (this.ws?.readyState !== WebSocket.OPEN) return false;
+@@ -36,7 +43,13 @@ class HermesLiveProvider extends LLMProvider {
+         this.ws = new WebSocket(url, {
+             handshakeTimeout: 15000,
+             maxPayload: 4 * 1024 * 1024,
+-            ...(token ? { headers: { Authorization: `Bearer ${token}` } } : {})
++            headers: {
++                [VOICE_LIFECYCLE_HEADER]: VOICE_LIFECYCLE_VERSION,
++                ...(token ? { Authorization: `Bearer ${token}` } : {})
++            }
++        });
++        this.ws.on('upgrade', ({headers}) => {
++            this.voiceLifecycle = headers[VOICE_LIFECYCLE_HEADER] === VOICE_LIFECYCLE_VERSION;
+         });
+         this.timer = setTimeout(() => this.fail(new Error('Hermes Live session.ready timeout')), 30000);
+         this.ws.on('open', () => {
+@@ -44,6 +57,7 @@ class HermesLiveProvider extends LLMProvider {
+             const sessionId = process.env.HERMES_LIVE_CONVERSATION_ID;
+             this.send({ type: 'session.start', id: randomUUID(), protocolVersion: 6,
+                 conversation: sessionId ? { mode: 'resume', sessionId } : { mode: 'unbound' } });
++            this.flushActivation();
+         });
+         this.ws.on('message', raw => {
+             if (this.closing) return;
+@@ -77,6 +91,8 @@ class HermesLiveProvider extends LLMProvider {
+                 this.responding = true;
+                 this.discard = false;
+                 this.tail = Buffer.alloc(0);
++                this.playbackBoundary = this.getPlaybackBoundary(msg.playbackGeneration);
++                if (this.voiceLifecycle) this.emit('ducking_response_started');
+                 break;
+             case 'audio.output': {
+                 if (!this.ready || this.discard) break;
+@@ -95,7 +111,11 @@ class HermesLiveProvider extends LLMProvider {
+                 if (msg.speaker === 'user' && this.config.input_transcription) this.emit('input_transcription', msg.text);
+                 if (msg.speaker === 'assistant' && !this.discard && this.config.output_transcription) this.emit('output_transcription', msg.text);
+                 break;
+-            case 'response.completed':
++            case 'response.completed': {
++                const boundary = this.playbackBoundary
++                    ? this.playbackBoundary.generation === msg.playbackGeneration ? this.playbackBoundary : null
++                    : this.getPlaybackBoundary(msg.playbackGeneration);
++                this.playbackBoundary = null;
+                 if (!this.discard && this.tail.length) {
+                     const last = Buffer.alloc(FRAME);
+                     this.tail.copy(last);
+@@ -104,8 +124,9 @@ class HermesLiveProvider extends LLMProvider {
+                 this.tail = Buffer.alloc(0);
+                 this.responding = false;
+                 this.discard = false;
+-                this.emit('turn_complete');
++                this.emit('turn_complete', boundary);
+                 break;
++            }
+             case 'input.speech_started':
+                 if (this.responding) this.clearResponse(true);
+                 break;
+@@ -130,11 +151,35 @@ class HermesLiveProvider extends LLMProvider {
+         }
+     }
+     clearResponse(notify) {
++        this.playbackBoundary = null;
+         this.tail = Buffer.alloc(0);
+         this.responding = false;
+         this.discard = true;
+         if (notify) this.emit('interrupted');
+     }
++    activateDucking(source, receivedAt) {
++        this.pendingActivation = { source, receivedAt };
++        this.flushActivation();
++    }
++    flushActivation() {
++        if (this.ws?.readyState !== WebSocket.OPEN || !this.pendingActivation) return;
++        const { source, receivedAt } = this.pendingActivation;
++        this.pendingActivation = null;
++        if (!this.voiceLifecycle || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/.test(this.deviceId || '')) return;
++        this.send({
++            type: 'voice.lifecycle',
++            interaction: ++this.interaction,
++            event: { kind: 'activated', deviceId: this.deviceId, source,
++                relayDelayMs: Math.min(120000, Math.round(performance.now() - receivedAt)) }
++        });
++    }
++    getPlaybackBoundary(generation) {
++        return this.voiceLifecycle && this.interaction && Number.isSafeInteger(generation) && generation > 0
++            ? { interaction: this.interaction, generation } : null;
++    }
++    sendAudioDrained({ interaction, generation }) {
++        this.send({ type: 'voice.lifecycle', interaction, event: { kind: 'output_drained', generation } });
++    }
+     sendAudio(pcmChunk) {
+         if (!this.ready || this.paused || this.closing) return;
+         if (this.ws.bufferedAmount > 512 * 1024) {

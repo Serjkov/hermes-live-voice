@@ -73,6 +73,8 @@ export interface MusicPlayer {
   state?: string;
   volume?: number;
   muted?: boolean;
+  powered?: boolean;
+  isGroup?: boolean;
   track?: string;
   artist?: string;
   album?: string;
@@ -96,6 +98,8 @@ export function readMusicPlayer(item: JsonRecord, isBuiltin: boolean): MusicPlay
     state: typeof state === "string" && playbackStates.has(state) ? state : undefined,
     volume: typeof volume === "number" && Number.isFinite(volume) ? volume : undefined,
     muted: typeof muted === "boolean" ? muted : undefined,
+    powered: typeof item.powered === "boolean" ? item.powered : undefined,
+    isGroup: item.is_group === true || typeof item.group_volume === "number",
     track: label(isBuiltin ? nowPlaying?.name : item.current_item),
     artist: label(Array.isArray(nowPlaying?.artists) ? nowPlaying.artists.join(", ") : undefined),
     album: label(nowPlaying?.album),

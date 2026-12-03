@@ -7,6 +7,7 @@ import {
   TaskIdSchema,
   TaskSequenceSchema,
 } from "./client-protocol.js";
+import { VoiceGenerationSchema } from "./voice-lifecycle.js";
 
 const PUBLIC_MODEL_MAX_CHARS = 256;
 const PUBLIC_MIME_TYPE_MAX_CHARS = 128;
@@ -275,10 +276,10 @@ const InputPauseRequestedMessageSchema = z
   .strict();
 
 const ResponseStartedMessageSchema = z
-  .object({ type: z.literal("response.started"), responseId: PublicIdSchema.optional() })
+  .object({ type: z.literal("response.started"), responseId: PublicIdSchema.optional(), playbackGeneration: VoiceGenerationSchema.optional() })
   .strict();
 const ResponseCompletedMessageSchema = z
-  .object({ type: z.literal("response.completed"), responseId: PublicIdSchema.optional() })
+  .object({ type: z.literal("response.completed"), responseId: PublicIdSchema.optional(), playbackGeneration: VoiceGenerationSchema.optional() })
   .strict();
 const ResponseCancelledMessageSchema = z
   .object({ type: z.literal("response.cancelled"), responseId: PublicIdSchema.optional() })

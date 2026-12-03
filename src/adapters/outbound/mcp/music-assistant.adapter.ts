@@ -2,7 +2,8 @@ import type { Tool } from "@modelcontextprotocol/sdk/types.js";
 import type { z } from "zod/v3";
 import { musicInputs } from "../../../application/live-gateway/music-tools.js";
 import type { DirectMusicResult, DirectMusicSession, DirectMusicTool } from "../../../application/live-gateway/ports/direct-music.port.js";
-import type { AppConfig } from "../../../config.js";
+import type { PlayerVolumePort, VoiceVolumePolicy } from "../../../application/live-gateway/ports/player-volume.port.js";
+import type { AppConfig, MusicAssistantConnectionConfig } from "../../../config.js";
 import { DirectMcpClient, waitForMcpOperation } from "./direct-mcp.client.js";
 import {
   label, normalizeMusicName, playbackTools, readMusicItem, readMusicPlayer, record, rows, searchTools,
@@ -48,7 +49,7 @@ class MusicOperation {
   hasSentMutation = false;
   fallbackPlayer?: string;
 
-  constructor(readonly client: DirectMcpClient, readonly signal: AbortSignal) {}
+  constructor(readonly client: DirectMcpClient, readonly signal: AbortSignal, readonly volumePolicy?: VoiceVolumePolicy) {}
 
   async loadTools(): Promise<void> {
     const tools = await this.client.listTools(this.signal, () => { this.metrics.mcpCalls++; });
@@ -56,11 +57,12 @@ class MusicOperation {
     this.isBuiltin = !this.tools.has("players_list_players") && this.tools.has("get_players");
   }
 
-  async call(name: string, args: JsonRecord, isMutation = false): Promise<unknown> {
+  async call(name: string, args: JsonRecord, isMutation = false, beforeSend?: () => void): Promise<unknown> {
     if (!supportsMusicCall(this.tools.get(name), args)) {
       throw new MusicError("unsupported", "This music operation is not available.", true);
     }
     const send = () => this.client.callTool(name, args, this.signal, () => {
+      beforeSend?.();
       this.metrics.mcpCalls++;
       if (isMutation) this.hasSentMutation = true;
     });
@@ -84,42 +86,52 @@ class MusicOperation {
   }
 }
 
-export class MusicAssistantAdapter {
+export class MusicAssistantAdapter implements PlayerVolumePort {
   private readonly client: DirectMcpClient;
   private playerCache?: { players: MusicPlayer[]; expiresAt: number; isBuiltin: boolean };
   private previousOperation = Promise.resolve();
 
-  constructor(private readonly config: NonNullable<AppConfig["directMusic"]>, client = new DirectMcpClient(config)) {
+  constructor(
+    private readonly config: MusicAssistantConnectionConfig & Partial<NonNullable<AppConfig["directMusic"]>>,
+    client = new DirectMcpClient(config),
+  ) {
     this.client = client;
   }
 
-  createSession(): DirectMusicSession {
+  createSession(volumePolicy?: VoiceVolumePolicy): DirectMusicSession {
     const context: { selected?: Pick<MusicPlayer, "id" | "name"> } = {};
-    return { execute: (tool, args, signal) => this.execute(tool, args, context, signal) };
+    return { execute: (tool, args, signal) => this.execute(tool, args, context, signal, volumePolicy) };
   }
 
   close(): Promise<void> { return this.client.close(); }
 
+  withPlayerVolume(playerId: string, run: Parameters<PlayerVolumePort["withPlayerVolume"]>[1]): Promise<void> {
+    const operation = new MusicOperation(this.client, AbortSignal.timeout(this.config.timeoutMs));
+    return this.serialize(operation.signal, async () => {
+      await operation.loadTools();
+      const players = await this.getPlayers(operation, true);
+      await run(players.find((player) => player.id === playerId), (level, beforeSend) =>
+        this.setPlayerVolume(operation, playerId, { level }, beforeSend));
+    });
+  }
+
   private async execute(
     tool: DirectMusicTool, args: JsonRecord, context: { selected?: Pick<MusicPlayer, "id" | "name"> }, cancelled: AbortSignal,
+    volumePolicy?: VoiceVolumePolicy,
   ): Promise<DirectMusicResult> {
     const deadline = AbortSignal.timeout(this.config.timeoutMs);
     const signal = AbortSignal.any([cancelled, deadline]);
-    const operation = new MusicOperation(this.client, signal);
+    const operation = new MusicOperation(this.client, signal, volumePolicy);
     const request = parseRequest(tool, args);
     if (!request) return { response: { ok: false, code: "invalid_request", error: "Please clarify the music request." }, metrics: operation.metrics };
 
-    // Relative volume is a read-modify-write operation. Serialize it with writes from other voice sessions.
-    const previous = this.previousOperation;
-    let release!: () => void;
-    const completion = new Promise<void>((resolve) => { release = resolve; });
-    this.previousOperation = previous.then(() => completion);
     try {
-      await waitForMcpOperation(previous, signal);
-      await operation.loadTools();
-      const { result, selected } = await this.perform(request, operation, context.selected?.id);
-      if (selected) context.selected = selected;
-      return { response: { ok: true, ...result }, metrics: operation.metrics };
+      return await this.serialize(signal, async () => {
+        await operation.loadTools();
+        const { result, selected } = await this.perform(request, operation, context.selected?.id);
+        if (selected) context.selected = selected;
+        return { response: { ok: true, ...result }, metrics: operation.metrics };
+      });
     } catch (error) {
       if (operation.metrics.mcpCalls > 0) this.playerCache = undefined;
       const reason = operation.hasSentMutation
@@ -134,6 +146,19 @@ export class MusicAssistantAdapter {
         response: { ok: false, code: reason.code, error: reason.message },
         fallbackRequest, metrics: operation.metrics,
       };
+    }
+  }
+
+  private async serialize<T>(signal: AbortSignal, run: () => Promise<T>): Promise<T> {
+    // Keep voice volume commands and automatic read-modify-write transactions in the same order.
+    const previous = this.previousOperation;
+    let release!: () => void;
+    const completion = new Promise<void>((resolve) => { release = resolve; });
+    this.previousOperation = previous.then(() => completion);
+    try {
+      await waitForMcpOperation(previous, signal);
+      signal.throwIfAborted();
+      return await run();
     } finally {
       release();
     }
@@ -327,18 +352,30 @@ export class MusicAssistantAdapter {
 
   private async changeVolume(operation: MusicOperation, player: MusicPlayer, args: VolumeInput): Promise<JsonRecord> {
     const { action } = args;
-    const isMute = action === "mute" || action === "unmute";
+    if (action === "mute" || action === "unmute") {
+      const command = { muted: action === "mute" };
+      await this.setPlayerVolume(operation, player.id, command);
+      return command;
+    }
     const step = Math.min(100, Math.abs(args.level ?? DEFAULT_VOLUME_STEP));
-    const relative = action === "up" || action === "down";
-    if (relative && player.volume === undefined) throw new MusicError("unsupported", "The current volume is unavailable.", true);
-    const target = action === "set" ? args.level! : (player.volume ?? 0) + (action === "down" ? -step : step);
+    const current = operation.volumePolicy ? operation.volumePolicy.getUserLevel(player) : player.volume;
+    if (action !== "set" && current === undefined) throw new MusicError("unsupported", "The current volume is unavailable.", true);
+    const target = action === "set" ? args.level! : (current ?? 0) + (action === "down" ? -step : step);
     const level = Math.min(100, Math.max(0, Math.round(target)));
-    const command = isMute ? { muted: action === "mute" } : { level };
-    const tool = operation.isBuiltin ? "set_volume" : isMute ? "volume_volume_mute" : "volume_volume_set";
+    if (operation.volumePolicy) {
+      await operation.volumePolicy.setUserLevel(player.id, level, (effective, beforeSend) =>
+        this.setPlayerVolume(operation, player.id, { level: effective }, beforeSend));
+    } else await this.setPlayerVolume(operation, player.id, { level });
+    return { volume: level };
+  }
+
+  private async setPlayerVolume(
+    operation: MusicOperation, playerId: string, command: { level: number } | { muted: boolean }, beforeSend?: () => void,
+  ): Promise<void> {
+    const tool = operation.isBuiltin ? "set_volume" : "muted" in command ? "volume_volume_mute" : "volume_volume_set";
     await operation.time("commandMs", () => operation.call(tool, {
-      [operation.isBuiltin ? "player" : "player_id"]: player.id, ...command,
-    }, true));
-    return isMute ? command : { volume: level };
+      [operation.isBuiltin ? "player" : "player_id"]: playerId, ...command,
+    }, true, beforeSend));
   }
 
   private async status(operation: MusicOperation, player: MusicPlayer): Promise<JsonRecord> {

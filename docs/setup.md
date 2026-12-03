@@ -247,6 +247,101 @@ voice sessions; each session remembers only its own last selected speaker.
    set. A Hermes task accepted before the switch change remains an ordinary
    durable task.
 
+#### Automatic Music Assistant ducking for Sunny
+
+The gateway can lower a specific Music Assistant player while Sunny is in a
+conversation. It shares the existing Music Assistant MCP transport. It does
+not add model tools or change the prompt, and works with both Direct MCP Music
+switches disabled. Enable those switches separately if you also want Gemini to
+control the user's music volume. The automatic path never delegates to Hermes.
+
+| Setting | Default | Purpose |
+| --- | --- | --- |
+| `AUDIO_DUCKING_ENABLED` | `false` | Allow the gateway to negotiate relay voice lifecycle and duck mapped players. |
+| `AUDIO_DUCKING_PLAYERS` | unset | JSON object mapping exact authorized Xiaozhi `device-id` values to Music Assistant `player_id` values. No fallback player is used. |
+| `AUDIO_DUCKING_VOLUME_PERCENT` | `25` | Remaining percentage of the player's user volume, rounded down (1–99). |
+| `AUDIO_DUCKING_IDLE_MS` | `2000` | Time to listen for a follow-up after estimated playback ends (100–30000 ms). |
+| `AUDIO_DUCKING_TIMEOUT_MS` | `120000` | Inactivity watchdog for a missing terminal event (1000–600000 ms). Ongoing input activity or output extends it; continuous microphone PCM does not. |
+
+Use the existing `MUSIC_ASSISTANT_MCP_URL`, `MUSIC_ASSISTANT_MCP_TOKEN` and
+`DIRECT_MCP_TIMEOUT_MS`. An unusable MCP URL or missing/invalid mapping disables
+ducking; check the sanitized `audioDucking` section of `hermes-live print-config`.
+
+```sh
+export AUDIO_DUCKING_ENABLED=true
+export AUDIO_DUCKING_PLAYERS='{"02:00:00:00:00:02":"ma-player-id"}'
+export AUDIO_DUCKING_VOLUME_PERCENT=25
+export AUDIO_DUCKING_IDLE_MS=2000
+export AUDIO_DUCKING_TIMEOUT_MS=120000
+export MUSIC_ASSISTANT_MCP_URL=https://music.example/mcp/v1
+```
+
+Set the MCP token separately if the endpoint requires one. For the Hermes Live
+managed config, double-quote and escape the JSON as a string:
+`AUDIO_DUCKING_PLAYERS="{\"02:00:00:00:00:02\":\"ma-player-id\"}"`.
+Copy the `device-id` from the relay's **Authenticated successfully. Device:**
+log entry (use each device's own value, including letter case). From your
+authorized MCP client's `players_list_players` (FastMCP) or `get_players`
+(built-in endpoint) result, copy the exact `player_id` of the physical
+speaker. Do not select a group player or use the display name. Grant the
+gateway permission to read players and set the target player's volume.
+
+**Apply and disable manually**
+
+1. Build the gateway from this fork. On a separate copy of the Xiaozhi relay,
+   check and then apply [`xiaozhi-audio-ducking.patch`](../xiaozhi-audio-ducking.patch)
+   from the relay root: `git apply --check /path/to/xiaozhi-audio-ducking.patch`,
+   then `git apply /path/to/xiaozhi-audio-ducking.patch`. The baseline is Parrot
+   `1.0.0` at `9bed4821491a6c526a2445c27e7889d4eb848ec4`, **with Sunny's prior
+   Hermes Live v6 integration** in `app.js`, `providers/config.js` and
+   `providers/hermes-live.js`. The patch expects Git blob prefixes `77ea245`
+   for `app.js` and `eaa747f` for `providers/hermes-live.js` (compare with
+   `git hash-object <file>`). The patch does not add that integration.
+2. Verify on a separate gateway/relay first; then restart your services manually
+   when ready. Make sure a reverse proxy passes the optional
+   [relay lifecycle headers](client-protocol.md#optional-relay-voice-lifecycle).
+   Avoid separate gateway instances managing the same speaker concurrently.
+3. To disable, stop the gateway gracefully and set `AUDIO_DUCKING_ENABLED=false`
+   for its next start. The patched relay can stay in place, or reverse the patch
+   with `git apply -R` once the feature is disabled. Neither action changes the
+   Direct MCP Music switches.
+
+**Check on Xiaozhi Desktop and ESP32**
+
+Connect each client through the patched Xiaozhi relay. A Desktop profile
+connected directly to Hermes Live does not send the relay extension. Identify
+the authorized `device-id`. With music at 60%, trigger wake word (or the
+client's listen control if it cannot report one). Verify that
+only the matching speaker drops towards 15%. Ask two questions without an
+extended pause, interrupt a long response, then verify the level returns only
+after the last audible response. Repeat with no music, during a stop or mute,
+and with the device disconnected while ducked. With Direct Music enabled, ask
+for 40% during the conversation (expect roughly 10% while ducked, then 40%).
+Also change the slider directly in Music Assistant and verify Sunny does not
+restore the old level. In an isolated test, deny MCP access and confirm voice
+still works.
+
+With `HERMES_LIVE_LOG_LEVEL=debug` in the gateway process, inspect `Audio ducking`
+entries for activation source, player, volumes, drain, follow-up, and skips.
+`sinceActivationMs` estimates relay receipt to MCP command acknowledgment;
+it includes reported pre-connect delay, but not measured network transit to the
+gateway. `commandMs` measures the MCP write round trip. Measure when the
+Bluetooth speaker actually changes loudness separately.
+
+**Limits.** The relay reports handing off its last Opus frame, not the physical
+end of playback. The gateway adds a 500 ms client margin and the configured
+follow-up window. A longer pause in continuous listening can end the current
+duck; a later speech event can acquire it again. Without a wire wake signal,
+initial `listen.start` is the earliest fallback. Reset, pause and mute commands
+are not used for ducking. A restore is skipped if the player is off, muted,
+unavailable, or no longer reports the last applied level. Music Assistant does
+not provide an atomic compare-and-set or a separate ducking gain over MCP:
+device reporting may lag and an external write can race a restore. The gateway
+attempts restoration before closing MCP on graceful shutdown and does not
+blindly retry an unacknowledged write. The snapshot is in memory; after a crash,
+or if the player cannot be read safely on release, inspect the level in Music
+Assistant and restore it manually if needed.
+
 #### Silent confirmation for music commands
 
 Set `DIRECT_MCP_MUSIC_SILENT_SUCCESS=true`, restart the gateway and open a
