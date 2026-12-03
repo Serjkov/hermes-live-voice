@@ -6,7 +6,7 @@ import type { PlayerVolumePort, VoiceVolumePolicy } from "../../../application/l
 import type { AppConfig, MusicAssistantConnectionConfig } from "../../../config.js";
 import { DirectMcpClient, waitForMcpOperation } from "./direct-mcp.client.js";
 import {
-  label, normalizeMusicName, playbackTools, readMusicItem, readMusicPlayer, record, rows, searchTools,
+  label, normalizeMusicName, playbackTools, readMusicItem, readMusicPlayers, record, rows, searchTools,
   supportsMusicCall, unpackMusicResult, type MusicItem, type MusicPlayer,
 } from "./music-assistant-contract.js";
 
@@ -110,8 +110,14 @@ export class MusicAssistantAdapter implements PlayerVolumePort {
     return this.serialize(operation.signal, async () => {
       await operation.loadTools();
       const players = await this.getPlayers(operation, true);
-      await run(players.find((player) => player.id === playerId), (level, beforeSend) =>
-        this.setPlayerVolume(operation, playerId, { level }, beforeSend));
+      const player = players.find((player) => player.id === playerId);
+      if (!player) return run(undefined, async () => {
+        throw new MusicError("player_not_found", "Music player information is unavailable.");
+      });
+      const write = getVolumeCall(operation.isBuiltin, player, { level: 0 });
+      const canSetVolume = supportsMusicCall(operation.tools.get(write.tool), write.args);
+      await run({ ...player, canSetVolume }, (level, beforeSend) =>
+        this.setPlayerVolume(operation, player, { level }, beforeSend));
     });
   }
 
@@ -199,7 +205,7 @@ export class MusicAssistantAdapter implements PlayerVolumePort {
     const result = await operation.call(operation.isBuiltin ? "get_players" : "players_list_players", {});
     const source = operation.isBuiltin ? record(result)?.players : result;
     if (!Array.isArray(source)) throw new MusicError("unavailable", "Music player information is unavailable.", true);
-    const players = rows(source).flatMap((row) => readMusicPlayer(row, operation.isBuiltin));
+    const players = readMusicPlayers(source, operation.isBuiltin);
     this.playerCache = { players, expiresAt: performance.now() + PLAYER_CACHE_MS, isBuiltin: operation.isBuiltin };
     return players;
   }
@@ -354,7 +360,7 @@ export class MusicAssistantAdapter implements PlayerVolumePort {
     const { action } = args;
     if (action === "mute" || action === "unmute") {
       const command = { muted: action === "mute" };
-      await this.setPlayerVolume(operation, player.id, command);
+      await this.setPlayerVolume(operation, player, command);
       return command;
     }
     const step = Math.min(100, Math.abs(args.level ?? DEFAULT_VOLUME_STEP));
@@ -364,18 +370,16 @@ export class MusicAssistantAdapter implements PlayerVolumePort {
     const level = Math.min(100, Math.max(0, Math.round(target)));
     if (operation.volumePolicy) {
       await operation.volumePolicy.setUserLevel(player.id, level, (effective, beforeSend) =>
-        this.setPlayerVolume(operation, player.id, { level: effective }, beforeSend));
-    } else await this.setPlayerVolume(operation, player.id, { level });
+        this.setPlayerVolume(operation, player, { level: effective }, beforeSend));
+    } else await this.setPlayerVolume(operation, player, { level });
     return { volume: level };
   }
 
   private async setPlayerVolume(
-    operation: MusicOperation, playerId: string, command: { level: number } | { muted: boolean }, beforeSend?: () => void,
+    operation: MusicOperation, player: MusicPlayer, command: VolumeCommand, beforeSend?: () => void,
   ): Promise<void> {
-    const tool = operation.isBuiltin ? "set_volume" : "muted" in command ? "volume_volume_mute" : "volume_volume_set";
-    await operation.time("commandMs", () => operation.call(tool, {
-      [operation.isBuiltin ? "player" : "player_id"]: playerId, ...command,
-    }, true, beforeSend));
+    const { tool, args } = getVolumeCall(operation.isBuiltin, player, command);
+    await operation.time("commandMs", () => operation.call(tool, args, true, beforeSend));
   }
 
   private async status(operation: MusicOperation, player: MusicPlayer): Promise<JsonRecord> {
@@ -393,6 +397,15 @@ export class MusicAssistantAdapter implements PlayerVolumePort {
       return status;
     }
   }
+}
+
+type VolumeCommand = { level: number } | { muted: boolean };
+
+function getVolumeCall(isBuiltin: boolean, player: MusicPlayer, command: VolumeCommand): { tool: string; args: JsonRecord } {
+  if (isBuiltin) return { tool: "set_volume", args: { player: player.id, ...command } };
+  if ("muted" in command) return { tool: "volume_volume_mute", args: { player_id: player.id, ...command } };
+  const tool = player.isGroup ? "volume_group_volume_set" : "volume_volume_set";
+  return { tool, args: { player_id: player.id, ...command } };
 }
 
 type SearchRequest = { type: SearchType | "default" | "wave" | "favorites" | "genre"; title: string };

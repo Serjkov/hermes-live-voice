@@ -282,8 +282,10 @@ managed config, double-quote and escape the JSON as a string:
 Copy the `device-id` from the relay's **Authenticated successfully. Device:**
 log entry (use each device's own value, including letter case). From your
 authorized MCP client's `players_list_players` (FastMCP) or `get_players`
-(built-in endpoint) result, copy the exact `player_id` of the physical
-speaker. Do not select a group player or use the display name. Grant the
+(built-in endpoint) result, copy the exact `player_id` of the individual
+speaker. With FastMCP this can be a Music Assistant Universal Player that wraps
+one speaker's output protocols. Do not select a group, a sync leader or member,
+or use the display name. Grant the
 gateway permission to read players and set the target player's volume.
 
 **Apply and disable manually**
@@ -323,6 +325,8 @@ still works.
 
 With `HERMES_LIVE_LOG_LEVEL=debug` in the gateway process, inspect `Audio ducking`
 entries for activation source, player, volumes, drain, follow-up, and skips.
+Skip entries include a reason and the normalized player state, level, mute,
+power and group flags when the player was found.
 `sinceActivationMs` estimates relay receipt to MCP command acknowledgment;
 it includes reported pre-connect delay, but not measured network transit to the
 gateway. `commandMs` measures the MCP write round trip. Measure when the
@@ -341,6 +345,11 @@ attempts restoration before closing MCP on graceful shutdown and does not
 blindly retry an unacknowledged write. The snapshot is in memory; after a crash,
 or if the player cannot be read safely on release, inspect the level in Music
 Assistant and restore it manually if needed.
+
+Automatic ducking skips groups and ambiguous volume readings. A group's reported
+level alone cannot reveal changes to individual members or guarantee restoration
+of their original levels. Explicit `music_volume` level commands can still control
+a group recognized through FastMCP when it exposes `volume_group_volume_set`.
 
 #### Silent confirmation for music commands
 

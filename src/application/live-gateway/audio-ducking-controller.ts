@@ -110,7 +110,9 @@ export class AudioDuckingController implements VoiceVolumePolicy {
     return this.music.withPlayerVolume(playerId, async (player, setLevel) => {
       if (!isCurrent()) return;
       if (!player) {
-        this.logger.debug("Audio ducking skipped", { playerId, reason: "player_unavailable" });
+        this.logger.debug(isDucking ? "Audio ducking skipped" : "Audio ducking restore skipped", {
+          playerId, reason: "player_unavailable",
+        });
         return;
       }
       const previous = hold.volume;
@@ -132,12 +134,13 @@ export class AudioDuckingController implements VoiceVolumePolicy {
     hold: PlayerHold, player: PlayerVolumeSnapshot, setLevel: SetPlayerLevel, isCurrent: () => boolean, activatedAt?: number,
   ): Promise<void> {
     const user = player.volume;
-    if (player.state !== "playing" || !isSafeToChange(player) || user === undefined || !Number.isInteger(user) || user <= 0 || user > 100) {
-      this.logger.debug("Audio ducking skipped", { playerId: player.id, reason: "player_not_playing_or_volume_unsafe" });
+    const unsafeReason = getUnsafePlayerReason(player);
+    const reason = unsafeReason ?? (player.state === "playing" ? getLevelSkipReason(user) : "player_not_playing");
+    if (reason || user === undefined) {
+      this.logger.debug("Audio ducking skipped", { ...describePlayerVolume(player), reason });
       return;
     }
     const applied = this.reduce(user);
-    if (applied >= user) return;
     const started = performance.now();
     await setLevel(applied, () => {
       assertCurrent(isCurrent);
@@ -162,7 +165,7 @@ export class AudioDuckingController implements VoiceVolumePolicy {
   private matchVolume(hold: PlayerHold, player: PlayerVolumeSnapshot): VolumeHold | undefined {
     const volume = hold.volume;
     if (!volume) return undefined;
-    if (!volume.isRestoreUnconfirmed && isSafeToChange(player)) {
+    if (!volume.isRestoreUnconfirmed && !getUnsafePlayerReason(player)) {
       if (player.volume === volume.applied) {
         volume.previous = undefined;
         return volume;
@@ -174,7 +177,8 @@ export class AudioDuckingController implements VoiceVolumePolicy {
     }
     hold.volume = undefined;
     this.logger.debug("Audio ducking restore skipped", {
-      playerId: player.id,
+      ...describePlayerVolume(player),
+      expectedVolume: volume.applied,
       reason: getRestoreSkipReason(player, volume),
     });
     return undefined;
@@ -185,16 +189,39 @@ export class AudioDuckingController implements VoiceVolumePolicy {
   }
 }
 
-function isSafeToChange(player: PlayerVolumeSnapshot): boolean {
-  return player.state !== undefined && player.state !== "synced"
-    && player.powered !== false && player.muted !== true && player.isGroup !== true;
+function getUnsafePlayerReason(player: PlayerVolumeSnapshot): string | undefined {
+  if (player.isGroup) return "group_restore_unsafe";
+  if (player.isGroupMember || player.state === "synced") return "player_grouped";
+  if (player.isVolumeScopeUnknown) return "volume_scope_unknown";
+  if (player.state === undefined) return "playback_state_unknown";
+  if (player.powered === false) return "player_powered_off";
+  if (player.muted === true) return "player_muted";
+  if (player.canSetVolume === false) return "volume_tool_unavailable";
+}
+
+function describePlayerVolume(player: PlayerVolumeSnapshot) {
+  return {
+    playerId: player.id,
+    state: player.state ?? null,
+    volume: player.volume ?? null,
+    powered: player.powered ?? null,
+    muted: player.muted ?? null,
+    isGroup: player.isGroup ?? null,
+    isGroupMember: player.isGroupMember ?? null,
+  };
+}
+
+function getLevelSkipReason(volume: number | undefined): string | undefined {
+  if (volume === undefined) return "volume_unavailable";
+  if (!Number.isInteger(volume) || volume < 0 || volume > 100) return "volume_invalid";
+  if (volume === 0) return "volume_zero";
 }
 
 function getRestoreSkipReason(player: PlayerVolumeSnapshot, volume: VolumeHold): string {
   if (volume.isRestoreUnconfirmed) {
     return player.volume === volume.user ? "restore_already_applied" : "restore_unconfirmed";
   }
-  return isSafeToChange(player) ? "volume_changed" : "player_state_unsafe";
+  return getUnsafePlayerReason(player) ?? (player.volume === undefined ? "volume_unavailable" : "volume_changed");
 }
 
 function assertCurrent(isCurrent: () => boolean): void {

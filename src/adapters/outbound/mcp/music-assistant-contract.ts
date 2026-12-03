@@ -1,4 +1,5 @@
 import type { CallToolResult, Tool } from "@modelcontextprotocol/sdk/types.js";
+import type { PlayerVolumeSnapshot } from "../../../application/live-gateway/ports/player-volume.port.js";
 
 type JsonRecord = Record<string, unknown>;
 export const MAX_MUSIC_LABEL_CHARS = 100;
@@ -67,14 +68,8 @@ export function readMusicItem(item: JsonRecord): MusicItem[] {
   }];
 }
 
-export interface MusicPlayer {
-  id: string;
+export interface MusicPlayer extends PlayerVolumeSnapshot {
   name: string;
-  state?: string;
-  volume?: number;
-  muted?: boolean;
-  powered?: boolean;
-  isGroup?: boolean;
   track?: string;
   artist?: string;
   album?: string;
@@ -82,28 +77,57 @@ export interface MusicPlayer {
 }
 
 const playbackStates = new Set(["idle", "playing", "paused", "buffering", "synced"]);
+// Music Assistant generates Universal Player IDs as "up" + eight hex digits.
+// Universal Players wrap one device, but may still lead an active sync group.
+const universalPlayerId = /^up[0-9a-f]{8}$/u;
 
-export function readMusicPlayer(item: JsonRecord, isBuiltin: boolean): MusicPlayer[] {
+export function readMusicPlayers(source: unknown[], isBuiltin: boolean): MusicPlayer[] {
+  const players = rows(source);
+  const groupLeaders = new Set(players.flatMap((item) => [item.synced_to, item.active_group].filter(
+    (id): id is string => typeof id === "string" && id !== item.player_id,
+  )));
+  return players.flatMap((item) => readMusicPlayer(item, isBuiltin, groupLeaders));
+}
+
+function getQueueOwnerId(item: JsonRecord): string | undefined {
+  const ownerId = item.synced_to || item.active_group;
+  return typeof ownerId === "string" && ownerId !== item.player_id ? ownerId : undefined;
+}
+
+function readMusicPlayer(item: JsonRecord, isBuiltin: boolean, groupLeaders: ReadonlySet<string>): MusicPlayer[] {
   const { player_id: id, name, state, available } = item;
   if (typeof id !== "string" || !id || typeof name !== "string" || !label(name) || available === false
       || item.enabled === false || item.needs_setup === true || ["unavailable", "disabled", "needs_setup"].includes(String(state))) {
     return [];
   }
   const nowPlaying = record(item.now_playing);
-  const volume = isBuiltin ? item.volume : item.volume_level;
-  const muted = isBuiltin ? item.muted : item.volume_muted;
-  const queueOwnerId = item.synced_to || item.active_group;
+  const queueOwnerId = getQueueOwnerId(item);
+  const isGroup = item.is_group === true || item.type === "group" || groupLeaders.has(id)
+    || (Array.isArray(item.group_members) && item.group_members.some((member) => typeof member === "string" && member !== id));
+  const ownVolume = isBuiltin ? item.volume : item.volume_level;
+  const groupVolume = item.group_volume;
+  const hasGroupVolume = typeof groupVolume === "number" && Number.isFinite(groupVolume);
+  // FastMCP PlayerBrief reads the raw level; MA exposes the resolved level of
+  // a standalone player (including its linked output) as group_volume too.
+  const isUniversalOutput = !isBuiltin && !isGroup && !queueOwnerId
+    && ownVolume == null && universalPlayerId.test(id);
+  const isVolumeScopeUnknown = !isBuiltin && !isGroup && !queueOwnerId && !isUniversalOutput
+    && hasGroupVolume && groupVolume !== ownVolume;
+  const usesResolvedVolume = !isBuiltin && (isGroup || isUniversalOutput);
+  const volume = usesResolvedVolume ? groupVolume : ownVolume;
+  const ownMuted = isBuiltin ? item.muted : item.volume_muted;
+  const muted = usesResolvedVolume && typeof item.group_volume_muted === "boolean" ? item.group_volume_muted : ownMuted;
   return [{
     id, name,
     state: typeof state === "string" && playbackStates.has(state) ? state : undefined,
     volume: typeof volume === "number" && Number.isFinite(volume) ? volume : undefined,
     muted: typeof muted === "boolean" ? muted : undefined,
     powered: typeof item.powered === "boolean" ? item.powered : undefined,
-    isGroup: item.is_group === true || typeof item.group_volume === "number",
+    isGroup, isGroupMember: queueOwnerId !== undefined, isVolumeScopeUnknown,
     track: label(isBuiltin ? nowPlaying?.name : item.current_item),
     artist: label(Array.isArray(nowPlaying?.artists) ? nowPlaying.artists.join(", ") : undefined),
     album: label(nowPlaying?.album),
-    queueOwnerId: typeof queueOwnerId === "string" ? queueOwnerId : undefined,
+    queueOwnerId,
   }];
 }
 

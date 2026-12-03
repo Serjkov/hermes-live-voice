@@ -5,6 +5,9 @@ export interface PlayerVolumeSnapshot {
   muted?: boolean;
   powered?: boolean;
   isGroup?: boolean;
+  isGroupMember?: boolean;
+  isVolumeScopeUnknown?: boolean;
+  canSetVolume?: boolean;
 }
 
 export interface PlayerVolumePort {

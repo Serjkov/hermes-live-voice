@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fix automatic ducking on Music Assistant Universal Players via FastMCP, report exact skip reasons, and use FastMCP group volume for explicit volume commands to recognized groups.
 - Add opt-in Music Assistant ducking for Sunny via the Xiaozhi relay patch. Keep the assigned speaker quiet across follow-up questions and reconcile voice volume commands with the temporary level.
 - Add opt-in silent success for direct music actions. Skip spoken preambles and keep status, errors, Hermes handoffs, and explicitly requested confirmations audible.
 - Add opt-in Gemini Live tools for direct Music Assistant playback, volume and status over Streamable HTTP MCP. Keep Hermes delegation available for safe fallback, without replaying a command whose outcome is unknown.

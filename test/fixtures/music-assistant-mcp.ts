@@ -34,6 +34,7 @@ const fastTools = {
   queue_transfer_queue: schema({ source_queue_id: text, target_queue_id: text }),
   queue_get_active_queue: schema({ ...player, include_items: integer, items_from_current: boolean, ...queue }, []),
   volume_volume_set: schema({ ...player, level: integer }),
+  volume_group_volume_set: schema({ ...player, level: integer }),
   volume_volume_mute: schema({ ...player, muted: boolean }),
   unrelated_tool: schema({}),
 };
@@ -166,9 +167,13 @@ export async function startMusicMcpFixture(options: { builtin?: boolean; token?:
       }
       case "set_volume":
       case "volume_volume_set":
+      case "volume_group_volume_set":
       case "volume_volume_mute": {
         const target = lookupPlayer(args);
-        if (target && args.level !== undefined) target.volume_level = args.level;
+        if (target && args.level !== undefined) {
+          if (typeof target.group_volume === "number") target.group_volume = args.level;
+          if (name !== "volume_group_volume_set" && target.volume_level != null) target.volume_level = args.level;
+        }
         if (target && args.muted !== undefined) target.volume_muted = args.muted;
         return undefined;
       }

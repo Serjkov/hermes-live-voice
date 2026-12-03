@@ -70,14 +70,15 @@ afterEach(async () => {
 });
 
 describe("live gateway WebSocket", () => {
-  it.each([false, true])("negotiates ducking only when enabled and accepts a wake before provider readiness (enabled: %s)", async (enabled) => {
+  it.each([false, true])("negotiates Universal Player ducking only when enabled and accepts a wake before provider readiness (enabled: %s)", async (enabled) => {
     const music = await startMusicMcpFixture();
     try {
       const speaker = music.catalog.players[0]!;
-      Object.assign(speaker, { state: "playing", volume_level: 60 });
+      const playerId = "up1234abcd";
+      Object.assign(speaker, { player_id: playerId, state: "playing", volume_level: null, group_volume: 60 });
       const config = testConfig();
       config.realtime.provider = "gemini";
-      if (enabled) config.audioDucking = duckingConfig(music.url);
+      if (enabled) config.audioDucking = { ...duckingConfig(music.url), players: { room_a: playerId } };
       const provider = new RecordingLiveAdapter({ autoOpen: false });
       const hermes = new HermesHarness();
       const server = await startTestServer({ config, hermes, provider });
@@ -87,7 +88,7 @@ describe("live gateway WebSocket", () => {
       sendDuckingActivation(socket);
 
       await vi.waitFor(() => expect(provider.connections).toHaveLength(1));
-      if (enabled) await vi.waitFor(() => expect(speaker.volume_level).toBe(15));
+      if (enabled) await vi.waitFor(() => expect(speaker.group_volume).toBe(15));
       else expect(music.methods).toEqual([]);
       expect(messages.observed.some(({ type }) => type === "session.ready")).toBe(false);
       expect(provider.latest.params.availableTools?.filter((name) => name.startsWith("music_"))).toEqual([]);
@@ -100,7 +101,7 @@ describe("live gateway WebSocket", () => {
       const complete = await messages.wait("response.completed");
       send(socket, { type: "voice.lifecycle", interaction: 1, event: { kind: "output_drained", generation: 1 } });
       expect(complete.playbackGeneration).toBe(response.playbackGeneration);
-      if (enabled) await vi.waitFor(() => expect(speaker.volume_level).toBe(60));
+      if (enabled) await vi.waitFor(() => expect(speaker.group_volume).toBe(60));
       else expect(music.methods).toEqual([]);
       expect(hermes.startCalls).toEqual([]);
       expect(hermes.chatCalls).toEqual([]);

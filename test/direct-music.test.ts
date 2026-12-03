@@ -1,7 +1,8 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { MusicAssistantAdapter } from "../src/adapters/outbound/mcp/music-assistant.adapter.js";
 import { buildGeminiLiveConnectConfig } from "../src/adapters/outbound/realtime/gemini-live.adapter.js";
 import { DIRECT_MUSIC_TOOLS } from "../src/application/live-gateway/ports/direct-music.port.js";
+import { AudioDuckingController } from "../src/application/live-gateway/audio-ducking-controller.js";
 import { loadConfig } from "../src/config.js";
 import { startMusicMcpFixture } from "./fixtures/music-assistant-mcp.js";
 
@@ -23,6 +24,18 @@ async function setup(options: Parameters<typeof startMusicMcpFixture>[0] & {
   const voice = adapter.createSession();
   const signal = new AbortController().signal;
   return { fixture, adapter, signal, call: (tool: typeof DIRECT_MUSIC_TOOLS[number], args = {}) => voice.execute(tool, args, signal) };
+}
+
+function startDucking(adapter: MusicAssistantAdapter, url: string, playerId: string) {
+  const logger = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+  const controller = new AudioDuckingController({
+    music: { url, timeoutMs: 2_000 },
+    players: { test_device: playerId }, volumePercent: 25, idleMs: 2_000, timeoutMs: 120_000,
+  }, adapter, logger);
+  cleanup.push(() => controller.close());
+  const session = controller.createSession("test-voice");
+  session.accept({ type: "voice.lifecycle", interaction: 1, event: { kind: "activated", deviceId: "test_device", source: "detect" } });
+  return { controller, session, logger };
 }
 
 describe("Direct music configuration", () => {
@@ -121,6 +134,81 @@ describe("Music Assistant over Streamable HTTP", () => {
     expect(JSON.stringify(status)).not.toMatch(/speaker_a|XXXX|:\/\/|current_index/);
     expect(fixture.calls.at(-1)).toMatchObject({ args: { include_items: 1, items_from_current: true } });
     expect((await call("music_status", { list_players: true })).response).toMatchObject({ count: 2, players: [{ player: "Гостиная" }, { player: "Кухня" }] });
+  });
+
+  it.each([undefined, 35])("ducks a Universal Player and preserves an external volume change (%s)", async (externalVolume) => {
+    const playerId = "up1234abcd";
+    const { call, fixture, adapter, signal } = await setup({ defaultPlayer: playerId });
+    const speaker = fixture.catalog.players[0];
+    Object.assign(speaker, {
+      player_id: playerId, state: "playing", volume_level: null, group_volume: 60,
+      volume_muted: null, group_volume_muted: false, powered: true,
+    });
+    const { controller, session, logger } = startDucking(adapter, fixture.url, playerId);
+    await vi.waitFor(() => expect(logger.debug).toHaveBeenCalledWith(
+      "Audio ducking volume command acknowledged", expect.objectContaining({ playerId, duckedVolume: 15 }),
+    ));
+    expect(speaker).toMatchObject({ volume_level: null, group_volume: 15 });
+    const voice = adapter.createSession(controller);
+    expect((await voice.execute("music_volume", { action: "down", level: 20 }, signal)).response).toMatchObject({ ok: true, volume: 40 });
+    expect(speaker.group_volume).toBe(10);
+    if (externalVolume !== undefined) speaker.group_volume = externalVolume;
+    await session.close();
+    expect((await call("music_status")).response).toMatchObject({ volume: externalVolume ?? 40, muted: false });
+    expect(fixture.calls.filter(({ name }) => name.startsWith("volume_"))).toEqual(
+      (externalVolume === undefined ? [15, 10, 40] : [15, 10]).map((level) =>
+        ({ name: "volume_volume_set", args: { player_id: playerId, level } })),
+    );
+    if (externalVolume !== undefined) expect(logger.debug).toHaveBeenCalledWith(
+      "Audio ducking restore skipped", expect.objectContaining({ reason: "volume_changed", volume: externalVolume, expectedVolume: 10 }),
+    );
+  });
+
+  it("uses the official group command for an explicit voice request but never ducks a sync group", async () => {
+    const playerId = "up1234abcd";
+    const { call, fixture, adapter } = await setup({ defaultPlayer: playerId });
+    Object.assign(fixture.catalog.players[0], {
+      player_id: playerId, state: "playing", volume_level: null, group_volume: 60, group_volume_muted: false,
+    });
+    Object.assign(fixture.catalog.players[1], { state: "synced", synced_to: playerId });
+    const { session, logger } = startDucking(adapter, fixture.url, playerId);
+    await vi.waitFor(() => expect(logger.debug).toHaveBeenCalledWith(
+      "Audio ducking skipped", expect.objectContaining({ playerId, reason: "group_restore_unsafe", volume: 60, isGroup: true }),
+    ));
+    await session.close();
+    expect(fixture.calls.filter(({ name }) => name.startsWith("volume_"))).toEqual([]);
+    expect((await call("music_volume", { action: "up", level: 5 })).response).toMatchObject({ ok: true, volume: 65 });
+    expect(fixture.calls.at(-1)).toEqual({ name: "volume_group_volume_set", args: { player_id: playerId, level: 65 } });
+  });
+
+  it("diagnoses missing write permission before attempting automatic volume changes", async () => {
+    const { fixture, adapter } = await setup();
+    Object.assign(fixture.catalog.players[0], { state: "playing", group_volume: 45 });
+    fixture.toolSchemas.delete("volume_volume_set");
+    const { session, logger } = startDucking(adapter, fixture.url, "speaker_a");
+    await vi.waitFor(() => expect(logger.debug).toHaveBeenCalledWith(
+      "Audio ducking skipped", expect.objectContaining({ reason: "volume_tool_unavailable", volume: 45, isGroup: false }),
+    ));
+    await session.close();
+    expect(fixture.calls.map(({ name }) => name)).toEqual(["players_list_players"]);
+  });
+
+  it("does not restore an individual level after its Universal Player becomes a sync leader", async () => {
+    const playerId = "up1234abcd";
+    const { fixture, adapter } = await setup();
+    Object.assign(fixture.catalog.players[0], {
+      player_id: playerId, state: "playing", volume_level: null, group_volume: 60,
+    });
+    const { session, logger } = startDucking(adapter, fixture.url, playerId);
+    await vi.waitFor(() => expect(fixture.catalog.players[0].group_volume).toBe(15));
+    Object.assign(fixture.catalog.players[1], { state: "synced", synced_to: playerId });
+    await session.close();
+    expect(logger.debug).toHaveBeenCalledWith(
+      "Audio ducking restore skipped", expect.objectContaining({ reason: "group_restore_unsafe", volume: 15 }),
+    );
+    expect(fixture.calls.filter(({ name }) => name.startsWith("volume_"))).toEqual([
+      { name: "volume_volume_set", args: { player_id: playerId, level: 15 } },
+    ]);
   });
 
   it("uses the Yandex playlist identifier only after resolving it and maps the stable queue controls", async () => {
