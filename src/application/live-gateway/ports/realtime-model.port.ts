@@ -83,6 +83,7 @@ export type LiveModelEvent =
   | { type: "tool_call_cancelled"; callIds: string[] }
   | { type: "conversation_input_started" }
   | { type: "conversation_input_stopped" }
+  | { type: "ducking_speech_activity"; activity: "ACTIVITY_START" | "ACTIVITY_END"; audioOffsetMs?: number }
   | { type: "input_speech_started"; provider: "openai" | "local"; itemId?: string; audioStartMs?: number }
   | { type: "input_speech_stopped"; provider: "openai" | "local"; itemId?: string; audioEndMs?: number };
 
@@ -122,6 +123,7 @@ export interface LiveModelConnectParams {
   captureAudioTranscripts?: boolean;
   conversationalDelegation?: boolean;
   streamingConversation?: boolean;
+  observeDuckingSpeech?: boolean;
   silentMusicSuccess?: boolean;
   setupTimeoutMs?: number;
   systemInstruction: string;

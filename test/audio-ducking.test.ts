@@ -353,10 +353,10 @@ describe("audio ducking", () => {
     const generation = session.beginResponse();
     session.observeOutput(300);
     session.completeResponse();
-    session.observeFinalInputTranscript();
+    session.observeInputTranscript(true);
     session.accept(drain(generation));
     await vi.advanceTimersByTimeAsync(playbackAndIdleMs - 1);
-    session.observeFinalInputTranscript();
+    session.observeInputTranscript(true);
     expect(players.writes).toEqual([["a", 15]]);
     await vi.advanceTimersByTimeAsync(1);
     expect(players.writes).toEqual([["a", 15], ["a", 60]]);
@@ -399,6 +399,122 @@ describe("audio ducking", () => {
     await vi.advanceTimersByTimeAsync(playbackAndIdleMs);
     expect(players.writes).toEqual([["a", 15], ["a", 60]]);
     session.beginResponse();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(players.writes).toEqual([["a", 15], ["a", 60], ["a", 15]]);
+    await session.close();
+  });
+
+  it("cancels imminent restoration on Gemini speech and holds through request processing and relay drain", async () => {
+    const session = controller.createSession("follow-up-vad");
+    session.accept(activate());
+    await vi.advanceTimersByTimeAsync(0);
+    const first = session.beginResponse();
+    session.completeResponse();
+    session.accept(drain(first));
+    await vi.advanceTimersByTimeAsync(playbackAndIdleMs - 1);
+    session.observeSpeechActivity("ACTIVITY_START", 4_000);
+    await vi.advanceTimersByTimeAsync(playbackAndIdleMs * 2);
+    expect(logger.debug).toHaveBeenCalledWith("Audio ducking cancelled pending restore",
+      expect.objectContaining({ reason: "gemini_vad", remainingMs: 1 }));
+    expect(players.writes).toEqual([["a", 15]]);
+    session.observeSpeechActivity("ACTIVITY_END", 9_000);
+    await vi.advanceTimersByTimeAsync(playbackAndIdleMs * 2);
+    expect(players.writes).toEqual([["a", 15]]);
+    const next = session.beginResponse();
+    session.completeResponse();
+    session.accept(drain(first));
+    await vi.advanceTimersByTimeAsync(playbackAndIdleMs);
+    expect(players.writes).toEqual([["a", 15]]);
+    session.accept(drain(next));
+    await vi.advanceTimersByTimeAsync(playbackAndIdleMs);
+    expect(players.writes).toEqual([["a", 15], ["a", 60]]);
+  });
+
+  it("reacquires after idle and ignores duplicate and out-of-order speech boundaries", async () => {
+    const session = controller.createSession("late-vad");
+    session.accept(activate());
+    await vi.advanceTimersByTimeAsync(0);
+    const first = session.beginResponse();
+    session.completeResponse();
+    session.accept(drain(first));
+    await vi.advanceTimersByTimeAsync(playbackAndIdleMs + 50);
+    session.observeSpeechActivity("ACTIVITY_END", 2_500); // Start for this utterance was missing.
+    session.observeSpeechActivity("ACTIVITY_START", 2_000);
+    expect(players.writes).toEqual([["a", 15], ["a", 60]]);
+    session.observeSpeechActivity("ACTIVITY_START", 3_000);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(players.writes).toEqual([["a", 15], ["a", 60], ["a", 15]]);
+    expect(logger.debug).toHaveBeenCalledWith("Audio ducking speech activity",
+      expect.objectContaining({ source: "gemini_vad", audioOffsetMs: 3_000, sinceIdleReleaseMs: 50 }));
+
+    const next = session.beginResponse();
+    session.observeSpeechActivity("ACTIVITY_START", 3_000);
+    session.observeSpeechActivity("ACTIVITY_START");
+    session.observeSpeechActivity("ACTIVITY_END", 2_900);
+    expect(session.completeResponse()).toBe(next);
+    session.accept(drain(next));
+    await vi.advanceTimersByTimeAsync(playbackAndIdleMs * 2);
+    expect(players.writes).toEqual([["a", 15], ["a", 60], ["a", 15]]);
+    session.observeSpeechActivity("ACTIVITY_END", 6_000);
+    session.observeSpeechActivity("ACTIVITY_END", 6_000);
+    await vi.advanceTimersByTimeAsync(playbackAndIdleMs);
+    expect(players.writes).toEqual([["a", 15], ["a", 60], ["a", 15], ["a", 60]]);
+  });
+
+  it("does not restore for cancellation of an earlier response during barge-in processing", async () => {
+    const session = controller.createSession("vad-barge-in");
+    session.accept(activate());
+    await vi.advanceTimersByTimeAsync(0);
+    session.beginResponse();
+    session.observeSpeechActivity("ACTIVITY_START", 1_000);
+    session.observeSpeechActivity("ACTIVITY_END", 1_500);
+    session.cancelResponse();
+    expect(session.completeResponse()).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(playbackAndIdleMs * 2);
+    expect(players.writes).toEqual([["a", 15]]);
+    const next = session.beginResponse();
+    session.completeResponse();
+    session.accept(drain(next));
+    await vi.advanceTimersByTimeAsync(playbackAndIdleMs);
+    expect(players.writes).toEqual([["a", 15], ["a", 60]]);
+  });
+
+  it("falls back to transcripts without a VAD start and to the watchdog without a VAD end", async () => {
+    const session = controller.createSession("vad-fallback");
+    session.accept(activate());
+    await vi.advanceTimersByTimeAsync(0);
+    const first = session.beginResponse();
+    session.completeResponse();
+    session.accept(drain(first));
+    await vi.advanceTimersByTimeAsync(playbackAndIdleMs);
+    session.observeInputTranscript(false);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(logger.debug).toHaveBeenCalledWith("Audio ducking acquired",
+      expect.objectContaining({ reason: "transcript" }));
+    session.observeSpeechActivity("ACTIVITY_START");
+    const next = session.beginResponse();
+    session.completeResponse();
+    session.accept(drain(next));
+    await vi.advanceTimersByTimeAsync(settings.timeoutMs - 1);
+    expect(players.writes).toEqual([["a", 15], ["a", 60], ["a", 15]]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(players.writes).toEqual([["a", 15], ["a", 60], ["a", 15], ["a", 60]]);
+  });
+
+  it("ignores delayed VAD after microphone stop and accepts offsets from a reopened stream", async () => {
+    const session = controller.createSession("vad-stream-reopen");
+    session.accept(activate());
+    await vi.advanceTimersByTimeAsync(0);
+    session.observeSpeechActivity("ACTIVITY_START", 9_000);
+    session.observeInputEnd();
+    const previous = session.beginResponse();
+    session.completeResponse();
+    session.accept(drain(previous));
+    session.observeSpeechActivity("ACTIVITY_START", 9_500);
+    await vi.advanceTimersByTimeAsync(playbackAndIdleMs);
+    expect(players.writes).toEqual([["a", 15], ["a", 60]]);
+    session.observeInputAudio();
+    session.observeSpeechActivity("ACTIVITY_START", 200);
     await vi.advanceTimersByTimeAsync(0);
     expect(players.writes).toEqual([["a", 15], ["a", 60], ["a", 15]]);
     await session.close();

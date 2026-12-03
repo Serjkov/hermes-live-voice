@@ -373,6 +373,32 @@ describe("Gemini Live adapter helpers", () => {
     ]);
   });
 
+  it.each([false, true])("forwards Gemini activity to opted-in ducking without changing existing events (streaming: %s)", (streaming) => {
+    const start = { voiceActivity: { type: "ACTIVITY_START", audioOffset: "3.016s" } };
+    const end = { voiceActivity: { type: "ACTIVITY_END", audioOffset: "4.125s" } };
+    const expectedStart = streaming ? [{ type: "conversation_input_started" }] : [];
+    const expectedEnd = streaming ? [{ type: "conversation_input_stopped" }] : [];
+    expect(normalizeGeminiLiveMessage(start, false, true, streaming)).toEqual(expectedStart);
+    expect(normalizeGeminiLiveMessage(end, false, true, streaming)).toEqual(expectedEnd);
+    expect(normalizeGeminiLiveMessage(start, false, true, streaming, true)).toEqual([
+      { type: "ducking_speech_activity", activity: "ACTIVITY_START", audioOffsetMs: 3_016 }, ...expectedStart,
+    ]);
+    expect(normalizeGeminiLiveMessage(end, false, true, streaming, true)).toEqual([
+      { type: "ducking_speech_activity", activity: "ACTIVITY_END", audioOffsetMs: 4_125 }, ...expectedEnd,
+    ]);
+  });
+
+  it("accepts normalized activity and ignores invalid or absent offsets", () => {
+    expect(normalizeGeminiLiveMessage(
+      { voice_activity: { voice_activity_type: "ACTIVITY_START", audio_offset: "0s" } }, false, false, false, true,
+    )).toEqual([{ type: "ducking_speech_activity", activity: "ACTIVITY_START", audioOffsetMs: 0 }]);
+    for (const audioOffset of [undefined, "-1s", "unexpected input"]) {
+      expect(normalizeGeminiLiveMessage(
+        { voiceActivity: { voiceActivityType: "ACTIVITY_END", audioOffset } }, false, false, false, true,
+      )).toEqual([{ type: "ducking_speech_activity", activity: "ACTIVITY_END" }]);
+    }
+  });
+
   it("emits one response start per Gemini turn before assistant output", () => {
     const events: any[] = [];
     const forward = createGeminiLiveEventForwarder((event) => events.push(event));

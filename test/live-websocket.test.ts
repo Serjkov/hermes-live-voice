@@ -198,6 +198,8 @@ describe("live gateway WebSocket", () => {
       sendDuckingActivation(socket);
       await vi.waitFor(() => expect(speaker.volume_level).toBe(15));
 
+      provider.emit({ type: "ducking_speech_activity", activity: "ACTIVITY_START", audioOffsetMs: 200 });
+      provider.emit({ type: "ducking_speech_activity", activity: "ACTIVITY_END", audioOffsetMs: 800 });
       const taskId = await submitVoiceTask(provider, "Inspect this fixture in the background", "automatic");
       await waitUntil(() => hermes.startCalls.length === 1);
       const pcm = Buffer.alloc(2_880).toString("base64");
@@ -248,6 +250,8 @@ describe("live gateway WebSocket", () => {
       await messages.wait("session.ready");
       sendDuckingActivation(socket);
       await vi.waitFor(() => expect(speaker.volume_level).toBe(15));
+      provider.emit({ type: "ducking_speech_activity", activity: "ACTIVITY_START" });
+      provider.emit({ type: "ducking_speech_activity", activity: "ACTIVITY_END" });
       expect(await callVoiceTool(provider, "silent_pause", "music_control", { action: "pause" })).toMatchObject({ ok: true });
       provider.emit({ type: "response", status: "completed" });
       const { playbackGeneration } = await messages.wait("response.completed");
@@ -256,6 +260,57 @@ describe("live gateway WebSocket", () => {
       await vi.waitFor(() => expect(speaker.volume_level).toBe(60));
       expect(messages.observed.some(({ type }) => type === "audio.output")).toBe(false);
       expect(provider.latest.closeCalls).toBe(0);
+    } finally {
+      await music.close();
+    }
+  });
+
+  it("reacquires from Gemini SDK VAD in final mode before any transcript without emitting a public speech event", async () => {
+    const music = await startMusicMcpFixture();
+    try {
+      const speaker = music.catalog.players[0]!;
+      Object.assign(speaker, { state: "playing", volume_level: 60 });
+      const config = testConfig();
+      config.realtime.provider = "gemini";
+      config.audioDucking = duckingConfig(music.url);
+      config.gemini.apiKey = "fixture";
+      const logger = fakeLogger();
+      const hermes = new HermesHarness();
+      const provider = new GeminiLiveAdapter(config.gemini, undefined, config.sunny, logger);
+      let params!: LiveConnectParameters;
+      vi.spyOn(provider as any, "createClient").mockReturnValue({ live: { connect: async (connection: LiveConnectParameters) => {
+        params = connection;
+        connection.callbacks.onopen?.();
+        return { close: () => params.callbacks.onclose?.({} as CloseEvent) };
+      } } });
+      const server = await startTestServer({ config, hermes, provider, logger });
+      const { socket, messages } = await connectClient(server.url, { voiceLifecycle: true });
+      send(socket, { type: "session.start", protocolVersion: 6 });
+      await messages.wait("session.ready");
+      sendDuckingActivation(socket);
+      await vi.waitFor(() => expect(speaker.volume_level).toBe(15));
+      const completeAndDrain = async () => {
+        const observed = messages.observed.filter(({ type }) => type === "response.completed").length;
+        params.callbacks.onmessage({ serverContent: { turnComplete: true } } as LiveServerMessage);
+        await vi.waitFor(() => expect(messages.observed.filter(({ type }) => type === "response.completed")).toHaveLength(observed + 1));
+        const completion = messages.observed.filter(({ type }) => type === "response.completed").at(-1)!;
+        expect(completion.playbackGeneration).toEqual(expect.any(Number));
+        send(socket, { type: "voice.lifecycle", interaction: 1, event: { kind: "output_drained", generation: completion.playbackGeneration } });
+      };
+      await completeAndDrain();
+      await vi.waitFor(() => expect(speaker.volume_level).toBe(60));
+
+      params.callbacks.onmessage({ voiceActivity: { type: "ACTIVITY_START", audioOffset: "1.25s" } } as unknown as LiveServerMessage);
+      await vi.waitFor(() => expect(speaker.volume_level).toBe(15));
+      expect(logger.debug).toHaveBeenCalledWith("Audio ducking speech activity",
+        expect.objectContaining({ source: "gemini_vad", activity: "ACTIVITY_START", audioOffsetMs: 1_250 }));
+      expect(messages.observed.some(({ type }) => type === "input.speech_started" || type === "transcript.delta")).toBe(false);
+      params.callbacks.onmessage({ voiceActivity: { type: "ACTIVITY_END", audioOffset: "2s" } } as unknown as LiveServerMessage);
+      await delay(700);
+      expect(speaker.volume_level).toBe(15);
+      await completeAndDrain();
+      await vi.waitFor(() => expect(speaker.volume_level).toBe(60));
+      expect(hermes.startCalls).toEqual([]);
     } finally {
       await music.close();
     }

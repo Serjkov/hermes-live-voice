@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Use Gemini Live speech boundaries for Sunny ducking in both final and streaming delivery, keeping music low through speech, request processing, and the matching relay drain.
 - Keep Sunny ducking safe across delayed Music Assistant volume feedback, reacquire for spoken task results, and match restoration to the Xiaozhi relay drain without changing client listening modes.
 - Fix automatic ducking on Music Assistant Universal Players via FastMCP, report exact skip reasons, and use FastMCP group volume for explicit volume commands to recognized groups.
 - Add opt-in Music Assistant ducking for Sunny via the Xiaozhi relay patch. Keep the assigned speaker quiet across follow-up questions and reconcile voice volume commands with the temporary level.

@@ -338,15 +338,24 @@ power and group flags when the player was found. Correlate `awaiting relay
 drain`, `finished sending audio`, and the playback generation with the relay's
 `Hermes relay drained generation` log. `restore command acknowledged` means MCP
 returned successfully; a later read can report `restore feedback settled`.
-`sinceActivationMs` estimates relay receipt to MCP command acknowledgment;
-it includes reported pre-connect delay, but not measured network transit to the
-gateway. `commandMs` measures the MCP write round trip. Measure when the
-Bluetooth speaker actually changes loudness separately.
+`speech activity` identifies Gemini VAD `ACTIVITY_START` / `ACTIVITY_END` and
+logs `audioOffsetMs` when supplied (relative to the provider audio stream, not
+wall-clock latency). `cancelled pending restore` reports the reason and time
+left on the follow-up timer. `sinceActivationMs` measures from the triggering
+event as seen by the gateway to the MCP acknowledgment, including reported
+pre-connect delay for relay wake signals. It excludes acoustic detection and
+unmeasured network transit. `commandMs` measures the MCP write round trip.
+Measure when the Bluetooth speaker actually changes loudness separately.
 
 **Limits.** The relay reports handing off its last Opus frame, not the physical
 end of playback. The gateway adds a 500 ms client margin and the configured
 follow-up window. A longer pause in continuous listening can end the current
-duck; a later speech event can acquire it again. Without a wire wake signal,
+duck; Gemini VAD can acquire it again before a transcript is available. The idle
+timer cannot restore during detected speech. `ACTIVITY_END` does not replace
+the response or drain boundary. Transcripts still help when no VAD start
+arrives; if a start arrives without an end, the watchdog bounds how long the
+volume can stay low. A speech signal received after a restore write was sent
+cannot recall that write. Without a wire wake signal,
 initial `listen.start` is the earliest fallback. Reset, pause and mute commands
 are not used for ducking. A restore is skipped if the player is off, muted,
 unavailable, or no longer reports the last applied level. Music Assistant does
@@ -392,9 +401,11 @@ client disconnect closes the voice session; Hermes background tasks survive.
   comparison and realtime to test hands-free barge-in. Compare the same silent
   interval with music off and on, using the input activity and relay drain logs.
   External music can trigger Gemini VAD and need not be cancelled by device
-  AEC. Adjust `AUDIO_DUCKING_IDLE_MS` for the desired follow-up volume window;
-  leave `AUDIO_DUCKING_TIMEOUT_MS` as protection against lost events. Neither is
-  a setting for how long the client shows `Listening`.
+  AEC. Start with `AUDIO_DUCKING_IDLE_MS=2000` and compare the logs for follow-ups
+  near the boundary. Shorten it if music stays low unnecessarily between turns;
+  lengthen it if the player briefly comes back up during natural pauses before
+  a follow-up is detected. Leave `AUDIO_DUCKING_TIMEOUT_MS` as protection against
+  lost events. Neither is a setting for how long the client shows `Listening`.
 
 #### Silent confirmation for music commands
 

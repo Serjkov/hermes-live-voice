@@ -317,6 +317,7 @@ export class LiveGatewaySession {
         ...(this.voiceHistory ? { captureAudioTranscripts: true } : {}),
         ...(this.isAgentTurnEnabled ? { conversationalDelegation: true } : {}),
         ...(this.isAgentStreaming() ? { streamingConversation: true } : {}),
+        ...(this.audioDucking ? { observeDuckingSpeech: true } : {}),
         ...(this.deps.directMusic && this.deps.config.directMusic?.silentSuccess ? { silentMusicSuccess: true } : {}),
         systemInstruction: buildSystemInstruction(
           this.notificationToken,
@@ -648,7 +649,10 @@ export class LiveGatewaySession {
         }
         await this.forwardRealtimeClientInput(
           "audio",
-          () => this.liveSession!.sendRealtimeAudio({ data: message.data, mimeType: message.mimeType }),
+          () => {
+            this.audioDucking?.observeInputAudio();
+            return this.liveSession!.sendRealtimeAudio({ data: message.data, mimeType: message.mimeType });
+          },
         );
         return;
       case "audio.end":
@@ -661,7 +665,7 @@ export class LiveGatewaySession {
         return;
       case "text.input":
         validateText(message.text, this.deps.config.server.maxTextChars, "Text input");
-        this.audioDucking?.observeInput(true);
+        this.audioDucking?.observeInput(true, "text");
         if (!this.cancelAgentTurn() && this.isAgentStreaming()) this.cancelStreamingPlayback(false);
         if (this.hasBackgroundSpeech()) {
           this.deferBackgroundSpeech();
@@ -1010,6 +1014,7 @@ export class LiveGatewaySession {
   }
 
   private restartStreamingSession(replayRecentAudio: boolean): void {
+    this.audioDucking?.resetSpeechOffset();
     this.isStreamingSessionRestarting = true;
     const epoch = ++this.streamingSessionEpoch;
     this.cancelPendingMusicTools();
@@ -1035,6 +1040,7 @@ export class LiveGatewaySession {
 
   private startProviderRecovery(interrupted: boolean): void {
     if (this.closing) return;
+    this.audioDucking?.observeInputEnd();
     this.isProviderRecovering = true;
     this.isAwaitingResumedInput = false;
     this.didReportRecoveryInputLoss = false;
@@ -1905,8 +1911,7 @@ export class LiveGatewaySession {
       }
       this.voiceHistory?.accept(event);
       if ((event.speaker ?? "assistant") === "user") {
-        if (event.final === true) this.audioDucking?.observeFinalInputTranscript();
-        else this.audioDucking?.observeInput();
+        this.audioDucking?.observeInputTranscript(event.final === true);
         if (speech?.isAcknowledged && !this.hasStreamingVoiceActivity && !this.userSpeaking) {
           this.cancelAgentTurn(true);
         }
@@ -1943,8 +1948,11 @@ export class LiveGatewaySession {
       this.handleProviderToolCallCancellation(event.callIds);
       return;
     }
+    if (event.type === "ducking_speech_activity") {
+      this.audioDucking?.observeSpeechActivity(event.activity, event.audioOffsetMs);
+      return;
+    }
     if (event.type === "conversation_input_started") {
-      this.audioDucking?.observeInput(true);
       if (this.isAgentStreaming()) this.hasStreamingVoiceActivity = true;
       this.voiceHistory?.accept(event);
       this.userSpeaking = true;
@@ -1955,7 +1963,6 @@ export class LiveGatewaySession {
       return;
     }
     if (event.type === "conversation_input_stopped") {
-      this.audioDucking?.observeSpeechEnd();
       if (speech?.isAcknowledged && this.userSpeaking) this.cancelAgentTurn(true);
       if (this.isAgentStreaming()) this.hasStreamingVoiceActivity = true;
       this.voiceHistory?.accept(event);
@@ -1965,7 +1972,7 @@ export class LiveGatewaySession {
       return;
     }
     if (event.type === "input_speech_started") {
-      this.audioDucking?.observeInput(true);
+      this.audioDucking?.observeInput(true, event.provider);
       this.cancelAgentTurn();
       this.userSpeaking = true;
       const itemId = publicProviderIdentifier(event.itemId);
@@ -1979,7 +1986,7 @@ export class LiveGatewaySession {
       return;
     }
     if (event.type === "input_speech_stopped") {
-      this.audioDucking?.observeSpeechEnd();
+      this.audioDucking?.observeSpeechEnd(event.provider);
       this.userSpeaking = false;
       // The OpenAI adapter schedules the normal conversational response after
       // this event. Keep completion speech gated during the protocol gap before

@@ -80,7 +80,7 @@ export class GeminiLiveAdapter implements LiveModelAdapter {
     ai: GoogleGenAI, params: LiveModelConnectParams, extraInstruction: string, connection: GeminiConnectionCallbacks,
   ) {
     const forwardMessage = createGeminiLiveEventForwarder(
-      connection.onEvent, params.captureAudioTranscripts, true, params.streamingConversation,
+      connection.onEvent, params.captureAudioTranscripts, true, params.streamingConversation, params.observeDuckingSpeech,
     );
     const closeConfirmation = createCloseConfirmation();
     const musicDelivery = getMusicSuccessDelivery(this.config, params.silentMusicSuccess);
@@ -191,11 +191,12 @@ function buildGeminiSystemInstruction(gateway: string, custom: string): string {
 
 export function createGeminiLiveEventForwarder(
   onEvent: (event: LiveModelEvent) => void, captureAudioTranscripts = false, observeInputActivity = false,
-  streamingConversation = false,
+  streamingConversation = false, observeDuckingSpeech = false,
 ) {
   let responseActive = false;
   return (message: unknown): void => {
-    for (const event of normalizeGeminiLiveMessage(message, captureAudioTranscripts, observeInputActivity, streamingConversation)) {
+    const events = normalizeGeminiLiveMessage(message, captureAudioTranscripts, observeInputActivity, streamingConversation, observeDuckingSpeech);
+    for (const event of events) {
       const startsAssistantResponse = event.type === "audio" ||
         (event.type === "text" && (event.speaker ?? "assistant") === "assistant");
       if (startsAssistantResponse && !responseActive) {
@@ -558,7 +559,7 @@ export function buildGeminiToolResponse(
 
 export function normalizeGeminiLiveMessage(
   message: unknown, captureAudioTranscripts = false, observeInputActivity = false,
-  streamingConversation = false,
+  streamingConversation = false, observeDuckingSpeech = false,
 ): LiveModelEvent[] {
   const events: LiveModelEvent[] = [];
   const root = unwrapMessage(message);
@@ -566,9 +567,14 @@ export function normalizeGeminiLiveMessage(
   const voiceActivity = root?.voiceActivity ?? root?.voice_activity;
   // The Developer API passes through `type` in SDK 2.28.0; Vertex's
   // converter and normalized SDK objects can expose `voiceActivityType`.
-  const activity = voiceActivity?.voiceActivityType ?? voiceActivity?.voice_activity_type
-    ?? (streamingConversation ? voiceActivity?.type : undefined);
-  if (observeInputActivity && activity === VoiceActivityType.ACTIVITY_START) {
+  const normalizedActivity = voiceActivity?.voiceActivityType ?? voiceActivity?.voice_activity_type;
+  const activity = normalizedActivity ?? voiceActivity?.type;
+  if (observeDuckingSpeech && (activity === VoiceActivityType.ACTIVITY_START || activity === VoiceActivityType.ACTIVITY_END)) {
+    const audioOffsetMs = parseVoiceActivityOffset(voiceActivity.audioOffset ?? voiceActivity.audio_offset);
+    events.push({ type: "ducking_speech_activity", activity, ...(audioOffsetMs === undefined ? {} : { audioOffsetMs }) });
+  }
+  // Keep the existing conversation/barge-in consumers scoped as before.
+  if (observeInputActivity && (streamingConversation ? activity : normalizedActivity) === VoiceActivityType.ACTIVITY_START) {
     events.push({ type: "conversation_input_started" });
   }
   const cancelledToolCallIds = extractToolCallCancellationIds(root);
@@ -655,6 +661,12 @@ export function normalizeGeminiLiveMessage(
     events.push({ type: "response", status: "completed" });
   }
   return events;
+}
+
+function parseVoiceActivityOffset(offset: unknown): number | undefined {
+  // Protobuf durations use seconds with up to nine fractional digits.
+  if (typeof offset !== "string" || !/^\d{1,12}(?:\.\d{1,9})?s$/u.test(offset)) return undefined;
+  return Number(offset.slice(0, -1)) * 1_000;
 }
 
 function extractTranscription(serverContent: any, camelCaseKey: string, snakeCaseKey: string): any {
