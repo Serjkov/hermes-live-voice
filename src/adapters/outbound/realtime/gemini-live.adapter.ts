@@ -280,7 +280,8 @@ export class GeminiLiveSession implements LiveModelSession {
 
   async sendAudioStreamEnd(): Promise<boolean> {
     await this.session.sendRealtimeInput({ audioStreamEnd: true });
-    return true;
+    // Automatic VAD can receive an empty stream. This signal is not a response request.
+    return false;
   }
 
   async cancelResponse(): Promise<boolean> {
@@ -395,9 +396,7 @@ class GeminiStreamingSession implements LiveModelSession {
 
   async sendAudioStreamEnd(): Promise<boolean> {
     const session = await this.pendingSession;
-    if (session === this.activeSession && !this.isClosed) await session.sendAudioStreamEnd();
-    // With automatic VAD this signals a paused audio stream. Silence may not
-    // produce any response, so do not hold the gateway's playback gate open.
+    if (session === this.activeSession && !this.isClosed) return session.sendAudioStreamEnd();
     return false;
   }
 

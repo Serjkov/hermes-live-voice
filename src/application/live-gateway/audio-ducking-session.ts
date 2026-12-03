@@ -16,6 +16,7 @@ export class AudioDuckingSession {
   private generation = 0;
   private response?: { generation: number; acceptsDrain: boolean };
   private isSilentCompletionSuppressed = false;
+  private hasTurnInput = false;
   private completedGeneration?: number;
   private outputUntil = 0;
   private watchdogAt = 0;
@@ -37,8 +38,9 @@ export class AudioDuckingSession {
       this.playerId = Object.hasOwn(this.settings.players, event.deviceId) ? this.settings.players[event.deviceId] : undefined;
       this.interaction = interaction;
       this.isInteractionOpen = true;
+      this.hasTurnInput = false;
       this.trace("activated", { source: event.source, playerId: this.playerId, interaction, relayDelayMs: event.relayDelayMs });
-      this.acquire(event.relayDelayMs);
+      this.acquire("activation", event.relayDelayMs);
       this.interrupt();
       return;
     }
@@ -50,25 +52,54 @@ export class AudioDuckingSession {
       this.completedGeneration = undefined;
       this.trace("finished sending audio", { interaction, generation: event.generation });
       this.waitForFollowUp("output_drained");
+    } else {
+      this.trace("ignored drain", { interaction, generation: event.generation, expectedGeneration: this.completedGeneration });
+    }
+  }
+
+  observeFinalInputTranscript(): void {
+    // A final transcript can arrive after the corresponding response boundary.
+    // It may help before a response, but cannot supersede a drain or extend the idle window.
+    if (this.response || this.completedGeneration !== undefined || this.idle) return;
+    if (this.isHolding) {
+      this.hasTurnInput = true;
+      this.touch();
     }
   }
 
   observeInput(isSpeechStart = false): void {
     this.acquire();
+    this.hasTurnInput = true;
+    if (isSpeechStart && this.isHolding) this.trace("input started", { interaction: this.interaction });
     if (isSpeechStart || this.idle || this.completedGeneration !== undefined) this.interrupt();
     else this.touch();
   }
 
+  observeSpeechEnd(): void {
+    if (this.isHolding) this.trace("input speech ended", { interaction: this.interaction });
+  }
+
+  observeInputEnd(): void {
+    if (!this.isHolding) return;
+    this.trace("input stream ended", { hasTurnInput: this.hasTurnInput });
+    if (!this.hasTurnInput && !this.response && this.completedGeneration === undefined && !this.idle) {
+      this.waitForFollowUp("input_ended_without_activity");
+    }
+  }
+
   beginResponse(): number {
+    this.acquire("response");
     this.cancelIdle("new_response");
     this.completedGeneration = undefined;
     this.touch();
     this.isSilentCompletionSuppressed = false;
     this.response = { generation: ++this.generation, acceptsDrain: true };
+    if (this.isHolding) this.trace("response started", { generation: this.generation });
     return this.generation;
   }
 
   observeOutput(durationMs: number): void {
+    if (!this.isSilentCompletionSuppressed) this.acquire("audio_output");
     if (!this.isHolding) return;
     this.outputUntil = Math.max(Date.now(), this.outputUntil) + durationMs;
     this.touch();
@@ -77,16 +108,28 @@ export class AudioDuckingSession {
   completeResponse(): number | undefined {
     if (!this.response) {
       if (this.isSilentCompletionSuppressed) return undefined;
+      if (!this.isHolding) return undefined;
       this.beginResponse(); // Silent tool success and other turns without media.
     }
     const response = this.response!;
     this.response = undefined;
-    if (response.acceptsDrain) this.completedGeneration = response.generation;
+    this.hasTurnInput = false;
+    if (response.acceptsDrain) {
+      this.completedGeneration = response.generation;
+      if (this.isHolding) this.trace("awaiting relay drain", { generation: response.generation });
+    }
     return response.acceptsDrain ? response.generation : undefined;
   }
 
   observeToolCall(): void {
     this.isSilentCompletionSuppressed = false;
+    this.touch();
+  }
+
+  prepareNotification(): void {
+    this.acquire("task_notification");
+    this.cancelIdle("task_notification");
+    this.completedGeneration = undefined;
     this.touch();
   }
 
@@ -98,15 +141,16 @@ export class AudioDuckingSession {
     this.touch();
   }
 
-  cancelResponse(): void {
+  cancelResponse(shouldWaitForFollowUp = true): void {
     this.interrupt();
     this.response = undefined;
     this.isSilentCompletionSuppressed = true;
+    if (shouldWaitForFollowUp && this.isHolding) this.waitForFollowUp("response_cancelled");
   }
 
   failResponse(): void {
     const outputUntil = this.outputUntil;
-    this.cancelResponse();
+    this.cancelResponse(false);
     if (this.isHolding) this.waitForFollowUp("response_failed", outputUntil);
   }
 
@@ -116,10 +160,11 @@ export class AudioDuckingSession {
     return this.lastRelease;
   }
 
-  private acquire(relayDelayMs = 0): void {
+  private acquire(reason = "input", relayDelayMs = 0): void {
     if (!this.isInteractionOpen || !this.playerId || this.isHolding) return;
     this.isHolding = true;
     this.controller.acquire(this.playerId, this.owner, Date.now() - relayDelayMs);
+    this.trace("acquired", { reason, playerId: this.playerId, interaction: this.interaction });
   }
 
   private touch(): void {
@@ -136,7 +181,7 @@ export class AudioDuckingSession {
       this.watchdog.unref?.();
     } else {
       this.logger.warn("Audio ducking watchdog expired", { sessionId: this.sessionId, playerId: this.playerId });
-      this.isInteractionOpen = false;
+      // Releasing volume is independent of the still-connected conversation and its task notices.
       this.release("watchdog");
     }
   }
@@ -168,6 +213,7 @@ export class AudioDuckingSession {
     this.watchdog = undefined;
     this.outputUntil = 0;
     this.completedGeneration = undefined;
+    this.hasTurnInput = false;
     if (!this.isHolding || !this.playerId) return;
     this.isHolding = false;
     this.lastRelease = this.controller.release(this.playerId, this.owner);

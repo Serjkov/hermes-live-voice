@@ -181,6 +181,86 @@ describe("live gateway WebSocket", () => {
     }
   });
 
+  it("restores during background work and ducks again until the spoken result is drained", async () => {
+    const music = await startMusicMcpFixture();
+    try {
+      const speaker = music.catalog.players[0]!;
+      Object.assign(speaker, { state: "playing", volume_level: 60 });
+      const config = testConfig();
+      config.realtime.provider = "gemini";
+      config.audioDucking = duckingConfig(music.url);
+      const provider = new RecordingLiveAdapter();
+      const hermes = new HermesHarness();
+      const server = await startTestServer({ config, hermes, provider });
+      const { socket, messages } = await connectClient(server.url, { voiceLifecycle: true });
+      send(socket, { type: "session.start", protocolVersion: 6 });
+      await messages.wait("session.ready");
+      sendDuckingActivation(socket);
+      await vi.waitFor(() => expect(speaker.volume_level).toBe(15));
+
+      const taskId = await submitVoiceTask(provider, "Inspect this fixture in the background", "automatic");
+      await waitUntil(() => hermes.startCalls.length === 1);
+      const pcm = Buffer.alloc(2_880).toString("base64");
+      const speak = async (responseId: string) => {
+        provider.emit({ type: "response", status: "started", responseId });
+        provider.emit({ type: "audio", audio: { data: pcm, mimeType: "audio/pcm;rate=24000" } });
+        provider.emit({ type: "response", status: "completed", responseId });
+        return messages.wait("response.completed", (entry) => entry.responseId === responseId);
+      };
+      const acknowledge = await speak("accepted");
+      provider.emit({ type: "text", speaker: "user", text: "Inspect this fixture", final: true });
+      send(socket, { type: "voice.lifecycle", interaction: 1, event: { kind: "output_drained", generation: acknowledge.playbackGeneration } });
+      await vi.waitFor(() => expect(speaker.volume_level).toBe(60));
+      expect(provider.latest.notifications.items).toEqual([]);
+
+      hermes.complete(hermes.runIdForInput("Inspect this fixture in the background"), "Fixture result");
+      await messages.wait("task.completed", (entry) => entry.taskId === taskId);
+      await provider.latest.notifications.wait();
+      await vi.waitFor(() => expect(speaker.volume_level).toBe(15));
+      expect((await callVoiceTool(provider, "read_result", "get_background_task", { task_id: taskId, include_output: true })).task)
+        .toMatchObject({ result: { output: "Fixture result" } });
+      const notice = await speak("notice");
+      // Generation completion and an old drain must not restore the player.
+      send(socket, { type: "voice.lifecycle", interaction: 1, event: { kind: "output_drained", generation: acknowledge.playbackGeneration } });
+      await delay(700);
+      expect(speaker.volume_level).toBe(15);
+      send(socket, { type: "voice.lifecycle", interaction: 1, event: { kind: "output_drained", generation: notice.playbackGeneration } });
+      await vi.waitFor(() => expect(speaker.volume_level).toBe(60));
+      expect(provider.latest.closeCalls).toBe(0);
+    } finally {
+      await music.close();
+    }
+  });
+
+  it("drains and releases a silent music response while keeping the voice session available", async () => {
+    const music = await startMusicMcpFixture();
+    try {
+      const speaker = music.catalog.players[0]!;
+      Object.assign(speaker, { state: "playing", volume_level: 60 });
+      const config = testConfig();
+      config.realtime.provider = "gemini";
+      config.audioDucking = duckingConfig(music.url);
+      config.directMusic = { ...config.audioDucking.music, silentSuccess: true, fallbackToHermes: true };
+      const provider = new RecordingLiveAdapter();
+      const server = await startTestServer({ config, hermes: new HermesHarness(), provider });
+      const { socket, messages } = await connectClient(server.url, { voiceLifecycle: true });
+      send(socket, { type: "session.start", protocolVersion: 6 });
+      await messages.wait("session.ready");
+      sendDuckingActivation(socket);
+      await vi.waitFor(() => expect(speaker.volume_level).toBe(15));
+      expect(await callVoiceTool(provider, "silent_pause", "music_control", { action: "pause" })).toMatchObject({ ok: true });
+      provider.emit({ type: "response", status: "completed" });
+      const { playbackGeneration } = await messages.wait("response.completed");
+      expect(playbackGeneration).toBe(1);
+      send(socket, { type: "voice.lifecycle", interaction: 1, event: { kind: "output_drained", generation: playbackGeneration } });
+      await vi.waitFor(() => expect(speaker.volume_level).toBe(60));
+      expect(messages.observed.some(({ type }) => type === "audio.output")).toBe(false);
+      expect(provider.latest.closeCalls).toBe(0);
+    } finally {
+      await music.close();
+    }
+  });
+
   it.each([false, true])("keeps Direct Music scoped to negotiated tools and preserves unrelated audio (silent success: %s)", async (silentSuccess) => {
     const music = await startMusicMcpFixture();
     try {

@@ -69,6 +69,16 @@ describe("Gemini Live adapter helpers", () => {
     });
   });
 
+  it("signals a paused audio stream without promising a response when VAD heard no speech", async () => {
+    const sendRealtimeInput = vi.fn();
+    const connect = vi.fn().mockResolvedValue({ sendRealtimeInput });
+    const adapter = new GeminiLiveAdapter(testGeminiConfig());
+    vi.spyOn(adapter as any, "createClient").mockReturnValue({ live: { connect } });
+    const live = await adapter.connect(testConnectParams());
+    await expect(live.sendAudioStreamEnd()).resolves.toBe(false);
+    expect(sendRealtimeInput).toHaveBeenCalledExactlyOnceWith({ audioStreamEnd: true });
+  });
+
   it.each([
     ["Kore", "feminine grammatical agreement"],
     ["Aoede", "feminine grammatical agreement"],

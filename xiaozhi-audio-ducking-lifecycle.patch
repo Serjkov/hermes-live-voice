@@ -1,0 +1,30 @@
+diff --git a/app.js b/app.js
+index 3b5dc44..6428cd1 100644
+--- a/app.js
++++ b/app.js
+@@ -730,8 +730,11 @@ wssXiaozhi.on('connection', (ws, req) => {
+           const chunkToSend = audioOutputQueue.shift();
+           if (ws.readyState === WebSocket.OPEN) ws.send(chunkToSend);
+         }
+-        if (duckingDrain && audioOutputQueue.length === 0 && encoder.writableLength === 0) {
++        // An empty encoder queue doesn't imply the last frame left the WebSocket send buffer.
++        if (duckingDrain && audioOutputQueue.length === 0 && encoder.writableLength === 0
++            && ws.readyState === WebSocket.OPEN && ws.bufferedAmount === 0) {
+           provider?.sendAudioDrained(duckingDrain);
++          logger.debug(`[${sessionId}] Hermes relay drained generation ${duckingDrain.generation}`);
+           duckingDrain = null;
+         }
+         if (!hadAudio && (modelDone || !isSpeaking) && ttsTextQueue.length === 0 && !duckingDrain) {
+@@ -902,7 +905,11 @@ wssXiaozhi.on('connection', (ws, req) => {
+           }
+       });
+
+-      newProvider.on('ducking_response_started', () => { duckingDrain = null; });
++      newProvider.on('ducking_response_started', () => {
++          duckingDrain = null;
++          // A new response can start while the paced sender is still draining the last one.
++          modelDone = false;
++      });
+
+       newProvider.on('turn_complete', (boundary) => {
+           if (outputTranscriptionBuffer.length > 0 && deviceConfig.output_transcription) {

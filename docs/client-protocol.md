@@ -168,9 +168,9 @@ forward both upgrade headers for the extension to work.
   supplied, is elapsed relay time between receipt and forwarding.
 - The gateway includes `playbackGeneration` on `response.started` and a matching
   `response.completed` when it expects a drain. Echo that generation for the
-  interaction where the response started, after the audio encoder and send
-  queue have drained. A completed audio-less response may carry a generation
-  without a preceding start. An output drain is an estimate input for the
+  interaction where the response started, after the audio encoder, relay audio
+  queue and device WebSocket send buffer have drained. A completed audio-less
+  response may carry a generation without a preceding start. An output drain is an estimate input for the
   gateway; it does not acknowledge physical playback.
 - Send `ended` only for an unambiguous end of the interaction, never for a
   microphone stop, an interruption, or a provider turn boundary. The stock

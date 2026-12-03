@@ -653,6 +653,7 @@ export class LiveGatewaySession {
         return;
       case "audio.end":
         this.userSpeaking = false;
+        if (this.deps.config.realtime.provider === "gemini") this.audioDucking?.observeInputEnd();
         await this.forwardRealtimeClientInput("audio turn", async () => {
           if (await this.liveSession!.sendAudioStreamEnd()) this.providerResponseActive = true;
         });
@@ -670,7 +671,7 @@ export class LiveGatewaySession {
         await this.forwardRealtimeClientInput("text", () => this.liveSession!.sendText(message.text), true, message.id);
         return;
       case "response.cancel":
-        this.audioDucking?.interrupt();
+        this.audioDucking?.cancelResponse();
         if (this.providerResponseActive) this.voiceHistory?.interrupt();
         if (this.cancelAgentTurn()) {
           this.send({ type: "log", level: "info", message: "Hermes conversational cancellation requested" });
@@ -997,7 +998,7 @@ export class LiveGatewaySession {
   }
 
   private clearStreamingPlayback(): void {
-    this.audioDucking?.cancelResponse();
+    this.audioDucking?.cancelResponse(!this.userSpeaking);
     this.voiceHistory?.accept({ type: "response", status: "cancelled", turnComplete: true });
     this.providerResponseActive = false;
     this.providerTurnResponseExpected = false;
@@ -1904,11 +1905,14 @@ export class LiveGatewaySession {
       }
       this.voiceHistory?.accept(event);
       if ((event.speaker ?? "assistant") === "user") {
-        this.audioDucking?.observeInput();
+        if (event.final === true) this.audioDucking?.observeFinalInputTranscript();
+        else this.audioDucking?.observeInput();
         if (speech?.isAcknowledged && !this.hasStreamingVoiceActivity && !this.userSpeaking) {
           this.cancelAgentTurn(true);
         }
-        if (this.hasBackgroundSpeech()) {
+        // A standalone final transcript can arrive after turnComplete. It cannot
+        // establish that a new conversational response is pending.
+        if (this.hasBackgroundSpeech() && (event.final !== true || this.userSpeaking)) {
           this.deferBackgroundSpeech();
           if (this.isAgentStreaming() && this.notificationResponsePending) this.cancelStreamingPlayback(true);
           this.clearNotificationResponsePending("interrupted");
@@ -1951,6 +1955,7 @@ export class LiveGatewaySession {
       return;
     }
     if (event.type === "conversation_input_stopped") {
+      this.audioDucking?.observeSpeechEnd();
       if (speech?.isAcknowledged && this.userSpeaking) this.cancelAgentTurn(true);
       if (this.isAgentStreaming()) this.hasStreamingVoiceActivity = true;
       this.voiceHistory?.accept(event);
@@ -1974,6 +1979,7 @@ export class LiveGatewaySession {
       return;
     }
     if (event.type === "input_speech_stopped") {
+      this.audioDucking?.observeSpeechEnd();
       this.userSpeaking = false;
       // The OpenAI adapter schedules the normal conversational response after
       // this event. Keep completion speech gated during the protocol gap before
@@ -1985,7 +1991,7 @@ export class LiveGatewaySession {
       this.startProviderResponse(event);
       return;
     }
-    if (event.status === "cancelled") this.audioDucking?.cancelResponse();
+    if (event.status === "cancelled") this.audioDucking?.cancelResponse(!this.userSpeaking);
     if (event.status === "failed") this.audioDucking?.failResponse();
 
     if (speech && event.status === "cancelled") {
@@ -2327,6 +2333,7 @@ export class LiveGatewaySession {
     const kind = offerTaskId ? "offer" : notice.read_task_id ? "automatic" : "announcement";
     const speech: NotificationSpeech = { taskIds, offerTaskId, kind, isRetry, hasAudio: false };
     this.notificationSpeech = speech;
+    this.audioDucking?.prepareNotification();
     this.voiceHistory?.suppressNotification();
     const context = `[HERMES_LIVE_TASK_EVENT_V1:${this.notificationToken}] ${JSON.stringify({
       ...notice, ...(offerTaskId ? { offer_task_id: offerTaskId } : {}),
@@ -2629,6 +2636,9 @@ export class LiveGatewaySession {
       this.notificationResponseTimer = undefined;
     }
     if (!speech) return;
+    if ((outcome === "send_failed" || outcome === "timed_out") && !speech.hasAudio && !this.providerResponseActive) {
+      this.audioDucking?.failResponse();
+    }
     const phase = outcome === "completed" && !speech.hasAudio ? "completed_without_audio" : outcome;
     for (const taskId of speech.taskIds) {
       this.traceLifecycle("notification." + phase, { taskId, kind: speech.kind, hasAudio: speech.hasAudio, isRetry: speech.isRetry });

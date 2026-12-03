@@ -298,15 +298,19 @@ gateway permission to read players and set the target player's volume.
    Hermes Live v6 integration** in `app.js`, `providers/config.js` and
    `providers/hermes-live.js`. The patch expects Git blob prefixes `77ea245`
    for `app.js` and `eaa747f` for `providers/hermes-live.js` (compare with
-   `git hash-object <file>`). The patch does not add that integration.
-2. Verify on a separate gateway/relay first; then restart your services manually
+    `git hash-object <file>`). The patch does not add that integration.
+2. With the base ducking patch already applied, check and then apply
+   [`xiaozhi-audio-ducking-lifecycle.patch`](../xiaozhi-audio-ducking-lifecycle.patch)
+   the same way. It waits for the device WebSocket's send buffer and handles a
+   new response starting while the previous queue is still draining.
+3. Verify on a separate gateway/relay first; then restart your services manually
    when ready. Make sure a reverse proxy passes the optional
    [relay lifecycle headers](client-protocol.md#optional-relay-voice-lifecycle).
    Avoid separate gateway instances managing the same speaker concurrently.
-3. To disable, stop the gateway gracefully and set `AUDIO_DUCKING_ENABLED=false`
+4. To disable, stop the gateway gracefully and set `AUDIO_DUCKING_ENABLED=false`
    for its next start. The patched relay can stay in place, or reverse the patch
-   with `git apply -R` once the feature is disabled. Neither action changes the
-   Direct MCP Music switches.
+   files in reverse order with `git apply -R` once the feature is disabled.
+   Neither action changes the Direct MCP Music switches.
 
 **Check on Xiaozhi Desktop and ESP32**
 
@@ -322,11 +326,18 @@ for 40% during the conversation (expect roughly 10% while ducked, then 40%).
 Also change the slider directly in Music Assistant and verify Sunny does not
 restore the old level. In an isolated test, deny MCP access and confirm voice
 still works.
+Run a background task that takes longer than the follow-up window. Check that
+music returns to its regular level after the acknowledgement, ducks again for
+the completion notice or spoken result, and restores after the matching relay
+drain. A silent music command should release without producing an audio frame.
 
 With `HERMES_LIVE_LOG_LEVEL=debug` in the gateway process, inspect `Audio ducking`
 entries for activation source, player, volumes, drain, follow-up, and skips.
 Skip entries include a reason and the normalized player state, level, mute,
-power and group flags when the player was found.
+power and group flags when the player was found. Correlate `awaiting relay
+drain`, `finished sending audio`, and the playback generation with the relay's
+`Hermes relay drained generation` log. `restore command acknowledged` means MCP
+returned successfully; a later read can report `restore feedback settled`.
 `sinceActivationMs` estimates relay receipt to MCP command acknowledgment;
 it includes reported pre-connect delay, but not measured network transit to the
 gateway. `commandMs` measures the MCP write round trip. Measure when the
@@ -341,8 +352,14 @@ are not used for ducking. A restore is skipped if the player is off, muted,
 unavailable, or no longer reports the last applied level. Music Assistant does
 not provide an atomic compare-and-set or a separate ducking gain over MCP:
 device reporting may lag and an external write can race a restore. The gateway
-attempts restoration before closing MCP on graceful shutdown and does not
-blindly retry an unacknowledged write. The snapshot is in memory; after a crash,
+re-reads known stale levels within Music Assistant's two-second command-feedback
+window. It will not compound ducking if the old level still appears afterward.
+An external change to the exact same level as an in-flight command or its
+previous reading cannot be distinguished from delayed reports. Notification
+ducking starts before the handoff to Gemini, but slow MCP or device I/O can
+still make the first audio audible at the previous level. The gateway attempts
+restoration before closing MCP on graceful shutdown and does not blindly retry
+an unacknowledged write. The snapshot is in memory; after a crash,
 or if the player cannot be read safely on release, inspect the level in Music
 Assistant and restore it manually if needed.
 
@@ -350,6 +367,34 @@ Automatic ducking skips groups and ambiguous volume readings. A group's reported
 level alone cannot reveal changes to individual members or guarantee restoration
 of their original levels. Explicit `music_volume` level commands can still control
 a group recognized through FastMCP when it exposes `volume_group_volume_set`.
+
+**Listening modes and duration.** The ducking follow-up window controls the
+speaker level only. It does not stop capture, end the Gemini session, or close
+either WebSocket. A Gemini VAD boundary ends the user's speech turn; its
+`turnComplete` ends model output, and a silent tool turn may have no Xiaozhi TTS
+start/stop messages at all. The relay forwards `listen:stop` as `audio.end`;
+with Gemini's automatic VAD it signals a paused stream that can resume without
+reconnecting. A stop with no speech need not produce a response. An actual
+client disconnect closes the voice session; Hermes background tasks survive.
+
+- [`py-xiaozhi` reference Desktop](https://github.com/huangjunsen0406/py-xiaozhi/blob/efc81f1ca20e5c5fa293f17257995633986d5d8c/src/bootstrap/session.py):
+  realtime can keep the microphone open during TTS with AEC; auto pauses it for
+  playback and resumes after the local queue drains; manual listening stops on
+  explicit release and does not auto-resume. The exact build installed on your
+  Desktop may differ.
+- [Original ESP32 firmware](https://github.com/78/xiaozhi-esp32/blob/71add1874812a780245acdae8581c1593fb6490a/main/application.cc):
+  wake defaults to realtime with AEC and auto otherwise; after `tts:stop`, both
+  can return to `Listening`. Manual stop can return to idle while the channel
+  stays open. Use the board's normal controls to end capture or close the
+  channel. The [WebSocket channel's receive-age check](https://github.com/78/xiaozhi-esp32/blob/71add1874812a780245acdae8581c1593fb6490a/main/protocols/protocol.cc#L119-L128)
+  is a transport check, not a silence-to-idle timer.
+- Use manual mode to measure single-turn behavior; use auto for a half-duplex
+  comparison and realtime to test hands-free barge-in. Compare the same silent
+  interval with music off and on, using the input activity and relay drain logs.
+  External music can trigger Gemini VAD and need not be cancelled by device
+  AEC. Adjust `AUDIO_DUCKING_IDLE_MS` for the desired follow-up volume window;
+  leave `AUDIO_DUCKING_TIMEOUT_MS` as protection against lost events. Neither is
+  a setting for how long the client shows `Listening`.
 
 #### Silent confirmation for music commands
 
