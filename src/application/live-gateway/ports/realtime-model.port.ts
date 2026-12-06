@@ -139,6 +139,7 @@ export interface LiveModelConnectParams {
   enableDeviceResumption?: boolean;
   silentMusicSuccess?: boolean;
   setupTimeoutMs?: number;
+  signal?: AbortSignal;
   systemInstruction: string;
   /** Only tools that can succeed for this negotiated client/session. */
   availableTools?: readonly LiveToolName[];

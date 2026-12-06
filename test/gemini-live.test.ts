@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { LiveServerMessage } from "@google/genai";
+import { LiveServerMessage, type LiveConnectParameters } from "@google/genai";
 import { DIRECT_MUSIC_TOOLS } from "../src/application/live-gateway/ports/direct-music.port.js";
 import {
   buildGeminiClientOptions,
@@ -77,6 +77,43 @@ describe("Gemini Live adapter helpers", () => {
     const live = await adapter.connect(testConnectParams());
     await expect(live.sendAudioStreamEnd()).resolves.toBe(false);
     expect(sendRealtimeInput).toHaveBeenCalledExactlyOnceWith({ audioStreamEnd: true });
+  });
+
+  it("filters VAD once before streaming cancellation and ducking, including after audio.end", async () => {
+    let wire!: LiveConnectParameters;
+    const adapter = new GeminiLiveAdapter(testGeminiConfig());
+    vi.spyOn(adapter as any, "createClient").mockReturnValue({ live: {
+      async connect(params: LiveConnectParameters) { wire = params; return { sendRealtimeInput: vi.fn() }; },
+    } });
+    const onEvent = vi.fn();
+    const live = await adapter.connect({
+      ...testConnectParams(), callbacks: { onEvent }, streamingConversation: true, observeDuckingSpeech: true,
+    });
+    const emit = (type: string, audioOffset?: string) =>
+      wire.callbacks.onmessage({ voiceActivity: { type, audioOffset } } as unknown as LiveServerMessage);
+    emit("ACTIVITY_END", "2s"); // START was lost; END still establishes the watermark.
+    emit("ACTIVITY_START", "1s");
+    emit("ACTIVITY_START", "3s");
+    emit("ACTIVITY_END", "2.5s");
+    emit("ACTIVITY_START", "3s");
+    emit("ACTIVITY_START");
+    emit("ACTIVITY_END", "4s");
+    emit("ACTIVITY_END", "4s");
+    await live.sendAudioStreamEnd();
+    emit("ACTIVITY_START", "5s");
+    emit("ACTIVITY_END", "6s");
+    await live.sendRealtimeAudio({ data: "AAE=", mimeType: "audio/pcm;rate=16000" });
+    emit("ACTIVITY_START", "0.2s");
+    expect(onEvent.mock.calls.flat()).toEqual([
+      { type: "ducking_speech_activity", activity: "ACTIVITY_END", audioOffsetMs: 2_000 },
+      { type: "conversation_input_stopped" },
+      { type: "ducking_speech_activity", activity: "ACTIVITY_START", audioOffsetMs: 3_000 },
+      { type: "conversation_input_started" },
+      { type: "ducking_speech_activity", activity: "ACTIVITY_END", audioOffsetMs: 4_000 },
+      { type: "conversation_input_stopped" },
+      { type: "ducking_speech_activity", activity: "ACTIVITY_START", audioOffsetMs: 200 },
+      { type: "conversation_input_started" },
+    ]);
   });
 
   it.each([

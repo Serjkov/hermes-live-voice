@@ -12,7 +12,7 @@ const tool = { toolCall: { functionCalls: [{ id: "same", name: "list_background_
 afterEach(() => vi.useRealTimers());
 
 function setup(options: {
-  enabled?: boolean; streamingConversation?: boolean; enterprise?: boolean; deviceResumption?: boolean;
+  enabled?: boolean; streamingConversation?: boolean; enterprise?: boolean; deviceResumption?: boolean; silentMusic?: boolean;
 } = {}) {
   vi.useFakeTimers();
   const sockets: Array<ReturnType<typeof createSocket>> = [];
@@ -58,12 +58,15 @@ function setup(options: {
     GOOGLE_GENAI_USE_ENTERPRISE: options.enterprise ? "true" : "false",
     GOOGLE_CLOUD_PROJECT: options.enterprise ? "fixture-project" : undefined,
     GEMINI_API_KEY: "fixture",
+    GEMINI_MODEL: options.silentMusic ? "gemini-3.8-live" : undefined,
   });
   const adapter = new GeminiLiveAdapter(config.gemini);
   vi.spyOn(adapter as any, "createClient").mockReturnValue({ live: { connect } });
   const connectVoice = (overrides: Partial<LiveModelConnectParams> = {}) => adapter.connect({
     sessionId: "fixture", systemInstruction: "fixture", streamingConversation: options.streamingConversation,
-    enableDeviceResumption: options.deviceResumption, callbacks, ...overrides,
+    enableDeviceResumption: options.deviceResumption, callbacks,
+    ...(options.silentMusic ? { silentMusicSuccess: true, availableTools: ["music_control"] } : {}),
+    ...overrides,
   });
   const opening = connectVoice();
   const initial = sockets[0]!;
@@ -73,6 +76,34 @@ function setup(options: {
 }
 
 describe("Gemini Live session resumption", () => {
+  it("does not promise a response on audio.end after VAD without a model turn", async () => {
+    const { opening, initial } = setup({ deviceResumption: true });
+    const session = await opening;
+    await session.sendRealtimeAudio(audio);
+    initial.message({ voiceActivity: { type: "ACTIVITY_START" } });
+    initial.message({ voiceActivity: { type: "ACTIVITY_END" } });
+    expect(await session.sendAudioStreamEnd()).toBe(false);
+    await session.close();
+  });
+
+  it.each([false, true])("exports a checkpoint after the last silent tool without turnComplete (mixed: %s)", async (mixed) => {
+    const { opening, initial, callbacks } = setup({ deviceResumption: true, silentMusic: true });
+    const session = await opening;
+    initial.message({ toolCall: { functionCalls: [
+      { id: "first", name: "music_control", args: { action: "pause", report_result: mixed } },
+      { id: "second", name: "music_control", args: { action: "pause" } },
+    ] } });
+    const [first, second] = callbacks.onEvent.mock.calls.map(([event]) => event.call);
+    expect(await session.sendToolResponse(first, { ok: true })).toBe(mixed ? undefined : "silent");
+    initial.message({ sessionResumptionUpdate: { resumable: true, newHandle: "still-pending" } });
+    expect(session.getResumePoint?.()).toBeUndefined();
+    expect(await session.sendToolResponse(second, { ok: true })).toBe("silent");
+    initial.message({ sessionResumptionUpdate: { resumable: true, newHandle: "after-tool" } });
+    if (mixed) expect(session.getResumePoint?.()).toBeUndefined();
+    else expect(session.getResumePoint?.()).toMatchObject({ handle: "after-tool" });
+    await session.close();
+  });
+
   it.each([false, true])("exports a settled checkpoint and blocks inherited tool IDs (streaming: %s)", async (streamingConversation) => {
     const { opening, initial, sockets, callbacks, connectVoice } = setup({
       enabled: false, deviceResumption: true, streamingConversation,

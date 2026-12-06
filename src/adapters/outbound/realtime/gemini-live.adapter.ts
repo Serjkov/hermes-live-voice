@@ -1,4 +1,7 @@
-import { Behavior, FunctionResponseScheduling, GoogleGenAI, Modality, VoiceActivityType, type LiveServerMessage } from "@google/genai";
+import {
+  Behavior, FunctionResponseScheduling, GoogleGenAI, Modality, VoiceActivityType,
+  type Live, type LiveConnectParameters, type LiveServerMessage,
+} from "@google/genai";
 import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { GEMINI_LIVE_INPUT_SAMPLE_RATE, normalizePcm16Audio } from "../../../domain/audio/pcm.js";
@@ -36,6 +39,7 @@ const VERTEX_GLOBAL_API_BASE_URL = "https://aiplatform.googleapis.com/";
 const VERTEX_MULTI_REGIONAL_LOCATIONS = new Set(["us", "eu"]);
 
 type MusicSuccessDelivery = "spoken" | "instruction" | "scheduled";
+type SpeechActivity = Extract<LiveModelEvent, { type: "ducking_speech_activity" }> & { isNormalized: boolean };
 
 interface ProviderCloseConfirmation {
   readonly promise: Promise<void>;
@@ -74,12 +78,17 @@ export class GeminiLiveAdapter implements LiveModelAdapter {
     const setupFingerprint = params.enableDeviceResumption ? createHash("sha256")
       .update(JSON.stringify([this.config.model, this.config.apiVersion, config])).digest("hex") : undefined;
     const open = (connection: GeminiConnectionCallbacks) => this.openSession(ai, params, config, connection);
-    const openLogicalSession: OpenGeminiSession = (callbacks, isInitial) => {
-      if (this.config.enterprise || (!this.config.sessionResumption && !params.enableDeviceResumption)) return open(callbacks);
+    const openLogicalSession: OpenGeminiSession = (callbacks, isInitial, signal) => {
+      const startupSignal = params.signal && signal ? AbortSignal.any([params.signal, signal]) : params.signal ?? signal;
+      if (this.config.enterprise || (!this.config.sessionResumption && !params.enableDeviceResumption)) {
+        return open({ ...callbacks, signal: startupSignal });
+      }
       const previous = isInitial ? params.resumePoint : undefined;
       const compatible = previous && setupFingerprint === previous.setupFingerprint;
       if (previous && !compatible) callbacks.onInitialResumption?.("configuration_changed");
-      return GeminiRecoveringSession.connect(open, callbacks, params.setupTimeoutMs, setupFingerprint, compatible ? previous : undefined);
+      return GeminiRecoveringSession.connect(
+        open, callbacks, params.setupTimeoutMs, setupFingerprint, compatible ? previous : undefined, startupSignal,
+      );
     };
     if (params.streamingConversation) {
       return GeminiStreamingSession.connect(openLogicalSession, params.callbacks);
@@ -94,8 +103,9 @@ export class GeminiLiveAdapter implements LiveModelAdapter {
     const forwardMessage = createGeminiLiveEventForwarder(
       connection.onEvent, params.captureAudioTranscripts, true, params.streamingConversation, params.observeDuckingSpeech,
     );
+    const speech = new GeminiSpeechBoundaries();
     const closeConfirmation = createCloseConfirmation();
-    const session: any = await (ai as any).live.connect({
+    const session = await connectGeminiTransport(ai.live, {
       model: this.config.model,
       config: connection.resumption ? { ...config, sessionResumption: connection.resumption } : config,
       callbacks: {
@@ -106,16 +116,17 @@ export class GeminiLiveAdapter implements LiveModelAdapter {
         },
         onerror: (event: unknown) => connection.onError?.(event),
         onmessage: (message: LiveServerMessage) => {
-          if (connection.acceptMessage?.(message) === false) return;
+          const activity = speech.accept(readSpeechActivity(unwrapMessage(message)));
+          if (connection.acceptMessage?.(message, activity?.activity) === false) return;
           if (message?.usageMetadata) this.logUsage(params.sessionId, message.usageMetadata, message.serverContent?.turnComplete);
-          forwardMessage(message);
+          forwardMessage(message, activity ?? null);
         },
       },
-    });
+    }, connection.signal);
     const scheduledMusicTools = config.tools?.[0]?.functionDeclarations
       .filter((tool) => isMusicAction(tool.name) && "behavior" in tool && tool.behavior === Behavior.NON_BLOCKING)
       .map((tool) => tool.name) ?? [];
-    return new GeminiLiveSession(session, closeConfirmation, this.closeTimeoutMs, params.conversationalDelegation, scheduledMusicTools);
+    return new GeminiLiveSession(session, closeConfirmation, this.closeTimeoutMs, params.conversationalDelegation, scheduledMusicTools, speech);
   }
 
   private logUsage(sessionId: string, usage: NonNullable<LiveServerMessage["usageMetadata"]>, turnComplete?: boolean): void {
@@ -136,6 +147,58 @@ export class GeminiLiveAdapter implements LiveModelAdapter {
 
   private createClient(): GoogleGenAI {
     return new GoogleGenAI(buildGeminiClientOptions(this.config) as any);
+  }
+}
+
+async function connectGeminiTransport(live: Live, params: LiveConnectParameters, signal?: AbortSignal) {
+  signal?.throwIfAborted();
+  // The pinned Node SDK does not act on LiveConnectConfig.abortSignal. Keep
+  // its factory/authentication, but retain the socket until setup settles.
+  type SocketFactory = ConstructorParameters<typeof Live>[2];
+  const factory = (live as unknown as { webSocketFactory?: SocketFactory }).webSocketFactory;
+  let transport: ReturnType<SocketFactory["create"]> | undefined;
+  const connectable: Live = factory ? Object.create(live, {
+    webSocketFactory: { value: {
+      create(...args: Parameters<SocketFactory["create"]>) {
+        signal?.throwIfAborted();
+        transport = factory.create(...args);
+        return transport;
+      },
+    } satisfies SocketFactory },
+  }) : live;
+
+  let rejectSetup!: (error: unknown) => void;
+  let opening: ReturnType<Live["connect"]> | undefined;
+  let isTransportClosed = false;
+  const stopped = new Promise<never>((_, reject) => { rejectSetup = reject; });
+  const abortSetup = () => rejectSetup(signal?.reason);
+  signal?.addEventListener("abort", abortSetup, { once: true });
+  try {
+    opening = connectable.connect({
+      ...params,
+      callbacks: {
+        ...params.callbacks,
+        onclose: (event) => {
+          isTransportClosed = true;
+          params.callbacks.onclose?.(event);
+          rejectSetup(new Error("Gemini closed before setup completed."));
+        },
+      },
+    });
+    const session = await Promise.race([stopped, opening]);
+    signal?.throwIfAborted();
+    return session;
+  } catch (error) {
+    if (!isTransportClosed) {
+      if (transport) {
+        try { transport.close(); } catch { /* Preserve the original setup failure. */ }
+      } else {
+        void opening?.then((session) => session.close()).catch(() => undefined);
+      }
+    }
+    throw error;
+  } finally {
+    signal?.removeEventListener("abort", abortSetup);
   }
 }
 
@@ -197,8 +260,9 @@ export function createGeminiLiveEventForwarder(
   streamingConversation = false, observeDuckingSpeech = false,
 ) {
   let responseActive = false;
-  return (message: unknown): void => {
-    const events = normalizeGeminiLiveMessage(message, captureAudioTranscripts, observeInputActivity, streamingConversation, observeDuckingSpeech);
+  return (message: unknown, activity?: SpeechActivity | null): void => {
+    const events = normalizeGeminiLiveMessage(message, captureAudioTranscripts, observeInputActivity,
+      streamingConversation, observeDuckingSpeech, activity);
     for (const event of events) {
       const startsAssistantResponse = event.type === "audio" ||
         (event.type === "text" && (event.speaker ?? "assistant") === "assistant");
@@ -210,6 +274,33 @@ export function createGeminiLiveEventForwarder(
       if (event.type === "response" && event.status !== "started") responseActive = false;
     }
   };
+}
+
+class GeminiSpeechBoundaries {
+  private lastOffset?: number;
+  private lastActivity?: SpeechActivity["activity"];
+  private isStreamEnded = false;
+
+  accept(event?: SpeechActivity): SpeechActivity | undefined {
+    if (!event || this.isStreamEnded) return undefined;
+    const offset = event.audioOffsetMs;
+    const hasOrderedOffset = offset !== undefined && this.lastOffset !== undefined;
+    if (hasOrderedOffset && offset <= this.lastOffset!) return undefined;
+    if (offset !== undefined) this.lastOffset = offset;
+    if (event.activity === this.lastActivity && (event.activity === "ACTIVITY_END" || !hasOrderedOffset)) return undefined;
+    this.lastActivity = event.activity;
+    return event;
+  }
+
+  endStream(): void {
+    this.isStreamEnded = true;
+  }
+
+  resumeStream(): void {
+    if (!this.isStreamEnded) return;
+    this.isStreamEnded = false;
+    this.lastActivity = this.lastOffset = undefined;
+  }
 }
 
 function getMusicSuccessDelivery(config: AppConfig["gemini"], silentSuccess = false): MusicSuccessDelivery {
@@ -264,9 +355,11 @@ export class GeminiLiveSession implements LiveModelSession {
     private readonly closeTimeoutMs = DEFAULT_PROVIDER_CLOSE_TIMEOUT_MS,
     private readonly conversationalDelegation = false,
     private readonly scheduledMusicTools: readonly string[] = [],
+    private readonly speech?: GeminiSpeechBoundaries,
   ) {}
 
   async sendRealtimeAudio(audio: LiveModelAudio): Promise<void> {
+    this.speech?.resumeStream();
     await this.session.sendRealtimeInput(buildGeminiRealtimeAudioInput(audio));
   }
 
@@ -283,6 +376,7 @@ export class GeminiLiveSession implements LiveModelSession {
   }
 
   async sendAudioStreamEnd(): Promise<boolean> {
+    this.speech?.endStream();
     await this.session.sendRealtimeInput({ audioStreamEnd: true });
     // Automatic VAD can receive an empty stream. This signal is not a response request.
     return false;
@@ -348,9 +442,10 @@ export class GeminiLiveSession implements LiveModelSession {
 }
 
 type GeminiCallbacks = LiveModelConnectParams["callbacks"];
-type OpenGeminiSession = (callbacks: GeminiCallbacks, isInitial: boolean) => Promise<LiveModelSession>;
+type OpenGeminiSession = (callbacks: GeminiCallbacks, isInitial: boolean, signal?: AbortSignal) => Promise<LiveModelSession>;
 
 class GeminiStreamingSession implements LiveModelSession {
+  private readonly lifetime = new AbortController();
   private epoch = 0;
   private isClosed = false;
   private pendingSession!: Promise<LiveModelSession>;
@@ -425,7 +520,8 @@ class GeminiStreamingSession implements LiveModelSession {
   async close(): Promise<void> {
     this.isClosed = true;
     this.clearRecentAudio();
-    await (await this.pendingSession).close();
+    this.lifetime.abort();
+    await this.pendingSession.then((session) => session.close(), () => undefined);
   }
 
   getResumePoint() {
@@ -449,7 +545,7 @@ class GeminiStreamingSession implements LiveModelSession {
       onRecovered: (resumed) => { if (isCurrent()) this.callbacks.onRecovered?.(resumed); },
       onResumedInput: () => { if (isCurrent()) this.callbacks.onResumedInput?.(); },
       onInitialResumption: (reason) => { if (isCurrent()) this.callbacks.onInitialResumption?.(reason); },
-    }, epoch === 0);
+    }, epoch === 0, this.lifetime.signal);
     if (!isCurrent()) return session;
     this.activeSession = session;
     try {
@@ -569,21 +665,19 @@ export function buildGeminiToolResponse(
 export function normalizeGeminiLiveMessage(
   message: unknown, captureAudioTranscripts = false, observeInputActivity = false,
   streamingConversation = false, observeDuckingSpeech = false,
+  acceptedActivity?: SpeechActivity | null,
 ): LiveModelEvent[] {
   const events: LiveModelEvent[] = [];
   const root = unwrapMessage(message);
   const serverContent = root?.serverContent ?? root?.server_content;
-  const voiceActivity = root?.voiceActivity ?? root?.voice_activity;
-  // The Developer API passes through `type` in SDK 2.28.0; Vertex's
-  // converter and normalized SDK objects can expose `voiceActivityType`.
-  const normalizedActivity = voiceActivity?.voiceActivityType ?? voiceActivity?.voice_activity_type;
-  const activity = normalizedActivity ?? voiceActivity?.type;
-  if (observeDuckingSpeech && (activity === VoiceActivityType.ACTIVITY_START || activity === VoiceActivityType.ACTIVITY_END)) {
-    const audioOffsetMs = parseVoiceActivityOffset(voiceActivity.audioOffset ?? voiceActivity.audio_offset);
-    events.push({ type: "ducking_speech_activity", activity, ...(audioOffsetMs === undefined ? {} : { audioOffsetMs }) });
+  const speech = acceptedActivity === undefined ? readSpeechActivity(root) : acceptedActivity;
+  const activity = speech?.activity;
+  if (observeDuckingSpeech && speech) {
+    const { audioOffsetMs } = speech;
+    events.push({ type: "ducking_speech_activity", activity: speech.activity, ...(audioOffsetMs === undefined ? {} : { audioOffsetMs }) });
   }
   // Keep the existing conversation/barge-in consumers scoped as before.
-  if (observeInputActivity && (streamingConversation ? activity : normalizedActivity) === VoiceActivityType.ACTIVITY_START) {
+  if (observeInputActivity && (streamingConversation || speech?.isNormalized) && activity === VoiceActivityType.ACTIVITY_START) {
     events.push({ type: "conversation_input_started" });
   }
   const cancelledToolCallIds = extractToolCallCancellationIds(root);
@@ -671,6 +765,16 @@ export function normalizeGeminiLiveMessage(
     events.push({ type: "response", status: "completed", ...(isInProgress ? { isInteractionInProgress: true } : {}) });
   }
   return events;
+}
+
+function readSpeechActivity(root: any): SpeechActivity | undefined {
+  const wireActivity = root?.voiceActivity ?? root?.voice_activity;
+  // Developer API 2.28.0 passes through `type`, while Vertex can normalize it.
+  const normalizedActivity = wireActivity?.voiceActivityType ?? wireActivity?.voice_activity_type;
+  const activity = normalizedActivity ?? wireActivity?.type;
+  if (activity !== VoiceActivityType.ACTIVITY_START && activity !== VoiceActivityType.ACTIVITY_END) return undefined;
+  const audioOffsetMs = parseVoiceActivityOffset(wireActivity.audioOffset ?? wireActivity.audio_offset);
+  return { type: "ducking_speech_activity", activity, audioOffsetMs, isNormalized: normalizedActivity !== undefined };
 }
 
 function parseVoiceActivityOffset(offset: unknown): number | undefined {
