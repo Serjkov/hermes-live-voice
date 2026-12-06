@@ -36,7 +36,6 @@ interface Connection {
   resumed: boolean;
   isAwaitingUserInput: boolean;
   isUnchanged: boolean;
-  hasSentAudio: boolean;
   hasUnsettledAudio: boolean;
   hasTentativeAudio: boolean;
   hasUserEvidence: boolean;
@@ -60,7 +59,7 @@ interface Connection {
   goAwayTimer?: ReturnType<typeof setTimeout>;
 }
 
-type ResumePoint = Pick<Connection, "namespace" | "knownCalls"> & { handle: string };
+type ResumePoint = Pick<Connection, "namespace" | "knownCalls" | "isUnchanged"> & { handle: string };
 
 /** Owns transport changes within one Gemini conversation. Explicit streaming
  * cancellation closes this object and constructs a separate conversation. */
@@ -92,7 +91,7 @@ export class GeminiRecoveringSession implements LiveModelSession {
     const logical = new GeminiRecoveringSession(open, callbacks, setupFingerprint, initial);
     try {
       const outcome = initial && await logical.tryResume({
-        handle: initial.handle, namespace: initial.namespace, knownCalls: new Set(initial.knownCalls),
+        handle: initial.handle, namespace: initial.namespace, knownCalls: new Set(initial.knownCalls), isUnchanged: true,
       }, startupSignal, Math.floor(setupTimeoutMs / 2));
       startupSignal?.throwIfAborted();
       if (outcome) callbacks.onInitialResumption?.(outcome);
@@ -109,7 +108,6 @@ export class GeminiRecoveringSession implements LiveModelSession {
   async sendRealtimeAudio(audio: LiveModelAudio): Promise<void | false> {
     const connection = this.current;
     if (!connection?.session) return false;
-    connection.hasSentAudio = true;
     if (!isQuietPcm16(audio)) {
       connection.hasUnsettledAudio = true;
       this.invalidateCheckpoint(connection);
@@ -191,8 +189,9 @@ export class GeminiRecoveringSession implements LiveModelSession {
     if (!this.setupFingerprint || !connection) return undefined;
     const checkpoint = this.getSafeCheckpoint(connection);
     return checkpoint && {
-      ...checkpoint, knownCalls: [...checkpoint.knownCalls], setupFingerprint: this.setupFingerprint,
-      ...(connection.isUnchanged ? { isUnchanged: true } : {}),
+      handle: checkpoint.handle, namespace: checkpoint.namespace,
+      knownCalls: [...checkpoint.knownCalls], setupFingerprint: this.setupFingerprint,
+      ...(checkpoint.isUnchanged ? { isUnchanged: true } : {}),
     };
   }
 
@@ -202,8 +201,8 @@ export class GeminiRecoveringSession implements LiveModelSession {
     const connection: Connection = {
       namespace: previous?.namespace ?? this.namespace++,
       resumed: Boolean(previous), isAwaitingUserInput: Boolean(previous),
-      isUnchanged: Boolean(previous),
-      hasSentAudio: false, hasUnsettledAudio: false, hasTentativeAudio: false, hasUserEvidence: false,
+      isUnchanged: previous?.isUnchanged ?? false,
+      hasUnsettledAudio: false, hasTentativeAudio: false, hasUserEvidence: false,
       isTurnOpen: false, needsCleanTurn: false, isEndingInterruptedTurn: false, hasCleanInput: false,
       isLedgerFull: false, checkpoint: previous?.handle,
       hasSettledTurn: false, hasAssistantOutput: false, expectsToolOutput: false, turnRevision: 0,
@@ -274,7 +273,7 @@ export class GeminiRecoveringSession implements LiveModelSession {
         this.onClose(connection, "unsafe_output", true);
         return false;
       }
-      if (hasSpeechBoundary && connection.session && connection.hasSentAudio) {
+      if (hasSpeechBoundary && connection.session && connection.hasUnsettledAudio) {
         this.confirmNewInput(connection);
       } else if (hasTranscript || activity) {
         return false;
@@ -433,7 +432,10 @@ export class GeminiRecoveringSession implements LiveModelSession {
 
   private getSafeCheckpoint(connection: Connection): ResumePoint | undefined {
     if (!connection.session || !connection.checkpoint || !this.isSettled(connection)) return undefined;
-    return { handle: connection.checkpoint, namespace: connection.namespace, knownCalls: connection.knownCalls };
+    return {
+      handle: connection.checkpoint, namespace: connection.namespace,
+      knownCalls: connection.knownCalls, isUnchanged: connection.isUnchanged,
+    };
   }
 
   private startRecovery(connection: Connection, shouldClose: boolean, forceFresh = false): void {

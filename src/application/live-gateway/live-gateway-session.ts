@@ -618,8 +618,7 @@ export class LiveGatewaySession {
       if (isProviderClosed && resumePoint) {
         this.releaseDeviceContext({
           resumePoint, notificationToken: this.notificationToken, activeResultOfferTaskIds,
-          parkedAt: original && (resumePoint.isUnchanged || original.resumePoint.handle === resumePoint.handle)
-            ? original.parkedAt : parkedAt,
+          parkedAt: original && resumePoint.isUnchanged ? original.parkedAt : parkedAt,
         });
       } else {
         this.releaseDeviceContext(this.canReturnReservedContext ? original : undefined);

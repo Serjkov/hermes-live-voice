@@ -208,6 +208,13 @@ describe("Gemini Live session resumption", () => {
     await session.sendText("new request");
     sockets[1]!.turnComplete("later");
     expect(session.getResumePoint?.()).not.toHaveProperty("isUnchanged");
+    sockets[1]!.closeFromProvider(1006);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sockets[2]?.config?.sessionResumption).toEqual({ handle: "later" });
+    sockets[2]!.completeSetup();
+    await delay(400);
+    expect(session.getResumePoint?.()).toMatchObject({ handle: "later" });
+    expect(session.getResumePoint?.()).not.toHaveProperty("isUnchanged");
     await session.close();
   });
 
@@ -391,7 +398,9 @@ describe("Gemini Live session resumption", () => {
     if (finishSetup) {
       resumed.completeSetup();
       await delay(400);
-      await session.sendRealtimeAudio(audio);
+      await session.sendRealtimeAudio({ ...audio, data: "AAA=" });
+      resumed.message({ voiceActivity: { type: "ACTIVITY_START" } });
+      expect(callbacks.onResumedInput).not.toHaveBeenCalled();
     }
     const before = callbacks.onEvent.mock.calls.length;
     resumed.message(stale);

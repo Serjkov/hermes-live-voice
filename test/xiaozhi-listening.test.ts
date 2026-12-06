@@ -162,12 +162,12 @@ describe("Xiaozhi listening lifecycle", () => {
     expect(onIdle).toHaveBeenCalledExactlyOnceWith("stalled");
   });
 
-  it("does not turn a late standalone final transcript into new listening activity", () => {
+  it.each([true, undefined])("does not reopen listening for a late standalone transcript (finished: %s)", (finished) => {
     const { listening, onIdle } = createListening();
     listening.observeInput(true);
     listening.completeResponse(undefined, false);
     vi.advanceTimersByTime(1_001);
-    listening.observeInput(true);
+    listening.observeInput(finished);
     vi.advanceTimersByTime(idleMs - 1_001);
     expect(onIdle).toHaveBeenCalledExactlyOnceWith("idle");
   });
@@ -235,18 +235,6 @@ describe("Xiaozhi listening lifecycle", () => {
     listening.accept({ type: "voice.lifecycle", interaction: 1, event: { kind: "output_drained", generation } });
     vi.advanceTimersByTime(idleMs + 500);
     expect(onIdle).toHaveBeenCalledExactlyOnceWith("idle");
-  });
-
-  it("does not turn a late standard transcript without finished into a new request", () => {
-    const { listening } = createListening();
-    listening.observeInput(true, true);
-    const generation = listening.startResponse();
-    listening.completeResponse(generation, false);
-    listening.observeInput(undefined);
-    expect(listening.isUnsettled()).toBe(false);
-    listening.observeInput(false);
-    expect(listening.isUnsettled()).toBe(true);
-    listening.close();
   });
 
   it("starts a fresh VAD window on reactivation and closes only on the current ended event", () => {
