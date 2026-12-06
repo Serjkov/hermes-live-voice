@@ -117,6 +117,8 @@ const EnvSchema = z.object({
   GOOGLE_API_KEY: z.string().optional(),
   GEMINI_MODEL: z.string().default("gemini-3.1-flash-live-preview"),
   GEMINI_LIVE_SESSION_RESUMPTION: z.string().optional(),
+  HERMES_LIVE_XIAOZHI_LISTEN_IDLE_MS: z.coerce.number().int().min(0).max(3_600_000).default(20_000),
+  HERMES_LIVE_GEMINI_CONTEXT_TTL_MS: z.coerce.number().int().min(0).max(7_200_000).default(300_000),
   GOOGLE_GENAI_USE_ENTERPRISE: z.string().optional(),
   GOOGLE_CLOUD_PROJECT: GoogleCloudProjectSchema,
   GOOGLE_CLOUD_LOCATION: GoogleCloudLocationSchema.default("us-central1"),
@@ -203,6 +205,8 @@ export interface AppConfig {
     maxAudioBytes: number;
     maxTextChars: number;
     providerReadyTimeoutMs: number;
+    xiaozhiListenIdleMs: number;
+    geminiContextTtlMs: number;
   };
   hermes: {
     baseUrl: string;
@@ -321,6 +325,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
       maxAudioBytes: parsed.HERMES_LIVE_MAX_AUDIO_BYTES,
       maxTextChars: parsed.HERMES_LIVE_MAX_TEXT_CHARS,
       providerReadyTimeoutMs: parsed.HERMES_LIVE_PROVIDER_READY_TIMEOUT_MS,
+      xiaozhiListenIdleMs: parsed.HERMES_LIVE_XIAOZHI_LISTEN_IDLE_MS,
+      geminiContextTtlMs: parsed.HERMES_LIVE_GEMINI_CONTEXT_TTL_MS,
     },
     hermes: {
       baseUrl: withoutTrailingSlash(parsed.HERMES_BASE_URL),

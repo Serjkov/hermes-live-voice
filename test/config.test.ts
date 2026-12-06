@@ -11,6 +11,14 @@ import {
 } from "../src/config.js";
 
 describe("config", () => {
+  it("configures listening and Gemini device context independently", () => {
+    expect(loadConfig({}).server).toMatchObject({ xiaozhiListenIdleMs: 20_000, geminiContextTtlMs: 300_000 });
+    expect(loadConfig({ HERMES_LIVE_XIAOZHI_LISTEN_IDLE_MS: "0" }).server)
+      .toMatchObject({ xiaozhiListenIdleMs: 0, geminiContextTtlMs: 300_000 });
+    expect(loadConfig({ HERMES_LIVE_GEMINI_CONTEXT_TTL_MS: "0" }).server)
+      .toMatchObject({ xiaozhiListenIdleMs: 20_000, geminiContextTtlMs: 0 });
+  });
+
   it("loads and validates Sunny settings without changing defaults", () => {
     expect(loadConfig({}).sunny).toEqual({ promptMode: "original" });
     expect(loadConfig({

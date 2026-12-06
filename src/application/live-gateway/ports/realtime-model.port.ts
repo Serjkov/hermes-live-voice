@@ -78,6 +78,7 @@ export type LiveModelEvent =
       scope?: "conversation" | "task_notification";
       error?: string;
       turnComplete?: true;
+      isInteractionInProgress?: true;
     }
   | { type: "tool_call"; call: LiveToolCall; resumed?: true }
   | { type: "tool_call_cancelled"; callIds: string[] }
@@ -96,6 +97,15 @@ export interface LiveModelCallbacks {
   onRecovering?(interrupted: boolean): void;
   onRecovered?(resumed: boolean): void;
   onResumedInput?(): void;
+  onInitialResumption?(reason: "restored" | "configuration_changed" | "provider_rejected"): void;
+}
+
+/** Internal provider state. Never put this checkpoint on the client wire. */
+export interface LiveModelResumePoint {
+  handle: string;
+  namespace: number;
+  knownCalls: readonly string[];
+  setupFingerprint: string;
 }
 
 export interface LiveToolResponseOptions {
@@ -113,8 +123,9 @@ export interface LiveModelSession {
   /** Retire the uncorrelatable output stream before accepting replacement input. */
   restartStreamingSession?(replayRecentAudio: boolean): Promise<void>;
   /** Returns false when the provider connection that owned the call has retired. */
-  sendToolResponse(call: LiveToolCall, response: Record<string, unknown>, options?: LiveToolResponseOptions): Promise<void | false>;
+  sendToolResponse(call: LiveToolCall, response: Record<string, unknown>, options?: LiveToolResponseOptions): Promise<void | false | "silent">;
   sendTaskNotification?(notification: LiveTaskNotification): Promise<void>;
+  getResumePoint?(): LiveModelResumePoint | undefined;
   close(): Promise<void>;
 }
 
@@ -124,6 +135,8 @@ export interface LiveModelConnectParams {
   conversationalDelegation?: boolean;
   streamingConversation?: boolean;
   observeDuckingSpeech?: boolean;
+  resumePoint?: LiveModelResumePoint;
+  enableDeviceResumption?: boolean;
   silentMusicSuccess?: boolean;
   setupTimeoutMs?: number;
   systemInstruction: string;

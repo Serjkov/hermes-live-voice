@@ -1,4 +1,5 @@
 import { Behavior, FunctionResponseScheduling, GoogleGenAI, Modality, VoiceActivityType, type LiveServerMessage } from "@google/genai";
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { GEMINI_LIVE_INPUT_SAMPLE_RATE, normalizePcm16Audio } from "../../../domain/audio/pcm.js";
 import {
@@ -65,33 +66,35 @@ export class GeminiLiveAdapter implements LiveModelAdapter {
       }
     }
     const ai = this.createClient();
-    const open = (connection: GeminiConnectionCallbacks) => this.openSession(ai, params, extraInstruction, connection);
-    const openLogicalSession = (callbacks: LiveModelConnectParams["callbacks"]) =>
-      this.config.sessionResumption && !this.config.enterprise
-        ? GeminiRecoveringSession.connect(open, callbacks, params.setupTimeoutMs)
-        : open(callbacks);
+    const config = buildGeminiLiveConnectConfig(
+      buildGeminiSystemInstruction(params.systemInstruction, extraInstruction),
+      params.availableTools, this.sunny?.geminiVoice, params.conversationalDelegation,
+      params.streamingConversation, getMusicSuccessDelivery(this.config, params.silentMusicSuccess),
+    );
+    const setupFingerprint = params.enableDeviceResumption ? createHash("sha256")
+      .update(JSON.stringify([this.config.model, this.config.apiVersion, config])).digest("hex") : undefined;
+    const open = (connection: GeminiConnectionCallbacks) => this.openSession(ai, params, config, connection);
+    const openLogicalSession: OpenGeminiSession = (callbacks, isInitial) => {
+      if (this.config.enterprise || (!this.config.sessionResumption && !params.enableDeviceResumption)) return open(callbacks);
+      const previous = isInitial ? params.resumePoint : undefined;
+      const compatible = previous && setupFingerprint === previous.setupFingerprint;
+      if (previous && !compatible) callbacks.onInitialResumption?.("configuration_changed");
+      return GeminiRecoveringSession.connect(open, callbacks, params.setupTimeoutMs, setupFingerprint, compatible ? previous : undefined);
+    };
     if (params.streamingConversation) {
       return GeminiStreamingSession.connect(openLogicalSession, params.callbacks);
     }
-    return openLogicalSession(params.callbacks);
+    return openLogicalSession(params.callbacks, true);
   }
 
   private async openSession(
-    ai: GoogleGenAI, params: LiveModelConnectParams, extraInstruction: string, connection: GeminiConnectionCallbacks,
+    ai: GoogleGenAI, params: LiveModelConnectParams, config: ReturnType<typeof buildGeminiLiveConnectConfig>,
+    connection: GeminiConnectionCallbacks,
   ) {
     const forwardMessage = createGeminiLiveEventForwarder(
       connection.onEvent, params.captureAudioTranscripts, true, params.streamingConversation, params.observeDuckingSpeech,
     );
     const closeConfirmation = createCloseConfirmation();
-    const musicDelivery = getMusicSuccessDelivery(this.config, params.silentMusicSuccess);
-    const config = buildGeminiLiveConnectConfig(
-      buildGeminiSystemInstruction(params.systemInstruction, extraInstruction),
-      params.availableTools,
-      this.sunny?.geminiVoice,
-      params.conversationalDelegation,
-      params.streamingConversation,
-      musicDelivery,
-    );
     const session: any = await (ai as any).live.connect({
       model: this.config.model,
       config: connection.resumption ? { ...config, sessionResumption: connection.resumption } : config,
@@ -293,7 +296,7 @@ export class GeminiLiveSession implements LiveModelSession {
 
   async sendToolResponse(
     call: LiveToolCall, response: Record<string, unknown>, options?: LiveToolResponseOptions,
-  ): Promise<void> {
+  ): Promise<void | "silent"> {
     let scheduling: FunctionResponseScheduling | undefined;
     if (this.conversationalDelegation && call.name === "continue_hermes_conversation") {
       scheduling = options?.silent ? FunctionResponseScheduling.SILENT : FunctionResponseScheduling.WHEN_IDLE;
@@ -302,6 +305,7 @@ export class GeminiLiveSession implements LiveModelSession {
       scheduling = isUnrequestedSuccess ? FunctionResponseScheduling.SILENT : FunctionResponseScheduling.WHEN_IDLE;
     }
     await this.session.sendToolResponse(buildGeminiToolResponse(call, response, scheduling, options?.willContinue));
+    if (scheduling === FunctionResponseScheduling.SILENT) return "silent";
   }
 
   async sendTaskNotification(notification: LiveTaskNotification): Promise<void> {
@@ -344,7 +348,7 @@ export class GeminiLiveSession implements LiveModelSession {
 }
 
 type GeminiCallbacks = LiveModelConnectParams["callbacks"];
-type OpenGeminiSession = (callbacks: GeminiCallbacks) => Promise<LiveModelSession>;
+type OpenGeminiSession = (callbacks: GeminiCallbacks, isInitial: boolean) => Promise<LiveModelSession>;
 
 class GeminiStreamingSession implements LiveModelSession {
   private epoch = 0;
@@ -405,7 +409,7 @@ class GeminiStreamingSession implements LiveModelSession {
     return this.activeSession?.cancelResponse() ?? false;
   }
 
-  async sendToolResponse(call: LiveToolCall, response: Record<string, unknown>, options?: LiveToolResponseOptions): Promise<void | false> {
+  async sendToolResponse(call: LiveToolCall, response: Record<string, unknown>, options?: LiveToolResponseOptions): Promise<void | false | "silent"> {
     const owner = this.calls.get(call);
     const session = this.activeSession;
     if (owner?.epoch !== this.epoch || this.isClosed || !session) return false;
@@ -424,6 +428,10 @@ class GeminiStreamingSession implements LiveModelSession {
     await (await this.pendingSession).close();
   }
 
+  getResumePoint() {
+    return this.activeSession?.getResumePoint?.();
+  }
+
   private async openEpoch(preroll: typeof this.recentAudio = []): Promise<LiveModelSession> {
     const epoch = this.epoch;
     const isCurrent = () => this.epoch === epoch && !this.isClosed;
@@ -440,7 +448,8 @@ class GeminiStreamingSession implements LiveModelSession {
       },
       onRecovered: (resumed) => { if (isCurrent()) this.callbacks.onRecovered?.(resumed); },
       onResumedInput: () => { if (isCurrent()) this.callbacks.onResumedInput?.(); },
-    });
+      onInitialResumption: (reason) => { if (isCurrent()) this.callbacks.onInitialResumption?.(reason); },
+    }, epoch === 0);
     if (!isCurrent()) return session;
     this.activeSession = session;
     try {
@@ -658,7 +667,8 @@ export function normalizeGeminiLiveMessage(
       ...(captureAudioTranscripts && isTurnComplete ? { turnComplete: true } : {}),
     });
   } else if (isTurnComplete) {
-    events.push({ type: "response", status: "completed" });
+    const isInProgress = (serverContent.interactionStatus ?? serverContent.interaction_status) === "IN_PROGRESS";
+    events.push({ type: "response", status: "completed", ...(isInProgress ? { isInteractionInProgress: true } : {}) });
   }
   return events;
 }

@@ -26,6 +26,8 @@ import { realtimeClientCapabilities } from "./client-capabilities.js";
 import { AgentSpeechBuffer } from "./agent-speech-buffer.js";
 import type { AudioDuckingController } from "./audio-ducking-controller.js";
 import type { AudioDuckingSession } from "./audio-ducking-session.js";
+import type { GeminiDeviceContext, GeminiDeviceContextCache } from "./gemini-device-context.js";
+import { XiaozhiListening } from "./xiaozhi-listening.js";
 import { VOICE_LIVE_STREAMING_TURN_NOTE, VOICE_LIVE_TURN_NOTE } from "./hermes-voice-instructions.js";
 import type { ClientConnectionPort, ClientInboundFrame } from "./ports/client-connection.port.js";
 import { DIRECT_MUSIC_TOOLS, isDirectMusicTool, type DirectMusicSession, type DirectMusicTool } from "./ports/direct-music.port.js";
@@ -82,6 +84,7 @@ const MAX_TOOL_RESOURCE_KEYS = 8;
 const MAX_RECENT_AGENT_REQUESTS = 8;
 const MAX_AGENT_STATUS_REQUEST_CHARS = 1_000;
 const TASK_INBOX_RESPONSE_METADATA_BYTES = 12_000;
+const XIAOZHI_ACTIVATION_WAIT_MS = 500;
 
 export interface LiveGatewaySessionDeps {
   config: AppConfig;
@@ -91,6 +94,8 @@ export interface LiveGatewaySessionDeps {
   logger: Logger;
   directMusic?: DirectMusicSession;
   audioDucking?: AudioDuckingController;
+  xiaozhiListening?: true;
+  geminiDeviceContexts?: GeminiDeviceContextCache;
   captureVoiceHistory?: () => VoiceHistoryCapture;
 }
 
@@ -164,10 +169,16 @@ interface ResultOffer {
 
 export class LiveGatewaySession {
   private readonly id = `live_${randomUUID().replaceAll("-", "")}`;
-  private readonly notificationToken = randomUUID().replaceAll("-", "");
+  private notificationToken = randomUUID().replaceAll("-", "");
   private readonly abort = new AbortController();
   private audioDucking?: AudioDuckingSession;
-  private pendingDuckingActivation?: VoiceLifecycleMessage;
+  private pendingRelayActivation?: VoiceLifecycleMessage;
+  private xiaozhi?: XiaozhiListening;
+  private xiaozhiResponseGeneration?: number;
+  private notifyRelayActivation?: () => void;
+  private contextReservation?: NonNullable<ReturnType<GeminiDeviceContextCache["reserve"]>>;
+  private contextDeviceId?: string;
+  private contextConversationId?: string;
   private liveSession?: LiveModelSession;
   private pendingLiveConnect?: Promise<LiveModelSession>;
   private starting = false;
@@ -271,9 +282,7 @@ export class LiveGatewaySession {
     let unsubscribe: (() => void) | undefined;
     try {
       this.protocolVersion = message.protocolVersion;
-      if (this.protocolVersion === 6) this.audioDucking = this.deps.audioDucking?.createSession(this.id);
-      if (this.pendingDuckingActivation) this.audioDucking?.accept(this.pendingDuckingActivation);
-      this.pendingDuckingActivation = undefined;
+      this.initializeVoiceLifecycle();
       this.profileId = this.deps.config.server.trustClientIdentity
         ? message.profileId ?? this.deps.config.server.defaultProfileId
         : this.deps.config.server.defaultProfileId;
@@ -297,6 +306,8 @@ export class LiveGatewaySession {
       this.isAgentTurnEnabled = this.canDelegateConversation(capabilities.features);
       if (this.isAgentTurnEnabled) this.voiceHistory ??= new VoiceTranscript(() => {}, () => {});
       startupPhase = "realtime";
+      await this.reserveDeviceContext();
+      if (this.closing) return;
       const providerEvents: LiveModelEvent[] = [];
       let providerEventBytes = 0;
       let providerOpened = false;
@@ -317,7 +328,9 @@ export class LiveGatewaySession {
         ...(this.voiceHistory ? { captureAudioTranscripts: true } : {}),
         ...(this.isAgentTurnEnabled ? { conversationalDelegation: true } : {}),
         ...(this.isAgentStreaming() ? { streamingConversation: true } : {}),
-        ...(this.audioDucking ? { observeDuckingSpeech: true } : {}),
+        ...(this.audioDucking || this.xiaozhi ? { observeDuckingSpeech: true } : {}),
+        ...(this.contextReservation ? { enableDeviceResumption: true } : {}),
+        ...(this.contextReservation?.context ? { resumePoint: this.contextReservation.context.resumePoint } : {}),
         ...(this.deps.directMusic && this.deps.config.directMusic?.silentSuccess ? { silentMusicSuccess: true } : {}),
         systemInstruction: buildSystemInstruction(
           this.notificationToken,
@@ -368,12 +381,17 @@ export class LiveGatewaySession {
             }
           },
           canResume: () => this.readySent && !this.closing && !this.isVoiceBusyForNotification(false)
-            && this.pendingProviderToolCalls === 0 && !this.finalAgentVoice && this.providerPlaybackUntil <= Date.now(),
+            && this.pendingProviderToolCalls === 0 && !this.finalAgentVoice && this.providerPlaybackUntil <= Date.now()
+            && !this.xiaozhi?.isUnsettled(),
           onRecovering: (interrupted) => this.startProviderRecovery(interrupted),
           onRecovered: (resumed) => this.finishProviderRecovery(resumed),
           onResumedInput: () => {
             this.isAwaitingResumedInput = false;
             this.scheduleNotificationFlush();
+          },
+          onInitialResumption: (reason) => {
+            this.isAwaitingResumedInput = reason === "restored";
+            this.deps.logger.info("Gemini device context selected", { sessionId: this.id, reason });
           },
           onEvent: (event) => {
             if (this.closing) return;
@@ -476,6 +494,7 @@ export class LiveGatewaySession {
         }
       }
       this.readySent = true;
+      this.xiaozhi?.ready();
       const initialTaskSequences = new Map(initialTasks.map((record) => [record.taskId, record.sequence]));
       for (const record of initialTasks) {
         const notification = projectTaskNotification(record);
@@ -501,6 +520,7 @@ export class LiveGatewaySession {
       for (const event of providerEvents) this.dispatchLiveModelEvent(event);
       this.scheduleNotificationFlush();
     } catch (error) {
+      this.releaseDeviceContext();
       void this.audioDucking?.close();
       void this.finishVoiceHistory();
       if (this.pendingLiveConnect) {
@@ -538,9 +558,92 @@ export class LiveGatewaySession {
 
   async close(): Promise<void> {
     if (this.closePromise) return this.closePromise;
+    const parkedAt = Date.now();
+    const resumePoint = this.contextDeviceId !== undefined && this.contextDeviceId === this.xiaozhi?.deviceId
+      && this.contextConversationId === this.conversation.sessionId
+      && this.contextReservation && this.readySent
+      ? this.liveSession?.getResumePoint?.() : undefined;
     this.closing = true;
-    this.closePromise = this.performClose();
+    this.xiaozhi?.close();
+    this.notifyRelayActivation?.();
+    this.closePromise = this.performClose().finally(() => {
+      this.releaseDeviceContext(resumePoint && { resumePoint, notificationToken: this.notificationToken, parkedAt });
+    });
     return this.closePromise;
+  }
+
+  private initializeVoiceLifecycle(): void {
+    if (this.protocolVersion !== 6) return;
+    this.audioDucking = this.deps.audioDucking?.createSession(this.id);
+    if (this.deps.xiaozhiListening) {
+      this.xiaozhi = new XiaozhiListening(this.deps.config.server.xiaozhiListenIdleMs, this.deps.logger, this.id,
+        () => this.isXiaozhiVoiceBusy(),
+        () => { void this.closeClientAfterCleanup(1000, "Xiaozhi listening idle"); },
+        () => this.scheduleNotificationFlush());
+    }
+    if (this.pendingRelayActivation) this.acceptVoiceLifecycle(this.pendingRelayActivation);
+    this.pendingRelayActivation = undefined;
+  }
+
+  private acceptVoiceLifecycle(message: VoiceLifecycleMessage): void {
+    if (this.closing) return;
+    if (this.xiaozhi?.accept(message) === false) {
+      this.deps.logger.warn("Xiaozhi device changed during a relay connection", { sessionId: this.id });
+      void this.closeClientAfterCleanup(1008, "relay device changed");
+      return;
+    }
+    this.audioDucking?.accept(message);
+    if (this.xiaozhi?.deviceId) this.notifyRelayActivation?.();
+  }
+
+  private async reserveDeviceContext(): Promise<void> {
+    const cache = this.deps.geminiDeviceContexts;
+    if (!cache || !this.xiaozhi) return;
+    if (!this.xiaozhi.deviceId) {
+      const activation = new Promise<void>((resolve) => { this.notifyRelayActivation = resolve; });
+      try {
+        await withDeadline(activation, XIAOZHI_ACTIVATION_WAIT_MS, "Relay activation did not arrive before provider setup.");
+      } catch {
+        // Some devices provide no activation until after setup. Never guess a device.
+      } finally {
+        this.notifyRelayActivation = undefined;
+      }
+    }
+    if (this.closing) return;
+    const deviceId = this.xiaozhi.deviceId;
+    const conversationId = this.conversation.sessionId;
+    if (deviceId) {
+      // The configured household is a trust boundary. Keep the speaker slot
+      // explicit so future speaker identification can bind it before setup.
+      const key = JSON.stringify([this.sessionKey, this.profileId, this.userLabel, deviceId, conversationId, "shared"]);
+      this.contextReservation = cache.reserve(key);
+      this.contextDeviceId = deviceId;
+      this.contextConversationId = conversationId;
+    }
+    if (this.contextReservation?.context) {
+      this.notificationToken = this.contextReservation.context.notificationToken;
+      return;
+    }
+    let reason = "no_device_activation";
+    if (deviceId) reason = this.contextReservation ? "no_unexpired_checkpoint" : "device_context_busy";
+    this.deps.logger.info("Gemini device context selected", { sessionId: this.id, reason });
+  }
+
+  private releaseDeviceContext(replacement?: GeminiDeviceContext): void {
+    if (!this.contextReservation) return;
+    const saved = this.contextReservation.release(replacement);
+    this.contextReservation = undefined;
+    let reason = "no_safe_checkpoint";
+    if (replacement) reason = saved ? "checkpoint_saved" : "checkpoint_not_parked";
+    this.deps.logger.info("Gemini device context released", {
+      sessionId: this.id, reason,
+    });
+  }
+
+  private isXiaozhiVoiceBusy(): boolean {
+    return this.closing || this.isStreamingSessionRestarting || this.isProviderRecovering ||
+      this.providerResponseActive || this.notificationResponsePending || this.activeAgentTurn !== undefined ||
+      this.pendingProviderToolCalls > 0 || this.activeProviderToolOperations > 0 || this.finalAgentVoice !== undefined;
   }
 
   private enqueueClientFrame(frame: ClientInboundFrame): void {
@@ -584,8 +687,9 @@ export class LiveGatewaySession {
 
     if (message.type === "voice.lifecycle") {
       // Negotiated relay events do not wait behind provider setup or microphone writes.
-      if (this.starting || this.readySent) this.audioDucking?.accept(message);
-      else if (this.deps.audioDucking && message.event.kind === "activated") this.pendingDuckingActivation = message;
+      if (this.starting || this.readySent) this.acceptVoiceLifecycle(message);
+      else if ((this.deps.audioDucking || this.deps.xiaozhiListening) &&
+          message.event.kind === "activated" && !this.pendingRelayActivation) this.pendingRelayActivation = message;
       return;
     }
     const isProviderInput = message.type === "audio.input" || message.type === "audio.end" || message.type === "text.input";
@@ -657,6 +761,7 @@ export class LiveGatewaySession {
         return;
       case "audio.end":
         this.userSpeaking = false;
+        this.xiaozhi?.endInput();
         if (this.deps.config.realtime.provider === "gemini") this.audioDucking?.observeInputEnd();
         await this.forwardRealtimeClientInput("audio turn", async () => {
           if (await this.liveSession!.sendAudioStreamEnd()) this.providerResponseActive = true;
@@ -665,6 +770,7 @@ export class LiveGatewaySession {
         return;
       case "text.input":
         validateText(message.text, this.deps.config.server.maxTextChars, "Text input");
+        this.xiaozhi?.observeInput(true, true);
         this.audioDucking?.observeInput(true, "text");
         if (!this.cancelAgentTurn() && this.isAgentStreaming()) this.cancelStreamingPlayback(false);
         if (this.hasBackgroundSpeech()) {
@@ -675,6 +781,7 @@ export class LiveGatewaySession {
         await this.forwardRealtimeClientInput("text", () => this.liveSession!.sendText(message.text), true, message.id);
         return;
       case "response.cancel":
+        this.xiaozhi?.cancelResponse();
         this.audioDucking?.cancelResponse();
         if (this.providerResponseActive) this.voiceHistory?.interrupt();
         if (this.cancelAgentTurn()) {
@@ -690,6 +797,7 @@ export class LiveGatewaySession {
           this.scheduleNotificationFlush();
         }
         await this.cancelRealtimeResponse(message.reason, message.truncate);
+        this.xiaozhi?.refresh();
         return;
       case "task.list": {
         const taskWindow = await this.runTaskOperation(
@@ -1003,6 +1111,7 @@ export class LiveGatewaySession {
 
   private clearStreamingPlayback(): void {
     this.audioDucking?.cancelResponse(!this.userSpeaking);
+    this.xiaozhi?.cancelResponse();
     this.voiceHistory?.accept({ type: "response", status: "cancelled", turnComplete: true });
     this.providerResponseActive = false;
     this.providerTurnResponseExpected = false;
@@ -1015,6 +1124,7 @@ export class LiveGatewaySession {
 
   private restartStreamingSession(replayRecentAudio: boolean): void {
     this.audioDucking?.resetSpeechOffset();
+    this.xiaozhi?.resetSpeechOffset();
     this.isStreamingSessionRestarting = true;
     const epoch = ++this.streamingSessionEpoch;
     this.cancelPendingMusicTools();
@@ -1040,13 +1150,16 @@ export class LiveGatewaySession {
 
   private startProviderRecovery(interrupted: boolean): void {
     if (this.closing) return;
-    this.audioDucking?.observeInputEnd();
     this.isProviderRecovering = true;
+    this.audioDucking?.observeInputEnd();
+    this.xiaozhi?.resetInput();
+    if (interrupted) this.xiaozhi?.cancelResponse();
     this.isAwaitingResumedInput = false;
     this.didReportRecoveryInputLoss = false;
     this.lastProviderReconnectEpoch = ++this.streamingSessionEpoch;
     this.cancelPendingMusicTools();
     this.traceLifecycle("provider.reconnect_started", { interrupted });
+    this.xiaozhi?.refresh();
     if (!interrupted) return;
     this.cancelAgentTurn(false, false);
     this.userSpeaking = false;
@@ -1704,6 +1817,7 @@ export class LiveGatewaySession {
         if (!agentTurn?.speech) record.state = "done";
         this.pendingProviderToolCalls -= 1;
         if (agentTurn?.speech) this.pendingStreamingAgentOperations -= 1;
+        this.xiaozhi?.refresh();
         if (this.hasBackgroundSpeech()) this.scheduleNotificationFlush();
       }
     };
@@ -1781,6 +1895,10 @@ export class LiveGatewaySession {
         record.responseDelivery = "not_started";
         this.traceToolDelivery(record, "skipped", "provider_replaced");
       } else {
+        if (this.xiaozhi && sent === "silent" && record.musicAbort && !record.cancelled && epoch === this.streamingSessionEpoch) {
+          this.providerTurnResponseExpected = false;
+          this.xiaozhi.observeSilentTool();
+        }
         this.traceToolDelivery(record, "sent", undefined, silent);
         if (record.musicAbort) this.deps.logger.debug("Direct music response sent", {
           sessionId: this.id, tool: record.tool, toolSequence: record.toolSequence, responseBytes: safeJsonByteLength(response),
@@ -1822,6 +1940,7 @@ export class LiveGatewaySession {
       void this.runProviderToolOperation(operation).finally(() => {
         this.activeProviderToolOperations -= 1;
         this.drainProviderToolOperations();
+        this.xiaozhi?.refresh();
       });
     }
   }
@@ -1868,6 +1987,8 @@ export class LiveGatewaySession {
       this.deps.logger.warn("invalid realtime provider event", { sessionId: this.id, error: errorToMessage(error) });
       this.fail("realtime_provider_event_invalid", new Error("Realtime provider emitted an invalid event."), false);
       void this.closeClientAfterCleanup(1011, "invalid realtime provider event");
+    } finally {
+      this.xiaozhi?.refresh();
     }
   }
 
@@ -1883,10 +2004,11 @@ export class LiveGatewaySession {
         // The relay requires a fresh response.started to leave discard mode.
         this.startProviderResponse({ type: "response", status: "started" });
       }
-      if ((this.isAgentStreaming() || this.audioDucking) && isPcmMimeType(event.audio.mimeType)) {
+      if ((this.isAgentStreaming() || this.audioDucking || this.xiaozhi) && isPcmMimeType(event.audio.mimeType)) {
         const sampleRate = requirePcmSampleRate(event.audio.mimeType);
         const durationMs = pcmDurationMs(event.audio.data, sampleRate);
         this.audioDucking?.observeOutput(durationMs);
+        this.xiaozhi?.observeAudio(durationMs);
         if (this.isAgentStreaming()) this.trackProviderPlayback(durationMs);
         if (speech) {
           speech.playbackUntil = this.providerPlaybackUntil;
@@ -1912,6 +2034,7 @@ export class LiveGatewaySession {
       this.voiceHistory?.accept(event);
       if ((event.speaker ?? "assistant") === "user") {
         this.audioDucking?.observeInputTranscript(event.final === true);
+        this.xiaozhi?.observeInput(event.final === true);
         if (speech?.isAcknowledged && !this.hasStreamingVoiceActivity && !this.userSpeaking) {
           this.cancelAgentTurn(true);
         }
@@ -1941,6 +2064,7 @@ export class LiveGatewaySession {
     }
     if (event.type === "tool_call") {
       this.audioDucking?.observeToolCall();
+      this.xiaozhi?.observeToolCall();
       this.enqueueProviderToolCall(event.call, event.resumed);
       return;
     }
@@ -1950,6 +2074,7 @@ export class LiveGatewaySession {
     }
     if (event.type === "ducking_speech_activity") {
       this.audioDucking?.observeSpeechActivity(event.activity, event.audioOffsetMs);
+      this.xiaozhi?.observeSpeech(event.activity, event.audioOffsetMs);
       return;
     }
     if (event.type === "conversation_input_started") {
@@ -1999,6 +2124,7 @@ export class LiveGatewaySession {
       return;
     }
     if (event.status === "cancelled") this.audioDucking?.cancelResponse(!this.userSpeaking);
+    if (event.status === "cancelled") this.xiaozhi?.cancelResponse();
     if (event.status === "failed") this.audioDucking?.failResponse();
 
     if (speech && event.status === "cancelled") {
@@ -2029,13 +2155,15 @@ export class LiveGatewaySession {
     if (this.hasBackgroundSpeech()) this.deferBackgroundSpeech();
     const responseId = publicProviderIdentifier(event.responseId);
     if (event.status === "failed") {
+      this.xiaozhi?.resetInput();
       this.send({
         type: "response.failed",
         ...(responseId ? { responseId } : {}),
         error: "Realtime provider response failed. Check the gateway logs.",
       });
     } else if (event.status === "completed") {
-      const playbackGeneration = this.audioDucking?.completeResponse();
+      const playbackGeneration = this.audioDucking?.completeResponse() ?? this.xiaozhiResponseGeneration;
+      this.xiaozhi?.completeResponse(playbackGeneration, event.isInteractionInProgress === true);
       this.send({
         type: "response.completed",
         ...(responseId ? { responseId } : {}),
@@ -2044,6 +2172,7 @@ export class LiveGatewaySession {
     } else {
       this.send({ type: "response.cancelled", ...(responseId ? { responseId } : {}) });
     }
+    this.xiaozhiResponseGeneration = undefined;
     if (turn && speech) this.observeAgentSpeechBoundary(turn, speech, event.status === "completed", wasNotification);
     this.scheduleNotificationFlush();
   }
@@ -2054,7 +2183,9 @@ export class LiveGatewaySession {
     if (event.scope !== "task_notification") this.providerTurnResponseExpected = false;
     this.providerResponseActive = true;
     const responseId = publicProviderIdentifier(event.responseId);
-    const playbackGeneration = this.audioDucking?.beginResponse();
+    const relayGeneration = this.xiaozhi?.startResponse();
+    const playbackGeneration = this.audioDucking?.beginResponse() ?? relayGeneration;
+    this.xiaozhiResponseGeneration = this.audioDucking ? undefined : relayGeneration;
     this.send({
       type: "response.started",
       ...(responseId ? { responseId } : {}),
@@ -2165,6 +2296,7 @@ export class LiveGatewaySession {
   }
 
   private scheduleNotificationFlush(): void {
+    this.xiaozhi?.refresh();
     if (
       this.closing ||
       !this.readySent ||
@@ -2188,7 +2320,8 @@ export class LiveGatewaySession {
   }
 
   private notificationReadyAt(retry?: ResultOffer): number {
-    return Math.max(this.notificationQuietUntil, this.pendingNotifications.size ? 0 : retry?.retryAt ?? 0);
+    return Math.max(this.notificationQuietUntil, this.xiaozhi?.getPlaybackDeadline() ?? 0,
+      this.pendingNotifications.size ? 0 : retry?.retryAt ?? 0);
   }
 
   private async flushNotifications(): Promise<void> {
@@ -2365,7 +2498,8 @@ export class LiveGatewaySession {
   }
 
   private isVoiceBusyForNotification(includeResumedInput = true): boolean {
-    return (includeResumedInput && this.isAwaitingResumedInput) ||
+    return (includeResumedInput && (this.isAwaitingResumedInput ||
+      (this.xiaozhi !== undefined && !this.xiaozhi.hasCompletedUserTurn))) ||
       this.isProviderRecovering ||
       this.notificationResponsePending ||
       this.providerResponseActive ||

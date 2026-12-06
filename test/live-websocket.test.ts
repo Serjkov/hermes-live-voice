@@ -30,6 +30,7 @@ import type {
   LiveModelAudio,
   LiveModelConnectParams,
   LiveModelEvent,
+  LiveModelResumePoint,
   LiveModelSession,
   LiveTaskNotification,
   LiveToolCall,
@@ -70,6 +71,75 @@ afterEach(async () => {
 });
 
 describe("live gateway WebSocket", () => {
+  it("closes a negotiated Xiaozhi relay without ducking, resumes the same device, and leaves tasks in the inbox", async () => {
+    const config = testConfig({ server: {
+      authToken: "fixture-household-bearer", xiaozhiListenIdleMs: 1_100, geminiContextTtlMs: 300_000,
+    } });
+    config.realtime.provider = "gemini";
+    const hermes = new HermesHarness();
+    const provider = new RecordingLiveAdapter();
+    const server = await startTestServer({ config, hermes, provider });
+    const openRelay = async (deviceId: string) => {
+      const client = await connectClient(server.url, {
+        origin: false, voiceLifecycle: true, bearer: config.server.authToken,
+      });
+      expect(client.upgradeHeaders[VOICE_LIFECYCLE_HEADER]).toBe(VOICE_LIFECYCLE_VERSION);
+      send(client.socket, { type: "session.start", protocolVersion: 6 });
+      sendDuckingActivation(client.socket, deviceId);
+      await client.messages.wait("session.ready");
+      return client;
+    };
+
+    const first = await openRelay("room_a");
+    const initialPrompt = provider.latest.params.systemInstruction;
+    expect(provider.latest.params).toMatchObject({ observeDuckingSpeech: true, enableDeviceResumption: true });
+    const checkpoint = { handle: "fixture", namespace: 0, knownCalls: ["0:task"], setupFingerprint: "fixture" };
+    provider.latest.resumePoint = checkpoint;
+    provider.emit({ type: "text", speaker: "user", text: "start the fixture task", final: true });
+    const receipt = await callVoiceTool(provider, "task", "start_background_task", { message: "Finish in standby" });
+    const taskId = String(receipt.task_id);
+    await waitUntil(() => hermes.startCalls.length === 1);
+    provider.emit({ type: "response", status: "started" });
+    await expect(first.messages.wait("response.started")).resolves.toMatchObject({ playbackGeneration: 1 });
+    provider.emit({ type: "response", status: "completed" });
+    await expect(first.messages.waitForClose()).resolves.toMatchObject({ code: 1000, reason: "Xiaozhi listening idle" });
+    expect(hermes.stopCalls).toEqual([]);
+    hermes.complete(hermes.runIdForInput("Finish in standby"), "done");
+
+    const second = await openRelay("room_a");
+    expect(provider.latest.params.resumePoint).toEqual(checkpoint);
+    expect(provider.latest.params.systemInstruction).toBe(initialPrompt);
+    await second.messages.wait("task.notification", (message) => message.taskId === taskId);
+    expect(provider.latest.notificationCalls).toEqual([]);
+    provider.emit({ type: "text", speaker: "user", text: "what happened?", final: true });
+    provider.emit({ type: "response", status: "started" });
+    provider.emit({ type: "response", status: "completed" });
+    await expect(provider.latest.notifications.wait()).resolves.toMatchObject({ announcement: expect.any(String) });
+    expect(hermes.startCalls).toHaveLength(1);
+
+    const other = await openRelay("room_b");
+    expect(provider.latest.params.resumePoint).toBeUndefined();
+    expect(provider.latest.params.systemInstruction).not.toBe(initialPrompt);
+    other.socket.close();
+  });
+
+  it("does not grant device context to browser or query-token lifecycle clients", async () => {
+    const config = testConfig({ server: { authToken: "fixture-household-bearer", geminiContextTtlMs: 300_000 } });
+    config.realtime.provider = "gemini";
+    const provider = new RecordingLiveAdapter();
+    const server = await startTestServer({ config, hermes: new HermesHarness(), provider });
+    const queryUrl = new URL(toWebSocketUrl(server.url));
+    queryUrl.searchParams.set("token", config.server.authToken!);
+    const query = await connectClient(queryUrl.toString(), { origin: false, voiceLifecycle: true });
+    const browser = await connectClient(server.url, { voiceLifecycle: true, bearer: config.server.authToken });
+    for (const client of [query, browser]) {
+      expect(client.upgradeHeaders[VOICE_LIFECYCLE_HEADER]).toBeUndefined();
+      send(client.socket, { type: "session.start", protocolVersion: 6 });
+      await client.messages.wait("session.ready");
+      expect(provider.latest.params.enableDeviceResumption).toBeUndefined();
+    }
+  });
+
   it.each([false, true])("negotiates Universal Player ducking only when enabled and accepts a wake before provider readiness (enabled: %s)", async (enabled) => {
     const music = await startMusicMcpFixture();
     try {
@@ -3544,7 +3614,7 @@ async function startTestServer(options: {
 
 async function connectClient(
   serverUrl: string,
-  options: { origin?: string | false; voiceLifecycle?: boolean } = {},
+  options: { origin?: string | false; voiceLifecycle?: boolean; bearer?: string } = {},
 ) {
   const websocketUrl = toWebSocketUrl(serverUrl);
   const parsed = new URL(websocketUrl);
@@ -3552,6 +3622,7 @@ async function connectClient(
   const headers = {
     ...(options.origin === false ? {} : { origin: options.origin ?? defaultOrigin }),
     ...(options.voiceLifecycle ? { [VOICE_LIFECYCLE_HEADER]: VOICE_LIFECYCLE_VERSION } : {}),
+    ...(options.bearer ? { authorization: `Bearer ${options.bearer}` } : {}),
   };
   const socket = new WebSocket(websocketUrl, { headers });
   let upgradeHeaders: Record<string, unknown> = {};
@@ -3566,10 +3637,10 @@ function duckingConfig(url: string): NonNullable<AppConfig["audioDucking"]> {
   return { music: { url, timeoutMs: 1_000 }, players: { room_a: "speaker_a" }, volumePercent: 25, idleMs: 100, timeoutMs: 120_000 };
 }
 
-function sendDuckingActivation(socket: WebSocket): void {
+function sendDuckingActivation(socket: WebSocket, deviceId = "room_a"): void {
   send(socket, {
     type: "voice.lifecycle", interaction: 1,
-    event: { kind: "activated", deviceId: "room_a", source: "detect" },
+    event: { kind: "activated", deviceId, source: "detect" },
   });
 }
 
@@ -3635,6 +3706,8 @@ function testConfig(overrides: {
       maxAudioBytes: 2_000_000,
       maxTextChars: 20_000,
       providerReadyTimeoutMs: 250,
+      xiaozhiListenIdleMs: 0,
+      geminiContextTtlMs: 0,
       ...overrides.server,
     },
     hermes: {
@@ -3856,6 +3929,7 @@ class RecordingLiveSession implements LiveModelSession {
   readonly cancelCalls: Array<{ reason?: string; truncate?: unknown }> = [];
   readonly streamingRestarts: boolean[] = [];
   closeCalls = 0;
+  resumePoint?: LiveModelResumePoint;
   textBehavior?: (text: string) => Promise<void>;
   notificationBehavior?: (notification: LiveTaskNotification) => Promise<void>;
   toolResponseBehavior?: (options?: LiveToolResponseOptions) => Promise<void> | undefined;
@@ -3899,6 +3973,10 @@ class RecordingLiveSession implements LiveModelSession {
   async close(): Promise<void> {
     this.closeCalls += 1;
     await this.closeBehavior?.();
+  }
+
+  getResumePoint(): LiveModelResumePoint | undefined {
+    return this.resumePoint;
   }
 }
 

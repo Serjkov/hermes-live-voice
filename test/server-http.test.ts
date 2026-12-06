@@ -958,6 +958,8 @@ function testConfig(
       maxAudioBytes: 2_000_000,
       maxTextChars: 20_000,
       providerReadyTimeoutMs: 15_000,
+      xiaozhiListenIdleMs: 0,
+      geminiContextTtlMs: 0,
       ...overrides.server,
       allowUnauthenticated: overrides.server?.allowUnauthenticated ?? false,
     },

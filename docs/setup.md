@@ -146,10 +146,11 @@ that replaces a streaming socket also starts a fresh Gemini conversation.
 Task inbox events still arrive during recovery; spoken task notices wait for
 new user input after a successful resume.
 
-Recovery does not prevent idle timeouts or keep the old socket alive. The
-resumption handle is kept only in memory for the current voice session. A
-gateway restart or a new client voice session starts with a fresh Gemini
-context. If the bounded recovery fails, the client receives the existing
+Recovery does not prevent idle timeouts or keep the old socket alive. Outside
+the trusted Xiaozhi relay flow, a new client voice session starts with fresh
+Gemini context. A gateway restart always starts fresh. See [Xiaozhi listening
+and Gemini context](#xiaozhi-listening-and-gemini-context) for the device
+window. If the bounded recovery fails, the client receives the existing
 provider-closed error.
 
 ### Save unbound Gemini conversations
@@ -378,8 +379,9 @@ of their original levels. Explicit `music_volume` level commands can still contr
 a group recognized through FastMCP when it exposes `volume_group_volume_set`.
 
 **Listening modes and duration.** The ducking follow-up window controls the
-speaker level only. It does not stop capture, end the Gemini session, or close
-either WebSocket. A Gemini VAD boundary ends the user's speech turn; its
+speaker level only. The separate [Xiaozhi listening
+window](#xiaozhi-listening-and-gemini-context) controls when the gateway closes
+the relay session. A Gemini VAD boundary ends the user's speech turn; its
 `turnComplete` ends model output, and a silent tool turn may have no Xiaozhi TTS
 start/stop messages at all. The relay forwards `listen:stop` as `audio.end`;
 with Gemini's automatic VAD it signals a paused stream that can resume without
@@ -406,6 +408,67 @@ client disconnect closes the voice session; Hermes background tasks survive.
   lengthen it if the player briefly comes back up during natural pauses before
   a follow-up is detected. Leave `AUDIO_DUCKING_TIMEOUT_MS` as protection against
   lost events. Neither is a setting for how long the client shows `Listening`.
+
+#### Xiaozhi listening and Gemini context
+
+These settings are independent of Music Assistant and Audio Ducking. They
+apply to Gemini voice connections from the existing Sunny Xiaozhi relay with
+the `voice.lifecycle` patches described above. No new relay or firmware patch
+is needed. Browser, ordinary Desktop/CLI connections, and relays that do not
+negotiate this lifecycle keep their existing behavior.
+
+| Setting | Default | Effect of `0` |
+|---|---:|---|
+| `HERMES_LIVE_XIAOZHI_LISTEN_IDLE_MS` | `20000` | Never close the voice connection for listening inactivity. |
+| `HERMES_LIVE_GEMINI_CONTEXT_TTL_MS` | `300000` | Do not keep Gemini context between device connections. |
+
+Add these lines to the gateway's managed `config.env` if overriding defaults.
+Process environment variables take precedence. Check the `server` section of
+`hermes-live print-config` and restart the gateway to apply changes.
+
+```dotenv
+HERMES_LIVE_XIAOZHI_LISTEN_IDLE_MS="20000"
+HERMES_LIVE_GEMINI_CONTEXT_TTL_MS="300000"
+```
+
+The listening clock starts after activation with no speech, or after a
+settled answer. It pauses for speech, tools in the current turn, interactive
+Hermes work, and output playback. With audio, timing uses PCM duration and the
+matching relay drain when available, with a client playback margin. This is
+an estimate; the relay cannot confirm what came out of the speaker. Known
+silent tool replies can settle without TTS. Unconfirmed voice activity gets
+a bounded grace period, and sustained background noise can still be mistaken
+for speech. When the clock expires, HLV closes the relay connection using the
+existing flow that puts ESP32 back into wake-word standby.
+
+Context retention uses Gemini Developer API Session Resumption. It enables
+resumption on the eligible device connection even if the general
+`GEMINI_LIVE_SESSION_RESUMPTION` setting is off. Vertex does not retain
+cross-connection context. Retention requires the relay's `Authorization:
+Bearer` header to match the gateway's `HERMES_LIVE_AUTH_TOKEN`; query-token
+and browser-origin connections cannot use it. Treat the bearer as a
+household credential: share it only with trusted clients and use separate
+gateway instances for separate households. The trusted relay supplies the
+device ID, and everyone using that device shares its context. This does not
+perform speaker recognition.
+
+The in-memory window starts when the voice connection closes. If the relay
+does not identify the device during startup, Gemini cannot provide or accept a
+safe checkpoint, the configuration changes, the window expires, or HLV
+restarts, the next Gemini conversation starts fresh. No audio is sent to
+Gemini while the speaker is in wake-word standby. Accepted Hermes background
+tasks continue, and pending spoken notices are eligible after the first user
+turn of the next connection. The task inbox remains the source of truth.
+
+**Check on a test speaker.** Wake Sunny and ask a question with a long answer.
+Confirm that the speaker stays connected through playback and a spoken
+follow-up, then returns to standby roughly 20 seconds after the last reply.
+Confirm that nearby speech after standby causes neither a reply nor ducking.
+Wake before expiry and ask a follow-up that depends on the earlier answer;
+repeat after expiry and confirm a fresh conversation. Also try barge-in, a
+silent music command, and a background task that completes during standby.
+Look for `Xiaozhi listening timer` and `Gemini device context` in gateway logs;
+debug logging shows timer starts and cancellations.
 
 #### Silent confirmation for music commands
 

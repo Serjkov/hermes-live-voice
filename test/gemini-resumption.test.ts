@@ -3,6 +3,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { GeminiLiveAdapter } from "../src/adapters/outbound/realtime/gemini-live.adapter.js";
 import { loadConfig } from "../src/config.js";
+import type { LiveModelConnectParams } from "../src/application/live-gateway/ports/realtime-model.port.js";
 
 type WireMessage = Omit<Partial<LiveServerMessage>, "voiceActivity"> & { voiceActivity?: { type: string } };
 const audio = { data: "AAE=", mimeType: "audio/pcm;rate=16000" };
@@ -10,12 +11,15 @@ const tool = { toolCall: { functionCalls: [{ id: "same", name: "list_background_
 
 afterEach(() => vi.useRealTimers());
 
-function setup(options: { enabled?: boolean; streamingConversation?: boolean; enterprise?: boolean } = {}) {
+function setup(options: {
+  enabled?: boolean; streamingConversation?: boolean; enterprise?: boolean; deviceResumption?: boolean;
+} = {}) {
   vi.useFakeTimers();
   const sockets: Array<ReturnType<typeof createSocket>> = [];
   const callbacks = {
     onOpen: vi.fn(), onClose: vi.fn(), onEvent: vi.fn(),
     onRecovering: vi.fn(), onRecovered: vi.fn(), onResumedInput: vi.fn(),
+    onInitialResumption: vi.fn(),
     canResume: vi.fn(() => true),
   };
   function createSocket(params: LiveConnectParameters) {
@@ -57,14 +61,70 @@ function setup(options: { enabled?: boolean; streamingConversation?: boolean; en
   });
   const adapter = new GeminiLiveAdapter(config.gemini);
   vi.spyOn(adapter as any, "createClient").mockReturnValue({ live: { connect } });
-  const opening = adapter.connect({ sessionId: "fixture", systemInstruction: "fixture", streamingConversation: options.streamingConversation, callbacks });
+  const connectVoice = (overrides: Partial<LiveModelConnectParams> = {}) => adapter.connect({
+    sessionId: "fixture", systemInstruction: "fixture", streamingConversation: options.streamingConversation,
+    enableDeviceResumption: options.deviceResumption, callbacks, ...overrides,
+  });
+  const opening = connectVoice();
   const initial = sockets[0]!;
   initial.open();
   initial.completeSetup();
-  return { opening, initial, sockets, callbacks };
+  return { opening, initial, sockets, callbacks, connectVoice };
 }
 
 describe("Gemini Live session resumption", () => {
+  it.each([false, true])("exports a settled checkpoint and blocks inherited tool IDs (streaming: %s)", async (streamingConversation) => {
+    const { opening, initial, sockets, callbacks, connectVoice } = setup({
+      enabled: false, deviceResumption: true, streamingConversation,
+    });
+    const session = await opening;
+    await session.sendText("start work");
+    initial.message(tool);
+    const call = callbacks.onEvent.mock.lastCall![0].call;
+    expect(session.getResumePoint?.()).toBeUndefined();
+    await session.sendToolResponse(call, { ok: true });
+    initial.turnComplete("device-handle");
+    initial.message({ serverContent: { inputTranscription: { text: "late final" } } });
+    const resumePoint = session.getResumePoint?.();
+    expect(resumePoint).toMatchObject({ handle: "device-handle", knownCalls: ["0:same"] });
+    await session.close();
+
+    callbacks.onEvent.mockClear();
+    const next = connectVoice({ resumePoint });
+    expect(sockets[1]?.config?.sessionResumption).toEqual({ handle: "device-handle" });
+    sockets[1]!.completeSetup();
+    await delay(400);
+    const resumed = await next;
+    expect(callbacks.onInitialResumption).toHaveBeenLastCalledWith("restored");
+    await resumed.sendText("continue");
+    sockets[1]!.message(tool);
+    sockets[1]!.message({ toolCall: { functionCalls: [{ id: "new", name: "list_background_tasks", args: {} }] } });
+    expect(callbacks.onEvent.mock.calls.flat()).toEqual([expect.objectContaining({
+      type: "tool_call", call: expect.objectContaining({ id: "0:new" }),
+    })]);
+    await resumed.close();
+  });
+
+  it.each(["configuration_changed", "provider_rejected"] as const)("starts fresh when context is %s", async (reason) => {
+    const { opening, initial, sockets, callbacks, connectVoice } = setup({ deviceResumption: true });
+    const session = await opening;
+    initial.turnComplete();
+    const resumePoint = session.getResumePoint?.();
+    expect(resumePoint).toBeDefined();
+    await session.close();
+    const next = connectVoice({ resumePoint, ...(reason === "configuration_changed" ? { systemInstruction: "changed" } : {}) });
+    if (reason === "provider_rejected") {
+      expect(sockets[1]?.config?.sessionResumption).toHaveProperty("handle");
+      sockets[1]!.closeFromProvider(1008, "Invalid session resumption handle");
+      await vi.advanceTimersByTimeAsync(0);
+    }
+    expect(sockets.at(-1)?.config?.sessionResumption).toEqual({});
+    sockets.at(-1)!.completeSetup();
+    const fresh = await next;
+    expect(callbacks.onInitialResumption).toHaveBeenLastCalledWith(reason);
+    await fresh.close();
+  });
+
   it.each([{ enabled: false }, { enterprise: true }])("retains existing close behavior with %j", async (options) => {
     const { opening, initial, sockets, callbacks } = setup(options);
     const session = await opening;

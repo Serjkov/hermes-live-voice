@@ -16,6 +16,7 @@ import type { TaskSupervisorPort } from "../../../application/live-gateway/ports
 import { buildVoiceTaskInstructions } from "../../../application/live-gateway/hermes-voice-instructions.js";
 import { LiveGatewaySession } from "../../../application/live-gateway/live-gateway-session.js";
 import { AudioDuckingController } from "../../../application/live-gateway/audio-ducking-controller.js";
+import { GeminiDeviceContextCache } from "../../../application/live-gateway/gemini-device-context.js";
 import { TaskSupervisor } from "../../../application/task-supervisor/task-supervisor.js";
 import type { LiveModelAdapter } from "../../../application/live-gateway/ports/realtime-model.port.js";
 import { HermesClient } from "../../outbound/hermes/hermes-runs.client.js";
@@ -40,6 +41,7 @@ const SERVER_SESSION_CLOSE_TIMEOUT_MS = 6_000;
 const SERVER_WEBSOCKET_CLOSE_GRACE_MS = 250;
 const SERVER_WEBSOCKET_FORCE_WAIT_MS = 1_000;
 const SERVER_HTTP_CLOSE_TIMEOUT_MS = 2_000;
+const MAX_PARKED_GEMINI_CONTEXTS = 64;
 
 export interface StartServerOptions {
   config: AppConfig;
@@ -143,6 +145,11 @@ export async function startServer({
   const musicConnection = directMusic ?? config.audioDucking?.music;
   const music = musicConnection && new MusicAssistantAdapter(musicConnection);
   const audioDucking = music && config.audioDucking && new AudioDuckingController(config.audioDucking, music, logger);
+  const isGeminiRelayEnabled = config.realtime.provider === "gemini";
+  const contextCache = isGeminiRelayEnabled && !config.gemini.enterprise && config.server.authToken
+    && config.server.geminiContextTtlMs > 0
+    ? new GeminiDeviceContextCache(config.server.geminiContextTtlMs, MAX_PARKED_GEMINI_CONTEXTS)
+    : undefined;
 
   const server = createServer(async (req, res) => {
     try {
@@ -161,8 +168,13 @@ export async function startServer({
   });
 
   const wss = new WebSocketServer({ noServer: true, maxPayload: clientWebSocketMaxPayload(config) });
+  const useDeviceContext = (req: IncomingMessage) =>
+    !req.headers.origin && contextCache && secureTokenEqual(bearerToken(req.headers.authorization), config.server.authToken!);
+  const useXiaozhiListening = (req: IncomingMessage) =>
+    !req.headers.origin && isGeminiRelayEnabled && (config.server.xiaozhiListenIdleMs > 0 || useDeviceContext(req));
   const supportsVoiceLifecycle = (req: IncomingMessage) =>
-    audioDucking !== undefined && req.headers[VOICE_LIFECYCLE_HEADER] === VOICE_LIFECYCLE_VERSION;
+    req.headers[VOICE_LIFECYCLE_HEADER] === VOICE_LIFECYCLE_VERSION
+    && (audioDucking !== undefined || useXiaozhiListening(req));
   wss.on("headers", (headers, req) => {
     if (supportsVoiceLifecycle(req)) headers.push(`${VOICE_LIFECYCLE_HEADER}: ${VOICE_LIFECYCLE_VERSION}`);
   });
@@ -205,6 +217,8 @@ export async function startServer({
         logger,
         ...(directMusic && music ? { directMusic: music.createSession(audioDucking) } : {}),
         ...(audioDucking && supportsVoiceLifecycle(req) ? { audioDucking } : {}),
+        ...(supportsVoiceLifecycle(req) && useXiaozhiListening(req) ? { xiaozhiListening: true } : {}),
+        ...(supportsVoiceLifecycle(req) && useDeviceContext(req) ? { geminiDeviceContexts: contextCache } : {}),
         ...(voiceHistory ? { captureVoiceHistory: () => voiceHistory.capture() } : {}),
       });
       sessions.add(session);
@@ -253,6 +267,7 @@ export async function startServer({
         // Stop accepting HTTP requests and WebSocket upgrades before waiting
         // for any client/provider cleanup.
         const httpClosing = closeHttpServer(server);
+        contextCache?.close();
         voiceHistory?.stop();
         // Session cleanup may take several seconds. Attach a rejection handler
         // immediately so an early server.close callback error cannot surface as
