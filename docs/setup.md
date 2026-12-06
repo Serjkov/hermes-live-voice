@@ -137,11 +137,14 @@ override the managed file. Enterprise/Vertex sessions keep their previous
 behavior.
 
 During recovery the client WebSocket, background task inbox, and voice history
-capture are kept. Repeat any speech or text sent during the interruption:
-input is dropped with a recoverable error rather than buffered or replayed.
-Between settled turns Gemini may restore the model context. An active or
-cancelled turn, an unusable handle, or unexpected output immediately after a
-resume can require a fresh model conversation instead. Explicit cancellation
+capture are kept. Input sent during recovery is dropped with a recoverable
+error. If audio was interrupted, end the microphone stream or wake Sunny again
+before repeating the request. The gateway drops the remainder of an interrupted
+stream rather than forwarding a partial command or replaying audio.
+Between settled turns Gemini may restore the model context from a current
+checkpoint. Without a current checkpoint, or if the handle is rejected or
+Gemini sends output before confirmed new input, the gateway starts a fresh
+model conversation. Explicit cancellation
 that replaces a streaming socket also starts a fresh Gemini conversation.
 Task inbox events still arrive during recovery; spoken task notices wait for
 new user input after a successful resume.
@@ -455,13 +458,30 @@ gateway instances for separate households. The trusted relay supplies the
 device ID, and everyone using that device shares its context. This does not
 perform speaker recognition.
 
-The in-memory window starts when the voice connection closes. If the relay
+The gateway keeps the latest usable checkpoint in memory for up to the
+configured TTL, starting when the voice connection closes. A cancelled
+activation or an activation with no new turn does not extend that window.
+Google documents two separate limits: a [handle can be used to resume for
+two hours after termination](https://ai.google.dev/gemini-api/docs/live-session#session-resumption),
+and [Google can retain the Live session state, including text and audio,
+for up to 24 hours](https://ai.google.dev/gemini-api/docs/zdr#customer-data-retention-and-achieving-zero-data-retention).
+Expiring or clearing the gateway's handle does not delete that server-side
+state. To disable Gemini resumption in both paths, set
+`HERMES_LIVE_GEMINI_CONTEXT_TTL_MS="0"` and
+`GEMINI_LIVE_SESSION_RESUMPTION="false"`.
+
+If the relay
 does not identify the device during startup, Gemini cannot provide or accept a
 safe checkpoint, the configuration changes, the window expires, or HLV
 restarts, the next Gemini conversation starts fresh. No audio is sent to
 Gemini while the speaker is in wake-word standby. Accepted Hermes background
 tasks continue, and pending spoken notices are eligible after the first user
-turn of the next connection. The task inbox remains the source of truth.
+turn of the next connection. A delivered, still-unread result offer can be
+answered after a successful resume. For Gemini, a notice is marked announced
+after a completed response with audio. A negotiated relay also uses its
+playback drain when available, with a bounded estimate otherwise. This
+cannot confirm what was physically heard; interrupted or unconfirmed notices
+remain in the inbox and may be offered again on a later activation.
 
 **Check on a test speaker.** Wake Sunny and ask a question with a long answer.
 Confirm that the speaker stays connected through playback and a spoken

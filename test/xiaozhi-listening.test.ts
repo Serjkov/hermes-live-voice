@@ -237,6 +237,18 @@ describe("Xiaozhi listening lifecycle", () => {
     expect(onIdle).toHaveBeenCalledExactlyOnceWith("idle");
   });
 
+  it("does not turn a late standard transcript without finished into a new request", () => {
+    const { listening } = createListening();
+    listening.observeInput(true, true);
+    const generation = listening.startResponse();
+    listening.completeResponse(generation, false);
+    listening.observeInput(undefined);
+    expect(listening.isUnsettled()).toBe(false);
+    listening.observeInput(false);
+    expect(listening.isUnsettled()).toBe(true);
+    listening.close();
+  });
+
   it("starts a fresh VAD window on reactivation and closes only on the current ended event", () => {
     const { listening, onIdle } = createListening();
     listening.observeSpeech("ACTIVITY_START");

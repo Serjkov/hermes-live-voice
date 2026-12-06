@@ -3,7 +3,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import type { AddressInfo } from "node:net";
 import { basename, dirname } from "node:path";
 import type { Duplex } from "node:stream";
-import { WebSocketServer } from "ws";
+import { WebSocket, WebSocketServer } from "ws";
 import {
   assertGatewayExposureConfig,
   assertHermesApiConfig,
@@ -205,7 +205,8 @@ export async function startServer({
     }
     // A detached relay may still be closing its provider when the same speaker
     // wakes again. Count open clients separately and bound concurrent cleanup.
-    if (wss.clients.size >= config.server.maxSessions || sessions.size >= config.server.maxSessions * 2) {
+    const activeClients = [...wss.clients].filter((client) => client.readyState === WebSocket.OPEN).length;
+    if (activeClients >= config.server.maxSessions || sessions.size >= config.server.maxSessions * 2) {
       socket.write("HTTP/1.1 503 Service Unavailable\r\nRetry-After: 5\r\n\r\n");
       socket.destroy();
       return;

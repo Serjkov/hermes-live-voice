@@ -166,11 +166,16 @@ interface NotificationSpeech {
   kind: "offer" | "automatic" | "announcement";
   isRetry: boolean;
   hasAudio: boolean;
+  playbackGeneration?: number;
+  isWaitingForPlayback?: true;
+  delivered?: Promise<boolean>;
+  confirmDelivery?: (delivered: boolean) => void;
 }
 
 interface ResultOffer {
   taskId: string;
   canRespond: boolean;
+  wasDelivered?: true;
   retryAt?: number;
 }
 
@@ -186,6 +191,7 @@ export class LiveGatewaySession {
   private xiaozhiResponseId?: string;
   private notifyRelayActivation?: () => void;
   private contextReservation?: NonNullable<ReturnType<GeminiDeviceContextCache["reserve"]>>;
+  private canReturnReservedContext = false;
   private contextDeviceId?: string;
   private contextConversationId?: string;
   private liveSession?: LiveModelSession;
@@ -211,6 +217,10 @@ export class LiveGatewaySession {
   private isProviderRecovering = false;
   private isAwaitingResumedInput = false;
   private didReportRecoveryInputLoss = false;
+  private isDroppingRecoveryAudio = false;
+  private relayAudioInteraction = 0;
+  private pendingProviderInputs = 0;
+  private pendingProviderAudio = 0;
   private lastProviderReconnectEpoch = 0;
   private streamingSessionEpoch = 0;
   private hasStreamingVoiceActivity = false;
@@ -222,6 +232,7 @@ export class LiveGatewaySession {
   private readonly pendingTaskRecords = new Map<string, TaskRecord>();
   private readonly pendingNotifications = new Map<string, TaskRecord>();
   private readonly claimedNotifications = new Map<string, TaskRecord>();
+  private readonly deliveredNotificationClaims = new Set<string>();
   private readonly notificationDeliveryAttempts = new Map<string, number>();
   private notificationFlushRunning = false;
   private notificationRetryTimer?: ReturnType<typeof setTimeout>;
@@ -394,9 +405,10 @@ export class LiveGatewaySession {
             }
           },
           canResume: () => this.readySent && !this.closing && !this.isVoiceBusyForNotification(false)
-            && this.pendingProviderToolCalls === 0 && !this.finalAgentVoice && this.providerPlaybackUntil <= Date.now()
+            && this.pendingProviderInputs === 0 && this.pendingProviderToolCalls === 0
+            && !this.finalAgentVoice && this.providerPlaybackUntil <= Date.now()
             && !this.xiaozhi?.isUnsettled(),
-          onRecovering: (interrupted) => this.startProviderRecovery(interrupted),
+          onRecovering: (interrupted, audioInterrupted) => this.startProviderRecovery(interrupted, audioInterrupted),
           onRecovered: (resumed) => this.finishProviderRecovery(resumed),
           onResumedInput: () => {
             this.isAwaitingResumedInput = false;
@@ -404,6 +416,12 @@ export class LiveGatewaySession {
           },
           onInitialResumption: (reason) => {
             this.isAwaitingResumedInput = reason === "restored";
+            if (reason === "configuration_changed" || reason === "provider_rejected") {
+              this.canReturnReservedContext = false;
+            }
+            if (reason !== "restored") {
+              this.send({ type: "log", level: "warn", message: "Gemini started a fresh conversation. Previous model context is unavailable." });
+            }
             this.deps.logger.info("Gemini device context selected", { sessionId: this.id, reason });
           },
           onEvent: (event) => {
@@ -509,11 +527,16 @@ export class LiveGatewaySession {
         }
       }
       this.readySent = true;
+      this.canReturnReservedContext = false;
       this.xiaozhi?.ready();
       const initialTaskSequences = new Map(initialTasks.map((record) => [record.taskId, record.sequence]));
+      const restoredOffers = new Set(this.isAwaitingResumedInput ? this.contextReservation?.context?.activeResultOfferTaskIds : []);
       for (const record of initialTasks) {
         const notification = projectTaskNotification(record);
         if (!record.notification.unread || !notification) continue;
+        if (record.status === "completed" && restoredOffers.has(record.taskId)) {
+          this.resultOffers.set(record.taskId, { taskId: record.taskId, canRespond: true, wasDelivered: true });
+        }
         this.send({
           type: "task.notification",
           taskId: record.taskId,
@@ -536,16 +559,17 @@ export class LiveGatewaySession {
       this.scheduleNotificationFlush();
     } catch (error) {
       providerSetup.abort();
-      this.releaseDeviceContext();
       void this.audioDucking?.close();
       void this.finishVoiceHistory();
-      if (this.pendingLiveConnect) {
+      if (!this.xiaozhi?.deviceId && this.pendingLiveConnect) {
         const lateConnect = this.pendingLiveConnect;
         this.pendingLiveConnect = undefined;
         void lateConnect.then((session) => this.closeProvider(session)).catch(() => undefined);
       }
-      if (connected) await this.closeProvider(connected).catch(() => undefined);
-      if (this.liveSession === connected) this.liveSession = undefined;
+      if (!this.xiaozhi?.deviceId) {
+        if (connected) await this.closeProvider(connected).catch(() => undefined);
+        if (this.liveSession === connected) this.liveSession = undefined;
+      }
       if (unsubscribe && this.unsubscribeTasks === unsubscribe) {
         unsubscribe();
         this.unsubscribeTasks = undefined;
@@ -567,6 +591,7 @@ export class LiveGatewaySession {
           message.id,
         );
         if (this.xiaozhi?.deviceId) void this.closeClientAfterCleanup(1011, "Xiaozhi voice setup failed");
+        else this.releaseDeviceContext();
       }
     } finally {
       providerEvents.length = 0;
@@ -577,17 +602,28 @@ export class LiveGatewaySession {
   async close(): Promise<void> {
     if (this.closePromise) return this.closePromise;
     const parkedAt = Date.now();
-    const resumePoint = this.contextDeviceId !== undefined && this.contextDeviceId === this.xiaozhi?.deviceId
+    const resumePoint = this.pendingProviderInputs === 0 && this.contextDeviceId !== undefined
+      && this.contextDeviceId === this.xiaozhi?.deviceId
       && this.contextConversationId === this.conversation.sessionId
       && this.contextReservation && this.readySent
       ? this.liveSession?.getResumePoint?.() : undefined;
+    const original = this.contextReservation?.context;
+    const activeResultOfferTaskIds = [...this.resultOffers.values()]
+      .filter((offer) => offer.wasDelivered && offer.canRespond).map((offer) => offer.taskId);
     this.closing = true;
     this.xiaozhi?.close();
     this.notifyRelayActivation?.();
     this.contextReservation?.markClosing();
     const releaseContext = (isProviderClosed = false) => {
-      this.releaseDeviceContext(isProviderClosed && resumePoint
-        ? { resumePoint, notificationToken: this.notificationToken, parkedAt } : undefined);
+      if (isProviderClosed && resumePoint) {
+        this.releaseDeviceContext({
+          resumePoint, notificationToken: this.notificationToken, activeResultOfferTaskIds,
+          parkedAt: original && (resumePoint.isUnchanged || original.resumePoint.handle === resumePoint.handle)
+            ? original.parkedAt : parkedAt,
+        });
+      } else {
+        this.releaseDeviceContext(this.canReturnReservedContext ? original : undefined);
+      }
     };
     this.closePromise = this.performClose(releaseContext).finally(() => releaseContext());
     return this.closePromise;
@@ -606,7 +642,10 @@ export class LiveGatewaySession {
           void this.close();
           this.client.close(reason === "stalled" ? 1011 : 1000, `Xiaozhi listening ${reason}`);
         },
-        () => this.scheduleNotificationFlush());
+        (isTentative) => {
+          if (isTentative) this.liveSession?.settleTentativeAudio?.();
+          this.scheduleNotificationFlush();
+        });
     }
     if (this.pendingRelayActivation) this.acceptVoiceLifecycle(this.pendingRelayActivation);
     this.pendingRelayActivation = undefined;
@@ -620,6 +659,15 @@ export class LiveGatewaySession {
       return;
     }
     this.audioDucking?.accept(message);
+    if (message.event.kind === "activated" && message.interaction > this.relayAudioInteraction) {
+      this.relayAudioInteraction = message.interaction;
+      this.isDroppingRecoveryAudio = false;
+    }
+    if (message.event.kind === "output_drained" && message.interaction === this.relayAudioInteraction &&
+        this.notificationSpeech?.isWaitingForPlayback &&
+        this.notificationSpeech.playbackGeneration === message.event.generation) {
+      this.waitForNotificationPlayback();
+    }
     if (this.xiaozhi?.deviceId) this.notifyRelayActivation?.();
   }
 
@@ -657,6 +705,7 @@ export class LiveGatewaySession {
     }
     if (this.contextReservation?.context) {
       this.notificationToken = this.contextReservation.context.notificationToken;
+      this.canReturnReservedContext = true;
       return;
     }
     let reason = "no_device_activation";
@@ -728,14 +777,24 @@ export class LiveGatewaySession {
       return;
     }
     const isProviderInput = message.type === "audio.input" || message.type === "audio.end" || message.type === "text.input";
+    const isAudio = message.type === "audio.input";
     const recoveryRequestId = message.type === "text.input" ? message.id : undefined;
+    if (message.type === "audio.end") this.isDroppingRecoveryAudio = false;
     if (isProviderInput && this.isProviderRecovering) {
+      if (message.type === "audio.end") return;
+      if (isAudio) this.isDroppingRecoveryAudio = true;
       this.reportRecoveryInputLoss(recoveryRequestId);
+      return;
+    }
+    if (isAudio && this.isDroppingRecoveryAudio) {
+      this.reportRecoveryInputLoss();
       return;
     }
     const providerEpoch = this.streamingSessionEpoch;
     this.pendingClientMessages += 1;
     this.pendingClientBytes += bytes;
+    if (isProviderInput) this.pendingProviderInputs += 1;
+    if (isAudio) this.pendingProviderAudio += 1;
     const isPreemptive = isPreemptiveClientControl(message, Boolean(this.liveSession));
     const traceQueueHead = !isPreemptive && this.deps.config.tasks.traceLifecycle;
     const processMessage = async () => {
@@ -755,6 +814,8 @@ export class LiveGatewaySession {
         if (traceQueueHead) this.clientQueueHead = undefined;
         this.pendingClientMessages -= 1;
         this.pendingClientBytes -= bytes;
+        if (isProviderInput) this.pendingProviderInputs -= 1;
+        if (isAudio) this.pendingProviderAudio -= 1;
       }
     };
     if (isPreemptive) {
@@ -1185,7 +1246,7 @@ export class LiveGatewaySession {
     });
   }
 
-  private startProviderRecovery(interrupted: boolean): void {
+  private startProviderRecovery(interrupted: boolean, audioInterrupted?: true): void {
     if (this.closing) return;
     this.isProviderRecovering = true;
     this.voiceToolTurn = undefined;
@@ -1194,6 +1255,7 @@ export class LiveGatewaySession {
     if (interrupted) this.xiaozhi?.cancelResponse();
     this.isAwaitingResumedInput = false;
     this.didReportRecoveryInputLoss = false;
+    if (audioInterrupted || this.pendingProviderAudio) this.isDroppingRecoveryAudio = true;
     this.lastProviderReconnectEpoch = ++this.streamingSessionEpoch;
     this.cancelPendingMusicTools();
     this.traceLifecycle("provider.reconnect_started", { interrupted });
@@ -1204,7 +1266,10 @@ export class LiveGatewaySession {
     this.hasStreamingVoiceActivity = false;
     this.clearStreamingPlayback();
     this.audioDucking?.failResponse();
-    this.fail("realtime_provider_turn_interrupted", new Error("Voice connection was interrupted. Repeat the unfinished request if needed."), true);
+    const message = this.isDroppingRecoveryAudio
+      ? "Voice connection was interrupted. End microphone input or wake Sunny again before repeating the request."
+      : "Voice connection was interrupted. Repeat the unfinished request if needed.";
+    this.fail("realtime_provider_turn_interrupted", new Error(message), true);
   }
 
   private finishProviderRecovery(resumed: boolean): void {
@@ -1213,6 +1278,7 @@ export class LiveGatewaySession {
     this.isAwaitingResumedInput = resumed;
     this.traceLifecycle("provider.reconnect_ready", { resumed });
     if (!resumed) {
+      this.resultOffers.clear();
       this.send({ type: "log", level: "warn", message: "Gemini reconnected with a fresh conversation. Previous model context is unavailable." });
     }
     this.scheduleNotificationFlush();
@@ -1221,7 +1287,10 @@ export class LiveGatewaySession {
   private reportRecoveryInputLoss(requestId?: string): void {
     if (this.didReportRecoveryInputLoss && !requestId) return;
     this.didReportRecoveryInputLoss = true;
-    this.fail("realtime_provider_input_dropped", new Error("Voice connection is recovering. Input was not sent; repeat the request when it reconnects."), true, requestId);
+    const message = this.isDroppingRecoveryAudio && !requestId
+      ? "Audio was interrupted. End microphone input or wake Sunny again before repeating the request."
+      : "Voice connection is recovering. Input was not sent; repeat the request when it reconnects.";
+    this.fail("realtime_provider_input_dropped", new Error(message), true, requestId);
   }
 
   private startAgentSpeech(turn: AgentTurn, speech: AgentTurnSpeech): void {
@@ -1631,6 +1700,7 @@ export class LiveGatewaySession {
     let taskId = stringArg(call, "task_id");
     let includeOutput = booleanArg(call, "include_output", false);
     const action = call.args.offer_action;
+    let offer: ResultOffer | undefined;
     if (action !== undefined) {
       if (!this.hasBackgroundSpeech() || (action !== "read" && action !== "later")
         || (call.args.task_id !== undefined && !taskId)) {
@@ -1640,12 +1710,8 @@ export class LiveGatewaySession {
       if (offers.length !== 1) {
         return { ok: false, error: "No exact result offer is active. Ask which background task the user means." };
       }
-      taskId = offers[0]!.taskId;
-      if (action === "later") {
-        this.dismissResultOffer(taskId, "later");
-        return { ok: true, spoken_response: "Okay, you can ask for it later." };
-      }
-      this.dismissResultOffer(taskId, "offer_read");
+      offer = offers[0]!;
+      taskId = offer.taskId;
       includeOutput = true;
     }
     if (!taskId) throw new Error("get_background_task requires task_id or offer_action.");
@@ -1653,10 +1719,18 @@ export class LiveGatewaySession {
       () => this.deps.taskSupervisor.get(this.ownerId!, taskId),
       "Unable to read that background task.",
     );
+    if (offer) {
+      if (task?.status !== "completed" || !task.notification.unread || this.resultOffers.get(taskId) !== offer) {
+        return { ok: false, error: "No exact result offer is active. Ask which background task the user means." };
+      }
+      this.dismissResultOffer(taskId, action === "later" ? "later" : "offer_read");
+      if (action === "later") return { ok: true, spoken_response: "Okay, you can ask for it later." };
+    }
     if (!task) return { ok: false, task_id: taskId, error: "Task not found. Ask which background task the user means." };
     if (includeOutput && task.status === "completed") {
       if (action === undefined) this.dismissResultOffer(taskId, "exact_read");
-      if (this.hasBackgroundSpeech() && task.notification.unread && task.notification.announcedAt === undefined) {
+      if (this.hasBackgroundSpeech() && task.notification.unread && task.notification.announcedAt === undefined &&
+          !this.notificationSpeech?.taskIds.includes(taskId)) {
         try {
           // An explicitly fetched result does not need a later spoken notice.
           await this.deps.taskSupervisor.markNotificationAnnounced(this.ownerId!, taskId);
@@ -2098,7 +2172,7 @@ export class LiveGatewaySession {
       this.voiceHistory?.accept(event);
       if ((event.speaker ?? "assistant") === "user") {
         this.audioDucking?.observeInputTranscript(event.final === true);
-        this.xiaozhi?.observeInput(event.final === true);
+        this.xiaozhi?.observeInput(event.final);
         if (speech?.isAcknowledged && !this.hasStreamingVoiceActivity && !this.userSpeaking) {
           this.cancelAgentTurn(true);
         }
@@ -2212,9 +2286,11 @@ export class LiveGatewaySession {
     // Gemini can send interim transcripts without a final speech event. Its
     // completed conversation turn is the fallback end of speech activity.
     if (this.deps.config.realtime.provider === "gemini" && event.scope !== "task_notification") this.userSpeaking = false;
-    if (event.scope !== "conversation") {
+    if (event.scope !== "conversation" && !(event.status === "completed" && event.isInteractionInProgress)) {
       const outcome = event.status === "cancelled" ? "interrupted" : event.status;
-      this.clearNotificationResponsePending(outcome);
+      if (outcome !== "completed" || !this.xiaozhi || !this.notificationSpeech?.hasAudio) {
+        this.clearNotificationResponsePending(outcome);
+      }
     }
     if (!wasNotification && this.finalAgentVoice && !event.isInteractionInProgress) {
       const wasSpoken = event.status === "completed" && this.finalAgentVoice.hasAudio;
@@ -2234,6 +2310,10 @@ export class LiveGatewaySession {
       const playbackGeneration = this.audioDucking?.completeResponse() ?? this.xiaozhiResponseGeneration;
       this.xiaozhi?.completeResponse(playbackGeneration, event.isInteractionInProgress === true,
         wasNotification || event.scope === "task_notification");
+      if (this.xiaozhi && event.scope !== "conversation" && this.notificationSpeech?.hasAudio) {
+        this.notificationSpeech.playbackGeneration = playbackGeneration ?? this.notificationSpeech.playbackGeneration;
+        if (!event.isInteractionInProgress) this.waitForNotificationPlayback();
+      }
       this.send({
         type: "response.completed",
         ...(responseId ? { responseId } : {}),
@@ -2473,35 +2553,17 @@ export class LiveGatewaySession {
       const { offerTaskId, ...notice } = this.hasBackgroundSpeech()
         ? buildGeminiTaskNotice(records)
         : { announcement: notificationDigest(records) };
-      await this.sendNotificationSpeech(records.map((record) => record.taskId), notice, offerTaskId);
+      const speech = await this.sendNotificationSpeech(records.map((record) => record.taskId), notice, offerTaskId);
+      const wasDelivered = speech.delivered === undefined || await speech.delivered;
       for (const record of records) {
-        try {
-          await this.deps.taskSupervisor.completeNotificationAnnouncement(
-            this.ownerId,
-            record.taskId,
-            this.id,
-          );
-          this.claimedNotifications.delete(record.taskId);
-          this.notificationDeliveryAttempts.delete(record.taskId);
-        } catch (error) {
-          this.releaseNotificationClaim(record.taskId);
-          if (!this.closing) {
-            // A submitted offer already has a separate interruption replay
-            // budget. Retrying its handoff here could speak it a third time.
-            if (record.taskId !== offerTaskId) this.retryNotification(record);
-            this.deps.logger.warn("failed to persist task notification announcement", {
-              sessionId: this.id,
-              taskId: record.taskId,
-              error: errorToMessage(error),
-            });
-          }
-        }
+        if (wasDelivered) await this.completeNotificationClaim(record, speech.delivered === undefined && record.taskId !== offerTaskId);
+        else this.releaseNotificationClaim(record.taskId);
       }
     } catch (error) {
       for (const record of records) {
         if (!this.claimedNotifications.has(record.taskId)) continue;
         this.releaseNotificationClaim(record.taskId);
-        if (!this.resultOffers.has(record.taskId)) this.retryNotification(record);
+        if (this.deps.config.realtime.provider !== "gemini" && !this.resultOffers.has(record.taskId)) this.retryNotification(record);
       }
       if (!this.closing) {
         this.deps.logger.warn("task notification speech delivery failed", {
@@ -2529,7 +2591,18 @@ export class LiveGatewaySession {
       // Consume the only replay before writing to Gemini, including ambiguous I/O failures.
       offer.retryAt = undefined;
       const { offerTaskId, ...notice } = buildGeminiTaskNotice([task]);
-      if (offerTaskId === offer.taskId) await this.sendNotificationSpeech([offer.taskId], notice, offerTaskId, true);
+      if (offerTaskId !== offer.taskId) return;
+      const claim = await this.deps.taskSupervisor.claimNotificationAnnouncement(this.ownerId!, task.taskId, this.id);
+      if (!claim.claimed) return;
+      this.claimedNotifications.set(task.taskId, claim.task);
+      try {
+        if (this.closing || this.resultOffers.get(offer.taskId) !== offer || this.isVoiceBusyForNotification() ||
+            this.notificationReadyAt() > Date.now()) return;
+        const speech = await this.sendNotificationSpeech([offer.taskId], notice, offerTaskId, true);
+        if (speech.delivered === undefined || await speech.delivered) await this.completeNotificationClaim(claim.task);
+      } finally {
+        this.releaseNotificationClaim(task.taskId);
+      }
     } catch {
       if (this.resultOffers.get(offer.taskId) === offer) offer.retryAt = undefined;
       this.traceLifecycle("notification.retry_failed", { taskId: offer.taskId });
@@ -2541,9 +2614,12 @@ export class LiveGatewaySession {
 
   private async sendNotificationSpeech(
     taskIds: string[], notice: { announcement: string; read_task_id?: string }, offerTaskId?: string, isRetry = false,
-  ): Promise<void> {
+  ): Promise<NotificationSpeech> {
     const kind = offerTaskId ? "offer" : notice.read_task_id ? "automatic" : "announcement";
     const speech: NotificationSpeech = { taskIds, offerTaskId, kind, isRetry, hasAudio: false };
+    if (this.deps.config.realtime.provider === "gemini") {
+      speech.delivered = new Promise((resolve) => { speech.confirmDelivery = resolve; });
+    }
     this.notificationSpeech = speech;
     this.audioDucking?.prepareNotification();
     this.voiceHistory?.suppressNotification();
@@ -2558,7 +2634,8 @@ export class LiveGatewaySession {
         "Realtime provider task notification did not settle before the safety deadline.",
       );
       for (const taskId of taskIds) this.traceLifecycle("notification.sent", { taskId, kind, isRetry });
-      if (this.notificationSpeech === speech) this.armNotificationResponseWatchdog();
+      if (this.notificationSpeech === speech && !speech.isWaitingForPlayback) this.armNotificationResponseWatchdog();
+      return speech;
     } catch (error) {
       if (this.notificationSpeech === speech) this.clearNotificationResponsePending("send_failed");
       throw error;
@@ -2594,6 +2671,32 @@ export class LiveGatewaySession {
           error: errorToMessage(error),
         });
       }
+    }
+  }
+
+  private async completeNotificationClaim(record: TaskRecord, retrySpeechOnFailure = false): Promise<void> {
+    try {
+      try {
+        await this.deps.taskSupervisor.completeNotificationAnnouncement(this.ownerId!, record.taskId, this.id);
+      } catch (error) {
+        if (!this.deliveredNotificationClaims.has(record.taskId)) throw error;
+        const renewed = await this.deps.taskSupervisor.claimNotificationAnnouncement(this.ownerId!, record.taskId, this.id);
+        if (renewed.claimed) {
+          await this.deps.taskSupervisor.completeNotificationAnnouncement(this.ownerId!, record.taskId, this.id);
+        } else if (renewed.task.notification.unread && renewed.task.notification.announcedAt === undefined) {
+          throw error;
+        }
+      }
+      this.claimedNotifications.delete(record.taskId);
+      this.notificationDeliveryAttempts.delete(record.taskId);
+    } catch (error) {
+      this.releaseNotificationClaim(record.taskId);
+      if (retrySpeechOnFailure) this.retryNotification(record);
+      this.deps.logger.warn("failed to persist task notification announcement", {
+        sessionId: this.id, taskId: record.taskId, error: errorToMessage(error),
+      });
+    } finally {
+      this.deliveredNotificationClaims.delete(record.taskId);
     }
   }
 
@@ -2694,7 +2797,9 @@ export class LiveGatewaySession {
       clearTimeout(this.notificationRetryTimer);
       this.notificationRetryTimer = undefined;
     }
-    for (const taskId of [...this.claimedNotifications.keys()]) this.releaseNotificationClaim(taskId);
+    for (const taskId of this.claimedNotifications.keys()) {
+      if (!this.deliveredNotificationClaims.has(taskId)) this.releaseNotificationClaim(taskId);
+    }
     this.pendingNotifications.clear();
     this.notificationDeliveryAttempts.clear();
     this.clearNotificationResponsePending();
@@ -2840,6 +2945,20 @@ export class LiveGatewaySession {
     this.notificationResponseTimer.unref?.();
   }
 
+  private waitForNotificationPlayback(): void {
+    const speech = this.notificationSpeech;
+    if (!speech || !this.xiaozhi) return;
+    speech.isWaitingForPlayback = true;
+    if (this.notificationResponseTimer) clearTimeout(this.notificationResponseTimer);
+    const remaining = this.xiaozhi.getPlaybackDeadline() - Date.now();
+    this.notificationResponseTimer = setTimeout(() => {
+      if (this.notificationSpeech !== speech) return;
+      this.clearNotificationResponsePending(remaining > MAX_PROVIDER_NOTIFICATION_RESPONSE_WAIT_MS ? "timed_out" : "completed");
+      this.scheduleNotificationFlush();
+    }, Math.max(0, Math.min(remaining, MAX_PROVIDER_NOTIFICATION_RESPONSE_WAIT_MS)));
+    this.notificationResponseTimer.unref?.();
+  }
+
   private deferBackgroundSpeech(): void {
     this.notificationQuietUntil = Math.max(Date.now() + GEMINI_NOTIFICATION_QUIET_MS, this.providerPlaybackUntil);
   }
@@ -2854,6 +2973,13 @@ export class LiveGatewaySession {
       this.notificationResponseTimer = undefined;
     }
     if (!speech) return;
+    const wasDelivered = outcome === "completed" && speech.hasAudio;
+    if (wasDelivered && speech.delivered) {
+      for (const taskId of speech.taskIds) {
+        if (this.claimedNotifications.has(taskId)) this.deliveredNotificationClaims.add(taskId);
+      }
+    }
+    speech.confirmDelivery?.(wasDelivered);
     if ((outcome === "send_failed" || outcome === "timed_out") && !speech.hasAudio && !this.providerResponseActive) {
       this.audioDucking?.failResponse();
     }
@@ -2862,8 +2988,8 @@ export class LiveGatewaySession {
       this.traceLifecycle("notification." + phase, { taskId, kind: speech.kind, hasAudio: speech.hasAudio, isRetry: speech.isRetry });
     }
     if (!speech.offerTaskId) return;
-    if (outcome === "completed" && speech.hasAudio) {
-      this.resultOffers.set(speech.offerTaskId, { taskId: speech.offerTaskId, canRespond: true });
+    if (wasDelivered) {
+      this.resultOffers.set(speech.offerTaskId, { taskId: speech.offerTaskId, canRespond: true, wasDelivered: true });
     } else if (outcome === "interrupted") {
       const taskId = speech.offerTaskId;
       const canRespond = speech.hasAudio || this.resultOffers.get(taskId)?.canRespond === true;

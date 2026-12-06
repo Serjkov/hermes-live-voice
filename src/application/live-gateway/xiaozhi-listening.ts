@@ -42,7 +42,7 @@ export class XiaozhiListening {
     private readonly sessionId: string,
     private readonly isSupervisedWorkActive: () => boolean,
     private readonly onEnd: (reason: ListeningEnd) => void,
-    private readonly onInputSettled: () => void,
+    private readonly onInputSettled: (isTentative?: true) => void,
   ) {}
 
   accept({ interaction, event }: VoiceLifecycleMessage): boolean {
@@ -102,12 +102,12 @@ export class XiaozhiListening {
     this.refresh();
   }
 
-  observeInput(isFinal: boolean, isText = false): void {
+  observeInput(isFinal: boolean | undefined, isText = false): void {
     const now = Date.now();
     // A bare final after a settled turn can be late, regardless of arrival time.
     // A real follow-up without START can still establish a turn with interim
     // transcription, a tool call, or assistant output.
-    if (isFinal && !isText && !this.hasInput && this.hasSettledTurn) {
+    if (isFinal !== false && !isText && !this.hasInput && this.hasSettledTurn) {
       if (this.idleMs) {
         const idleAt = Math.max(this.silenceSince, this.getPlaybackDeadline()) + this.idleMs;
         this.requestUntil = Math.min(now + UNCONFIRMED_RESPONSE_GRACE_MS, idleAt + UNCONFIRMED_RESPONSE_GRACE_MS);
@@ -115,7 +115,8 @@ export class XiaozhiListening {
       }
       return;
     }
-    if (!this.hasInput || isText || (!isFinal && (this.silentUntil > 0 || this.responseInputGeneration === this.inputGeneration))) {
+    if (!this.hasInput || isText || (isFinal === false &&
+        (this.silentUntil > 0 || this.responseInputGeneration === this.inputGeneration))) {
       this.beginInput();
     }
     this.hasInputEvidence = true;
@@ -241,7 +242,7 @@ export class XiaozhiListening {
     }
     if (!this.providerUntil && inputUntil && inputUntil <= now) {
       this.resetInput();
-      this.onInputSettled();
+      this.onInputSettled(true);
       if (this.isClosed) return;
     }
     const idleAt = this.idleMs ? Math.max(this.silenceSince, this.getPlaybackDeadline()) + this.idleMs : Infinity;

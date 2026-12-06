@@ -137,8 +137,11 @@ describe("live gateway WebSocket", () => {
     initial.resumePoint = checkpoint;
     const closing = deferred<void>();
     initial.closeBehavior = () => closing.promise;
+    // Keep the old socket in CLOSING even after the relay receives HLV's close frame.
+    const closeReply = vi.spyOn(first.socket, "close").mockImplementation(() => {});
     try {
-      await expect(first.messages.waitForClose()).resolves.toMatchObject({ code: 1000, reason: "Xiaozhi listening idle" });
+      await waitUntil(() => closeReply.mock.calls.length === 1);
+      expect(closeReply).toHaveBeenCalledWith(1000, Buffer.from("Xiaozhi listening idle"));
       expect(initial.closeCalls).toBe(1);
       const next = await openXiaozhiRelay(server, config);
       await next.messages.expectNone("session.ready", 50);
@@ -147,8 +150,132 @@ describe("live gateway WebSocket", () => {
       await next.messages.wait("session.ready");
       expect(provider.latest.params.resumePoint).toEqual(checkpoint);
     } finally {
+      closeReply.mockRestore();
+      first.socket.close();
       closing.resolve();
     }
+  });
+
+  it.each(["disconnect", "startup error"] as const)("returns a reserved checkpoint after %s without extending TTL", async (failure) => {
+    const config = testConfig({ server: {
+      authToken: "fixture-household-bearer", xiaozhiListenIdleMs: 0, geminiContextTtlMs: 30_000,
+    } });
+    config.realtime.provider = "gemini";
+    const provider = new RecordingLiveAdapter();
+    const server = await startTestServer({ config, hermes: new HermesHarness(), provider });
+    const first = await openXiaozhiRelay(server, config);
+    await first.messages.wait("session.ready");
+    const checkpoint = { handle: "fixture", namespace: 0, knownCalls: [], setupFingerprint: "fixture" };
+    provider.latest.resumePoint = checkpoint;
+    send(first.socket, { type: "voice.lifecycle", interaction: 1, event: { kind: "ended" } });
+    await first.messages.waitForClose();
+    const originalNow = Date.now;
+    let elapsed = 15_000;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => originalNow() + elapsed);
+    try {
+      const connect = vi.spyOn(provider, "connect");
+      const startup = deferred<LiveModelSession>();
+      connect.mockImplementationOnce(() => startup.promise);
+      const failed = await openXiaozhiRelay(server, config);
+      await waitUntil(() => connect.mock.calls.length === 1);
+      expect(connect.mock.calls[0]?.[0].resumePoint).toEqual(checkpoint);
+      if (failure === "disconnect") {
+        failed.socket.close();
+        await failed.messages.waitForClose();
+      }
+      startup.reject(new Error("fixture startup error"));
+      await failed.messages.waitForClose();
+
+      const empty = await openXiaozhiRelay(server, config);
+      await empty.messages.wait("session.ready");
+      expect(provider.latest.params.resumePoint).toEqual(checkpoint);
+      provider.latest.resumePoint = { ...checkpoint, handle: "rotated", isUnchanged: true };
+      send(empty.socket, { type: "voice.lifecycle", interaction: 1, event: { kind: "ended" } });
+      await empty.messages.waitForClose();
+      elapsed += 16_000;
+
+      const expired = await openXiaozhiRelay(server, config);
+      await expired.messages.wait("session.ready");
+      expect(provider.latest.params.resumePoint).toBeUndefined();
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("only reoffers a Gemini notice when audio delivery was unconfirmed", async () => {
+    const config = testConfig();
+    config.realtime.provider = "gemini";
+    const record = seededCompletedTask(defaultSessionKey, "Speech delivery", Date.now() - 1_000, "run_voice_delivery", false);
+    await seedTaskState(config, [record]);
+    const provider = new RecordingLiveAdapter();
+    const server = await startTestServer({ config, hermes: new HermesHarness(), provider });
+    const first = await readyClient(server.url, { expectedSnapshotReason: "reconnect" });
+    await provider.latest.notifications.wait();
+    expect(storedTask(config.tasks.stateFile, record.taskId)?.notification?.announcedAt).toBeUndefined();
+    provider.emit({ type: "response", status: "completed" }); // No audio was produced.
+    await first.messages.wait("response.completed");
+    first.socket.close();
+    await first.messages.waitForClose();
+
+    const second = await readyClient(server.url, { expectedSnapshotReason: "reconnect" });
+    await provider.latest.notifications.wait();
+    provider.emit({ type: "response", status: "started" });
+    provider.emit({ type: "audio", audio: { data: "AAA=", mimeType: "audio/pcm;rate=24000" } });
+    provider.emit({ type: "response", status: "completed", isInteractionInProgress: true });
+    await second.messages.wait("response.completed");
+    expect(storedTask(config.tasks.stateFile, record.taskId)?.notification?.announcedAt).toBeUndefined();
+    provider.emit({ type: "response", status: "completed" });
+    await waitUntil(() => storedTask(config.tasks.stateFile, record.taskId)?.notification?.announcedAt !== undefined);
+    second.socket.close();
+    await second.messages.waitForClose();
+    await readyClient(server.url, { expectedSnapshotReason: "reconnect" });
+    expect(provider.latest.notificationCalls).toEqual([]);
+  });
+
+  it("restores only a delivered, still-unread Hermes offer and keeps its notification token", async () => {
+    const config = testConfig({ server: {
+      authToken: "fixture-household-bearer", xiaozhiListenIdleMs: 0, geminiContextTtlMs: 300_000,
+    } });
+    config.realtime.provider = "gemini";
+    const hermes = new HermesHarness();
+    const provider = new RecordingLiveAdapter();
+    provider.sessionFactory = (params) => {
+      const session = new RecordingLiveSession(params);
+      if (params.resumePoint) params.callbacks.onInitialResumption?.("restored");
+      return session;
+    };
+    const server = await startTestServer({ config, hermes, provider });
+    const first = await openXiaozhiRelay(server, config);
+    await first.messages.wait("session.ready");
+    const taskId = await submitVoiceTask(provider, "Offer to retain", "offer");
+    provider.emit({ type: "response", status: "completed" });
+    await waitUntil(() => hermes.startCalls.length === 1);
+    hermes.complete(hermes.runIdForInput("Offer to retain"), "Result to retain");
+    expect((await provider.latest.notifications.wait()).announcement).toContain("Would you like");
+    const firstInstruction = provider.latest.params.systemInstruction;
+    const checkpoint = { handle: "fixture", namespace: 0, knownCalls: [], setupFingerprint: "fixture" };
+    provider.latest.resumePoint = checkpoint;
+    const startedCount = first.messages.observed.filter(({ type }) => type === "response.completed").length;
+    emitGeminiSpeech(provider, 100);
+    await waitUntil(() => first.messages.observed.filter(({ type }) => type === "response.completed").length > startedCount);
+    const completion = first.messages.observed.filter(({ type }) => type === "response.completed").at(-1)!;
+    expect(storedTask(config.tasks.stateFile, taskId)?.notification?.announcedAt).toBeUndefined();
+    send(first.socket, { type: "voice.lifecycle", interaction: 1, event: {
+      kind: "output_drained", generation: completion.playbackGeneration,
+    } });
+    await waitUntil(() => storedTask(config.tasks.stateFile, taskId)?.notification?.announcedAt !== undefined);
+    send(first.socket, { type: "voice.lifecycle", interaction: 1, event: { kind: "ended" } });
+    await first.messages.waitForClose();
+
+    const second = await openXiaozhiRelay(server, config);
+    await second.messages.wait("session.ready");
+    expect(provider.latest.params.resumePoint).toEqual(checkpoint);
+    expect(provider.latest.params.systemInstruction).toBe(firstInstruction);
+    await expect(callVoiceTool(provider, "read_resumed_offer", "get_background_task", { offer_action: "read" }))
+      .resolves.toMatchObject({ ok: true, task: { taskId, result: { output: "Result to retain" } } });
+    expect(provider.latest.notificationCalls).toEqual([]);
+    await expect(callVoiceTool(provider, "read_already_resolved", "get_background_task", { offer_action: "read" }))
+      .resolves.toMatchObject({ ok: false });
   });
 
   it("keeps the task running when the current relay interaction explicitly ends", async () => {
@@ -2724,8 +2851,16 @@ describe("realtime provider lifecycle boundaries", () => {
     expect(resumed.session.sendRealtimeInput).not.toHaveBeenCalled();
     resumed.setup();
     await new Promise<void>((resolve) => setTimeout(resolve, 400));
+    send(client.socket, { type: "audio.input", data: "AAI=", mimeType: "audio/pcm;rate=16000" });
     send(client.socket, { type: "text.input", text: "New request after recovery" });
     await waitUntil(() => resumed.session.sendRealtimeInput.mock.calls.length === 1);
+    expect(resumed.session.sendRealtimeInput.mock.calls[0]).toEqual([{ text: "New request after recovery" }]);
+    send(client.socket, { type: "audio.end" });
+    send(client.socket, { type: "audio.input", data: "AAM=", mimeType: "audio/pcm;rate=16000" });
+    await waitUntil(() => resumed.session.sendRealtimeInput.mock.calls.length === 3);
+    expect(resumed.session.sendRealtimeInput.mock.calls.slice(1)).toEqual([
+      [{ audioStreamEnd: true }], [{ audio: { data: "AAM=", mimeType: "audio/pcm;rate=16000" } }],
+    ]);
     resumed.message({ toolCall: { functionCalls: [call] } });
     resumed.message({ serverContent: { inputTranscription: { text: "Transcribed after recovery", finished: true } } });
     await client.messages.wait("transcript.delta");
@@ -2736,6 +2871,14 @@ describe("realtime provider lifecycle boundaries", () => {
     expect(capture).toHaveBeenCalledTimes(1);
     expect(history.finish).not.toHaveBeenCalled();
     expect(client.socket.readyState).toBe(WebSocket.OPEN);
+
+    // Identical content is allowed when the user explicitly asks again.
+    send(client.socket, { type: "text.input", text: "Please run the same assignment again" });
+    await waitUntil(() => resumed.session.sendRealtimeInput.mock.calls.length === 4);
+    resumed.message({ toolCall: { functionCalls: [backgroundTaskCall("intentional_repeat", "Isolated background assignment")] } });
+    await waitUntil(() => resumed.session.sendToolResponse.mock.calls.length === 1);
+    expect(resumed.session.sendToolResponse.mock.calls[0]![0].functionResponses[0].response)
+      .toMatchObject({ ok: true, task_id: expect.not.stringMatching(`^${taskId}$`) });
   });
 
   it("keeps accepted Hermes work durable when the realtime provider dies", async () => {
