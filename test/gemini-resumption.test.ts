@@ -192,6 +192,24 @@ describe("Gemini Live session resumption", () => {
     await session.close();
   });
 
+  it("falls back once even when the resumed socket rejects the handle after setup", async () => {
+    const { opening, initial, sockets, callbacks } = setup();
+    const session = await opening;
+    initial.turnComplete();
+    initial.closeFromProvider(1006);
+    await vi.advanceTimersByTimeAsync(0);
+    sockets[1]!.completeSetup();
+    await delay(400);
+    sockets[1]!.closeFromProvider(1008, "Invalid session resumption handle");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sockets[2]?.config?.sessionResumption).toEqual({});
+    sockets[2]!.completeSetup();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(callbacks.onRecovered).toHaveBeenLastCalledWith(false);
+    expect(callbacks.onClose).not.toHaveBeenCalled();
+    await session.close();
+  });
+
   it("exposes the accepted checkpoint for an empty wake without treating rotation as a new turn", async () => {
     const { opening, initial, sockets, connectVoice } = setup({ deviceResumption: true });
     const original = await opening;

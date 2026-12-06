@@ -112,7 +112,7 @@ export class GeminiRecoveringSession implements LiveModelSession {
       connection.hasUnsettledAudio = true;
       this.invalidateCheckpoint(connection);
     }
-    await connection.session.sendRealtimeAudio(audio);
+    if (await connection.session.sendRealtimeAudio(audio) === false || this.current !== connection) return false;
   }
 
   async sendText(text: string): Promise<void | false> {
@@ -222,7 +222,7 @@ export class GeminiRecoveringSession implements LiveModelSession {
       signal,
       acceptMessage: (message, activity) => this.acceptMessage(connection, message, activity),
       onEvent: (event) => this.forwardEvent(connection, event),
-      onClose: (event) => this.onClose(connection, classifyClose(event, connection.resumed && !connection.session)),
+      onClose: (event) => this.onClose(connection, classifyClose(event, connection.isAwaitingUserInput)),
       onError: (event) => {
         // ws follows transport errors with a close; it may carry a more useful
         // provider reason. HTTP handshake refusal has no Live close reason.
@@ -404,7 +404,8 @@ export class GeminiRecoveringSession implements LiveModelSession {
       this.retire(connection);
       this.callbacks.onClose?.();
     } else {
-      this.startRecovery(connection, shouldClose, reason === "unsafe_output");
+      this.startRecovery(connection, shouldClose,
+        reason === "unsafe_output" || reason === "handle_rejected" || reason === "already_connected");
     }
   }
 
