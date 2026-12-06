@@ -136,6 +136,8 @@ export class MusicAssistantAdapter implements PlayerVolumePort {
         await operation.loadTools();
         const { result, selected } = await this.perform(request, operation, context.selected?.id);
         if (selected) context.selected = selected;
+        if (selected && (request.tool === "music_play"
+          || (request.tool === "music_control" && request.args.action === "resume"))) volumePolicy?.refresh(selected.id);
         return { response: { ok: true, ...result }, metrics: operation.metrics };
       });
     } catch (error) {
@@ -146,7 +148,10 @@ export class MusicAssistantAdapter implements PlayerVolumePort {
         : new MusicError(deadline.aborted ? "timeout" : "unavailable", "Music control is temporarily unavailable.", true);
       const fallbackPlayer = operation.fallbackPlayer || request.args.player || context.selected?.name || this.config.defaultPlayer;
       const canChoosePlayer = Boolean(fallbackPlayer || (request.tool === "music_status" && request.args.list_players));
-      const fallbackRequest = reason.canFallback && canChoosePlayer && !cancelled.aborted
+      // Hermes cannot honor the temporary-volume policy if MCP failed before
+      // we could identify the base or record an explicit change.
+      const needsVolumePolicy = volumePolicy !== undefined && request.tool === "music_volume";
+      const fallbackRequest = reason.canFallback && canChoosePlayer && !cancelled.aborted && !needsVolumePolicy
         ? formatFallbackRequest(request, fallbackPlayer) : undefined;
       return {
         response: { ok: false, code: reason.code, error: reason.message },
@@ -365,11 +370,16 @@ export class MusicAssistantAdapter implements PlayerVolumePort {
     }
     const step = Math.min(100, Math.abs(args.level ?? DEFAULT_VOLUME_STEP));
     const current = operation.volumePolicy ? operation.volumePolicy.getUserLevel(player) : player.volume;
-    if (action !== "set" && current === undefined) throw new MusicError("unsupported", "The current volume is unavailable.", true);
+    if (action !== "set" && current === undefined) {
+      if (operation.volumePolicy) {
+        throw new MusicError("volume_unconfirmed", "The current volume is uncertain. Please specify an exact level.");
+      }
+      throw new MusicError("unsupported", "The current volume is unavailable.", true);
+    }
     const target = action === "set" ? args.level! : (current ?? 0) + (action === "down" ? -step : step);
     const level = Math.min(100, Math.max(0, Math.round(target)));
     if (operation.volumePolicy) {
-      await operation.volumePolicy.setUserLevel(player.id, level, (effective, beforeSend) =>
+      await operation.volumePolicy.setUserLevel(player, level, (effective, beforeSend) =>
         this.setPlayerVolume(operation, player, { level: effective }, beforeSend));
     } else await this.setPlayerVolume(operation, player, { level });
     return { volume: level };

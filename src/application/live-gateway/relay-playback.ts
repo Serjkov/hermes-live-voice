@@ -1,0 +1,2 @@
+export const CLIENT_PLAYBACK_MARGIN_MS = 500;
+export const OUTPUT_DRAIN_GRACE_MS = 5_000;

@@ -22,6 +22,7 @@ import type { LiveModelAdapter } from "../../../application/live-gateway/ports/r
 import { HermesClient } from "../../outbound/hermes/hermes-runs.client.js";
 import { LocalVoiceHistory } from "../../outbound/hermes/local-voice-history.js";
 import { MusicAssistantAdapter } from "../../outbound/mcp/music-assistant.adapter.js";
+import { FileDuckingJournal } from "../../outbound/mcp/file-ducking-journal.js";
 import { createLiveModelAdapter } from "../../outbound/realtime/factory.js";
 import { FileTaskStore } from "../../outbound/task-store/file-task-store.js";
 import type { Logger } from "../../../logger.js";
@@ -144,7 +145,10 @@ export async function startServer({
   const directMusic = config.realtime.provider === "gemini" ? config.directMusic : undefined;
   const musicConnection = directMusic ?? config.audioDucking?.music;
   const music = musicConnection && new MusicAssistantAdapter(musicConnection);
-  const audioDucking = music && config.audioDucking && new AudioDuckingController(config.audioDucking, music, logger);
+  const audioDucking = music && musicConnection && config.audioDucking && new AudioDuckingController(
+    config.audioDucking, music, logger, new FileDuckingJournal(config.tasks.stateFile, musicConnection.url),
+  );
+  await audioDucking?.load();
   const isGeminiRelayEnabled = config.realtime.provider === "gemini";
   const contextCache = isGeminiRelayEnabled && !config.gemini.enterprise && config.server.authToken
     && config.server.geminiContextTtlMs > 0
@@ -262,6 +266,7 @@ export async function startServer({
   const url = `http://${config.server.host}:${port}`;
   logger.info("hermes-live listening", { url });
   voiceHistory?.start();
+  audioDucking?.recover();
 
   let closePromise: Promise<void> | undefined;
   const close = (): Promise<void> => {

@@ -71,7 +71,9 @@ export async function startMusicMcpFixture(options: { builtin?: boolean; token?:
     radio: [{ uri: "library://radio/fm", name: "Fictional FM" }] as Args[],
   };
   let session: string | undefined;
-  const switches = { offline: false, hangTool: "", blackoutReads: false };
+  const switches = { offline: false, hangTool: "", blackoutReads: false, deferVolumeWrite: false };
+  const pendingVolumeWrites: (() => void)[] = [];
+  let inspectVolumeWrite: (() => Promise<void>) | undefined;
   const server = createServer(async (req, res) => {
     if (options.token && req.headers.authorization !== `Bearer ${options.token}`) {
       res.writeHead(401).end();
@@ -117,6 +119,9 @@ export async function startMusicMcpFixture(options: { builtin?: boolean; token?:
     }
     const name = params.name as string;
     const args = params.arguments as Args;
+    if (args.level !== undefined && ["set_volume", "volume_volume_set", "volume_group_volume_set"].includes(name)) {
+      await inspectVolumeWrite?.();
+    }
     calls.push({ name, args });
     const result = runTool(name, args);
     if (switches.hangTool === name || (switches.blackoutReads && name.includes("search"))) return;
@@ -131,6 +136,8 @@ export async function startMusicMcpFixture(options: { builtin?: boolean; token?:
   const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/mcp/v1`;
   return {
     url, calls, methods, catalog, switches, toolSchemas, terminated,
+    applyDelayedVolumeWrites: () => pendingVolumeWrites.splice(0).forEach((apply) => apply()),
+    inspectVolumeWrites: (inspect: () => Promise<void>) => { inspectVolumeWrite = inspect; },
     expireSession: () => { session = undefined; },
     close: async () => {
       server.closeAllConnections();
@@ -171,8 +178,12 @@ export async function startMusicMcpFixture(options: { builtin?: boolean; token?:
       case "volume_volume_mute": {
         const target = lookupPlayer(args);
         if (target && args.level !== undefined) {
-          if (typeof target.group_volume === "number") target.group_volume = args.level;
-          if (name !== "volume_group_volume_set" && target.volume_level != null) target.volume_level = args.level;
+          const apply = () => {
+            if (typeof target.group_volume === "number") target.group_volume = args.level;
+            if (name !== "volume_group_volume_set" && target.volume_level != null) target.volume_level = args.level;
+          };
+          if (switches.deferVolumeWrite) pendingVolumeWrites.push(apply);
+          else apply();
         }
         if (target && args.muted !== undefined) target.volume_muted = args.muted;
         return undefined;

@@ -719,6 +719,54 @@ describe("live gateway WebSocket", () => {
     }
   });
 
+  it("reconciles volume while a rejected idle Gemini resume falls back on the same relay", async () => {
+    const music = await startMusicMcpFixture();
+    try {
+      const speaker = music.catalog.players[0]!;
+      Object.assign(speaker, { state: "playing", volume_level: 60 });
+      const config = testConfig({ server: { providerReadyTimeoutMs: 2_000, xiaozhiListenIdleMs: 20_000 } });
+      config.realtime.provider = "gemini";
+      config.gemini.apiKey = "fixture";
+      config.gemini.sessionResumption = true;
+      config.audioDucking = duckingConfig(music.url);
+      const provider = new GeminiLiveAdapter(config.gemini);
+      const transports: LiveConnectParameters[] = [];
+      vi.spyOn(provider as any, "createClient").mockReturnValue({ live: { connect: async (params: LiveConnectParameters) => {
+        transports.push(params);
+        params.callbacks.onopen?.();
+        return {
+          sendRealtimeInput: vi.fn(),
+          close: () => params.callbacks.onclose?.({ code: 1000, reason: "" } as CloseEvent),
+        };
+      } } });
+      const server = await startTestServer({ config, hermes: new HermesHarness(), provider });
+      const { socket, messages } = await openXiaozhiRelay(server, config);
+      await messages.wait("session.ready");
+      await vi.waitFor(() => expect(speaker.volume_level).toBe(15));
+      const original = transports[0]!;
+      original.callbacks.onmessage({ serverContent: { turnComplete: true } } as LiveServerMessage);
+      original.callbacks.onmessage({ sessionResumptionUpdate: { resumable: true, newHandle: "ducking-fixture" } } as LiveServerMessage);
+      const completed = await messages.wait("response.completed");
+      send(socket, { type: "voice.lifecycle", interaction: 1, event: {
+        kind: "output_drained", generation: completed.playbackGeneration,
+      } });
+      original.callbacks.onclose?.({ code: 1006, reason: "" } as CloseEvent);
+      await vi.waitFor(() => expect(transports[1]?.config?.sessionResumption).toEqual({ handle: "ducking-fixture" }));
+      await vi.waitFor(() => expect(speaker.volume_level).toBe(60));
+      transports[1]!.callbacks.onclose?.({ code: 1008, reason: "session not found" } as CloseEvent);
+      await vi.waitFor(() => expect(transports[2]?.config?.sessionResumption).toEqual({}));
+      original.callbacks.onmessage({ voiceActivity: { type: "ACTIVITY_START" } } as unknown as LiveServerMessage);
+      transports[2]!.callbacks.onmessage({ voiceActivity: { type: "ACTIVITY_START" } } as unknown as LiveServerMessage);
+      await vi.waitFor(() => expect(speaker.volume_level).toBe(15));
+      socket.close();
+      await vi.waitFor(() => expect(speaker.volume_level).toBe(60));
+      expect(music.calls.filter(({ name }) => name === "volume_volume_set").map(({ args }) => args.level))
+        .toEqual([15, 60, 15, 60]);
+    } finally {
+      await music.close();
+    }
+  });
+
   it.each([false, true])("keeps Direct Music scoped to negotiated tools and preserves unrelated audio (silent success: %s)", async (silentSuccess) => {
     const music = await startMusicMcpFixture();
     try {

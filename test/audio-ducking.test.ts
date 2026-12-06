@@ -26,6 +26,7 @@ class PlayerFixture implements PlayerVolumePort {
   readonly reads: string[] = [];
   isOffline = false;
   hasLostReceipt = false;
+  hasDroppedWrite = false;
   beforeRead?: Promise<void>;
   beforeWrite?: Promise<void>;
   afterWrite?: Promise<void>;
@@ -40,9 +41,9 @@ class PlayerFixture implements PlayerVolumePort {
       await this.beforeWrite;
       beforeSend();
       this.writes.push([playerId, level]);
-      if (player && !this.hasDelayedFeedback) player.volume = level;
+      if (player && !this.hasDelayedFeedback && !this.hasDroppedWrite) player.volume = level;
       await this.afterWrite;
-      if (this.hasLostReceipt) throw new Error("unknown outcome");
+      if (this.hasLostReceipt || this.hasDroppedWrite) throw new Error("unknown outcome");
     });
   }
 }
@@ -110,6 +111,7 @@ describe("audio ducking", () => {
     session.accept(activate());
     await vi.advanceTimersByTimeAsync(0);
     const generation = session.beginResponse();
+    session.observeOutput(300);
     session.completeResponse();
     await vi.advanceTimersByTimeAsync(playbackAndIdleMs);
     expect(players.writes).toEqual([["a", 15]]);
@@ -137,6 +139,7 @@ describe("audio ducking", () => {
     await vi.advanceTimersByTimeAsync(playbackAndIdleMs * 2);
     expect(players.writes).toEqual([["a", 15]]);
     const final = session.beginResponse();
+    session.observeOutput(300);
     session.completeResponse();
     session.accept(drain(final)); // The previous interaction cannot release the current one.
     await vi.advanceTimersByTimeAsync(playbackAndIdleMs);
@@ -183,6 +186,15 @@ describe("audio ducking", () => {
     expect(players.writes).toEqual([["a", 15], ["b", 10], ["b", 40]]);
     await second.close();
     expect(players.writes.at(-1)).toEqual(["a", 60]);
+  });
+
+  it("does not turn a quiet but positive volume into mute", async () => {
+    players.players.get("a")!.volume = 2;
+    const session = controller.createSession("quiet");
+    session.accept(activate());
+    await vi.advanceTimersByTimeAsync(0);
+    await session.close();
+    expect(players.writes).toEqual([["a", 1], ["a", 2]]);
   });
 
   it.each([
@@ -235,7 +247,9 @@ describe("audio ducking", () => {
     await vi.advanceTimersByTimeAsync(0);
     await session.close();
     expect(players.writes).toEqual([["a", 15], ["a", 60]]);
+    await vi.advanceTimersByTimeAsync(1_000);
     expect(players.reads).toEqual(["a", "a", "a"]);
+    expect(players.writes).toEqual([["a", 15], ["a", 60]]);
   });
 
   it("cancels a restore superseded before its write", async () => {
@@ -274,7 +288,7 @@ describe("audio ducking", () => {
     await next.close();
   });
 
-  it("uses the original level after acknowledged restore even when the next session sees stale feedback", async () => {
+  it("does not use a historical base for relative commands while restore feedback is ambiguous", async () => {
     const first = controller.createSession("first");
     first.accept(activate());
     await vi.advanceTimersByTimeAsync(0);
@@ -282,7 +296,7 @@ describe("audio ducking", () => {
     await first.close();
     const speaker = players.players.get("a")!;
     expect(speaker.volume).toBe(15);
-    expect(controller.getUserLevel(speaker)).toBe(60);
+    expect(controller.getUserLevel(speaker)).toBeUndefined();
 
     await vi.advanceTimersByTimeAsync(716);
     const next = controller.createSession("next");
@@ -306,6 +320,11 @@ describe("audio ducking", () => {
     next.accept(activate());
     await vi.advanceTimersByTimeAsync(0);
     await next.close();
+    expect(players.writes).toEqual([["a", 15], ["a", 60]]);
+    const later = controller.createSession("later");
+    later.accept(activate());
+    await vi.advanceTimersByTimeAsync(0);
+    await later.close();
     expect(players.writes).toEqual([["a", 15], ["a", 60], ["a", 11], ["a", 44]]);
   });
 
@@ -332,10 +351,12 @@ describe("audio ducking", () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(controller.getUserLevel(speaker)).toBe(60);
     speaker.volume = 15;
-    await players.withPlayerVolume("a", async (_player, setLevel) => controller.setUserLevel("a", 40, setLevel));
+    await players.withPlayerVolume("a", async (player, setLevel) => controller.setUserLevel(player!, 40, setLevel));
+    expect(controller.getUserLevel(speaker)).toBeUndefined();
+    speaker.volume = 10;
     expect(controller.getUserLevel(speaker)).toBe(40);
-    await players.withPlayerVolume("a", async (_player, setLevel) => controller.setUserLevel("a", 48, setLevel));
-    expect(controller.getUserLevel(speaker)).toBe(48);
+    await players.withPlayerVolume("a", async (player, setLevel) => controller.setUserLevel(player!, 48, setLevel));
+    expect(controller.getUserLevel(speaker)).toBeUndefined();
     const closing = session.close();
     await vi.advanceTimersByTimeAsync(0);
     expect(players.writes).toEqual([["a", 15], ["a", 10], ["a", 12]]);
@@ -344,6 +365,78 @@ describe("audio ducking", () => {
     await vi.advanceTimersByTimeAsync(250);
     await closing;
     expect(players.writes).toEqual([["a", 15], ["a", 10], ["a", 12], ["a", 48]]);
+  });
+
+  it.each(["offline", "missing", "muted", "grouped", "powered_off"] as const)(
+    "keeps the original level through %s during release", async (failure) => {
+      const session = controller.createSession("temporarily-unavailable");
+      session.accept(activate());
+      await vi.advanceTimersByTimeAsync(0);
+      const speaker = players.players.get("a")!;
+      players.isOffline = failure === "offline";
+      if (failure === "missing") players.players.delete("a");
+      speaker.muted = failure === "muted";
+      speaker.isGroupMember = failure === "grouped";
+      speaker.powered = failure !== "powered_off";
+      await session.close();
+      expect(players.writes).toEqual([["a", 15]]);
+      players.isOffline = speaker.muted = speaker.isGroupMember = false;
+      speaker.powered = true;
+      players.players.set("a", speaker);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(players.writes).toEqual([["a", 15], ["a", 60]]);
+    },
+  );
+
+  it.each([false, true])("restores a late duck after its feedback window (lost receipt: %s)", async (hasLostReceipt) => {
+    players.hasDelayedFeedback = true;
+    players.hasLostReceipt = hasLostReceipt;
+    const session = controller.createSession("late-write");
+    session.accept(activate());
+    await vi.advanceTimersByTimeAsync(0);
+    await session.close();
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(players.writes).toEqual([["a", 15]]);
+    players.players.get("a")!.volume = 15;
+    players.hasDelayedFeedback = players.hasLostReceipt = false;
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(players.writes).toEqual([["a", 15], ["a", 60]]);
+  });
+
+  it("retains a lost restore without retrying it or treating its level as a new baseline", async () => {
+    const session = controller.createSession("lost-restore");
+    session.accept(activate());
+    await vi.advanceTimersByTimeAsync(0);
+    players.hasDroppedWrite = true;
+    await session.close();
+    players.hasDroppedWrite = false;
+    await vi.advanceTimersByTimeAsync(15_000);
+    const next = controller.createSession("next");
+    next.accept(activate());
+    await vi.advanceTimersByTimeAsync(0);
+    await next.close();
+    expect(players.writes).toEqual([["a", 15], ["a", 60]]);
+    expect(controller.getUserLevel(players.players.get("a")!)).toBeUndefined();
+  });
+
+  it("does not restore the old base or re-duck a late write after a conflicting manual change", async () => {
+    const speaker = players.players.get("a")!;
+    players.hasDelayedFeedback = players.hasLostReceipt = true;
+    const session = controller.createSession("late-write-with-manual-change");
+    session.accept(activate());
+    await vi.advanceTimersByTimeAsync(0);
+    await session.close();
+    speaker.volume = 35;
+    await vi.advanceTimersByTimeAsync(3_000);
+    speaker.volume = 15; // Music Assistant ultimately applies the earlier write.
+    players.hasDelayedFeedback = players.hasLostReceipt = false;
+    await vi.advanceTimersByTimeAsync(15_000);
+    const next = controller.createSession("next");
+    next.accept(activate());
+    await vi.advanceTimersByTimeAsync(0);
+    await next.close();
+    expect(players.writes).toEqual([["a", 15]]);
+    expect(controller.getUserLevel(speaker)).toBeUndefined();
   });
 
   it("does not discard a terminal boundary on a late final user transcript", async () => {
@@ -355,7 +448,7 @@ describe("audio ducking", () => {
     session.completeResponse();
     session.observeInputTranscript(true);
     session.accept(drain(generation));
-    await vi.advanceTimersByTimeAsync(playbackAndIdleMs - 1);
+    await vi.advanceTimersByTimeAsync(playbackAndIdleMs + 300 - 1);
     session.observeInputTranscript(true);
     expect(players.writes).toEqual([["a", 15]]);
     await vi.advanceTimersByTimeAsync(1);
@@ -421,6 +514,7 @@ describe("audio ducking", () => {
     await vi.advanceTimersByTimeAsync(playbackAndIdleMs * 2);
     expect(players.writes).toEqual([["a", 15]]);
     const next = session.beginResponse();
+    session.observeOutput(300);
     session.completeResponse();
     session.accept(drain(first));
     await vi.advanceTimersByTimeAsync(playbackAndIdleMs);
@@ -511,5 +605,76 @@ describe("audio ducking", () => {
     await vi.advanceTimersByTimeAsync(0);
     expect(players.writes).toEqual([["a", 15], ["a", 60], ["a", 15]]);
     await session.close();
+  });
+
+  it("uses the PCM estimate even when the relay sends the drain early", async () => {
+    const session = controller.createSession("early-drain");
+    session.accept(activate());
+    await vi.advanceTimersByTimeAsync(0);
+    const generation = session.beginResponse();
+    session.observeOutput(6_000);
+    session.completeResponse();
+    session.accept(drain(generation));
+    await vi.advanceTimersByTimeAsync(6_000 + playbackAndIdleMs - 1);
+    expect(players.writes).toEqual([["a", 15]]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(players.writes).toEqual([["a", 15], ["a", 60]]);
+  });
+
+  it("bounds a missing drain without closing the listening connection", async () => {
+    const session = controller.createSession("missing-drain");
+    session.accept(activate());
+    await vi.advanceTimersByTimeAsync(0);
+    session.beginResponse();
+    session.observeOutput(500);
+    session.completeResponse();
+    await vi.advanceTimersByTimeAsync(500 + 5_000 + playbackAndIdleMs - 1);
+    expect(players.writes).toEqual([["a", 15]]);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(players.writes).toEqual([["a", 15], ["a", 60]]);
+    session.observeSpeechActivity("ACTIVITY_START");
+    await vi.advanceTimersByTimeAsync(0);
+    expect(players.writes).toEqual([["a", 15], ["a", 60], ["a", 15]]);
+    await session.close();
+  });
+
+  it("settles an in-progress response at a subsequent terminal boundary without new media", async () => {
+    const session = controller.createSession("continued-response");
+    session.accept(activate());
+    await vi.advanceTimersByTimeAsync(0);
+    const generation = session.beginResponse();
+    session.observeOutput(500);
+    session.completeResponse(true);
+    session.accept(drain(generation));
+    await vi.advanceTimersByTimeAsync(8_000);
+    expect(players.writes).toEqual([["a", 15]]);
+    expect(session.completeResponse()).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(playbackAndIdleMs);
+    expect(players.writes).toEqual([["a", 15], ["a", 60]]);
+  });
+
+  it("keeps a valid idle deadline when an old interim transcript arrives without new VAD", async () => {
+    const session = controller.createSession("late-interim");
+    session.accept(activate());
+    await vi.advanceTimersByTimeAsync(0);
+    const generation = session.beginResponse();
+    session.completeResponse();
+    session.accept(drain(generation));
+    await vi.advanceTimersByTimeAsync(playbackAndIdleMs - 1);
+    session.observeInputTranscript(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(players.writes).toEqual([["a", 15], ["a", 60]]);
+  });
+
+  it("does not carry a missing speech end into a new wake", async () => {
+    const session = controller.createSession("wake-after-missing-end");
+    session.accept(activate());
+    session.observeSpeechActivity("ACTIVITY_START");
+    session.accept(activate("room_a", 2));
+    const generation = session.beginResponse();
+    session.completeResponse();
+    session.accept(drain(generation, 2));
+    await vi.advanceTimersByTimeAsync(playbackAndIdleMs);
+    expect(players.writes).toEqual([["a", 15], ["a", 60]]);
   });
 });

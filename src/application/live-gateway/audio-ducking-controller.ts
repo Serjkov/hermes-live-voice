@@ -1,49 +1,75 @@
 import type { AppConfig } from "../../config.js";
 import type { Logger } from "../../logger.js";
+import type { DuckingJournal, DuckingVolumeRecord } from "./ports/ducking-journal.port.js";
 import type { PlayerVolumePort, PlayerVolumeSnapshot, SetPlayerLevel, VoiceVolumePolicy } from "./ports/player-volume.port.js";
 import { AudioDuckingSession } from "./audio-ducking-session.js";
 
 type Settings = NonNullable<AppConfig["audioDucking"]>;
-type Volume = { user: number; applied: number };
-type VolumeHold = Volume & {
-  previous?: Volume;
-  feedbackLevels?: ReadonlySet<number>;
-  isAcknowledged?: boolean;
-  isFeedbackPending?: boolean;
-  restore?: "feedback_missing" | "sent" | "acknowledged";
-};
 type PlayerHold = {
   owners: Set<symbol>;
   revision: number;
-  volume?: VolumeHold;
+  volume?: DuckingVolumeRecord;
+  isObserved: boolean;
+  isAcknowledged: boolean;
+  isOverridden: boolean;
+  retryUntil: number;
   pending?: Promise<void>;
-  cancelFeedbackWait?: () => void;
+  retry?: ReturnType<typeof setTimeout>;
 };
 
-// Music Assistant 2.10 keeps commanded volume targets for two seconds while device feedback catches up.
-const VOLUME_FEEDBACK_MS = 2_000;
-const VOLUME_FEEDBACK_POLL_MS = 200;
+const FEEDBACK_POLL_MS = 200;
+const RETRY_POLL_MS = 1_000;
+const FEEDBACK_WINDOW_MS = 2_000;
+const RETRY_WINDOW_MS = 12_000;
+// An old coincidence between a player level and a journal entry is not
+// sufficient evidence to change the current volume after an outage or restart.
+const MAX_RESTORE_AGE_MS = 10 * 60_000;
 
 class SupersededVolumeChange extends Error {}
 
 export class AudioDuckingController implements VoiceVolumePolicy {
   private readonly holds = new Map<string, PlayerHold>();
+  private isClosed = false;
+  private isJournalUnavailable = false;
 
-  constructor(private readonly settings: Settings, private readonly music: PlayerVolumePort, private readonly logger: Logger) {}
+  constructor(
+    private readonly settings: Settings,
+    private readonly music: PlayerVolumePort,
+    private readonly logger: Logger,
+    private readonly journal?: DuckingJournal,
+  ) {}
+
+  async load(): Promise<void> {
+    try {
+      const volumes = await this.journal?.load();
+      const configured = new Set(Object.values(this.settings.players));
+      for (const [playerId, volume] of volumes ?? []) {
+        if (configured.has(playerId)) this.holds.set(playerId, { ...this.newHold(), volume });
+      }
+    } catch {
+      this.isJournalUnavailable = true;
+      this.logger.warn("Audio ducking disabled: could not read its volume journal");
+    }
+  }
+
+  recover(): void {
+    for (const [playerId, hold] of this.holds) void this.schedule(playerId, hold);
+  }
 
   createSession(sessionId: string): AudioDuckingSession {
     return new AudioDuckingSession(this, this.settings, this.logger, sessionId);
   }
 
   acquire(playerId: string, owner: symbol, activatedAt: number): void {
-    let hold = this.holds.get(playerId);
-    if (!hold) {
-      hold = { owners: new Set(), revision: 0 };
-      this.holds.set(playerId, hold);
-    }
+    if (this.isClosed || this.isJournalUnavailable) return;
+    const hold = this.holds.get(playerId) ?? this.newHold();
+    this.holds.set(playerId, hold);
     const isFirst = hold.owners.size === 0;
     hold.owners.add(owner);
-    if (isFirst) this.schedule(playerId, hold, activatedAt);
+    if (isFirst) {
+      hold.isOverridden = false;
+      void this.schedule(playerId, hold, activatedAt);
+    } else this.refresh(playerId);
   }
 
   release(playerId: string, owner: symbol): Promise<void> | undefined {
@@ -52,219 +78,270 @@ export class AudioDuckingController implements VoiceVolumePolicy {
     return this.schedule(playerId, hold);
   }
 
+  refresh(playerId: string): void {
+    const hold = this.holds.get(playerId);
+    if (this.isClosed || !hold?.owners.size || hold.isOverridden || hold.pending) return;
+    if (!hold.volume || hold.volume.phase !== "duck" || !hold.isObserved) {
+      void this.schedule(playerId, hold);
+    }
+  }
+
   async close(): Promise<void> {
+    this.isClosed = true;
     await Promise.all([...this.holds].map(([playerId, hold]) => {
-      if (!hold.owners.size) return hold.pending;
       hold.owners.clear();
       return this.schedule(playerId, hold);
     }));
+    this.holds.clear();
   }
 
   getUserLevel(player: PlayerVolumeSnapshot): number | undefined {
     const hold = this.holds.get(player.id);
-    if (hold?.volume?.restore && player.volume === hold.volume.applied) {
-      return hold.volume.restore === "acknowledged" && !getUnsafePlayerReason(player) ? hold.volume.user : undefined;
-    }
-    return (hold && this.matchVolume(hold, player)?.user) ?? player.volume;
+    const volume = hold?.volume;
+    if (!hold || !volume || !matchesTarget(volume, player)) return player.volume;
+    if (this.canUseDuckedBase(hold, volume, player)) return volume.user;
+    // A previous target may be delayed feedback or a deliberate new level.
+    // A relative command cannot safely choose between the two baselines.
+    return undefined;
   }
 
-  async setUserLevel(playerId: string, level: number, setLevel: SetPlayerLevel): Promise<void> {
-    const hold = this.holds.get(playerId);
-    const previous = hold?.volume?.restore ? undefined : hold?.volume;
-    if (!hold || !hold.owners.size || !previous) {
-      await setLevel(level, () => { if (hold) hold.volume = undefined; });
+  async setUserLevel(player: PlayerVolumeSnapshot, level: number, setLevel: SetPlayerLevel): Promise<void> {
+    const hold = this.holds.get(player.id);
+    const previous = hold?.volume;
+    if (!hold || !previous) {
+      await setLevel(level, () => { if (hold) hold.isOverridden = true; });
+      return;
+    }
+    if (!hold.owners.size || !this.canUseDuckedBase(hold, previous, player)) {
+      // An explicit choice takes precedence over pending automation, even
+      // when an earlier write could still complete on the remote side.
+      const replacement = { ...previous, user: level, phase: "restore" as const, writtenAt: Date.now() };
+      await this.writeLevel(player.id, hold, replacement, level, setLevel);
+      hold.isOverridden = true;
+      if (level === previous.applied || level === previous.previousApplied) await this.saveVolume(player.id, hold, undefined);
       return;
     }
     const applied = this.reduce(level);
-    if (previous.applied === applied) {
-      previous.user = level;
+    const next = { user: level, applied, phase: "duck" as const, writtenAt: Date.now() };
+    if (applied === previous.applied) {
+      const wasObserved = hold.isObserved;
+      const wasAcknowledged = hold.isAcknowledged;
+      await this.saveVolume(player.id, hold, next);
+      hold.isObserved = wasObserved;
+      hold.isAcknowledged = wasAcknowledged;
       return;
     }
-    const next: VolumeHold = {
-      user: level, applied, previous,
-      feedbackLevels: new Set([...(previous.feedbackLevels ?? []), previous.applied]),
-    };
-    await setLevel(applied, () => { hold.volume = next; });
-    next.isAcknowledged = true;
+    await this.writeLevel(player.id, hold, { ...next, previousApplied: previous.applied }, applied, setLevel);
+  }
+
+  private newHold(): PlayerHold {
+    return { owners: new Set(), revision: 0, isObserved: false, isAcknowledged: false, isOverridden: false, retryUntil: 0 };
+  }
+
+  private canUseDuckedBase(hold: PlayerHold, volume: DuckingVolumeRecord, player: PlayerVolumeSnapshot): boolean {
+    return volume.phase === "duck" && player.volume === volume.applied && (hold.isObserved || hold.isAcknowledged)
+      && !isStale(volume) && !getUnsafePlayerReason(player);
   }
 
   private schedule(playerId: string, hold: PlayerHold, activatedAt?: number): Promise<void> {
+    clearTimeout(hold.retry);
+    hold.retry = undefined;
+    hold.retryUntil = Date.now() + RETRY_WINDOW_MS;
+    const previous = hold.pending;
     const revision = ++hold.revision;
-    hold.cancelFeedbackWait?.();
     const isCurrent = () => revision === hold.revision;
-    const pending = this.reconcile(playerId, hold, isCurrent, activatedAt).finally(() => {
-      if (isCurrent() && hold.owners.size === 0 && !hold.volume?.restore && !hold.volume?.isFeedbackPending) {
-        this.holds.delete(playerId);
-      }
-    });
+    const pending = Promise.resolve(previous).then(() => this.reconcile(playerId, hold, isCurrent, activatedAt));
     hold.pending = pending;
     return pending;
   }
 
   private async reconcile(playerId: string, hold: PlayerHold, isCurrent: () => boolean, activatedAt?: number): Promise<void> {
-    // Let an in-flight transaction settle before deciding whether there is anything to restore.
-    await hold.pending;
-    if (!isCurrent() || (!hold.owners.size && !hold.volume)) return;
+    if (!isCurrent()) return;
+    let retryMs: number | undefined;
     const isDucking = hold.owners.size > 0;
     try {
-      const feedbackDeadline = Date.now() + VOLUME_FEEDBACK_MS;
-      while (await this.updateVolume(playerId, hold, isCurrent, isDucking, activatedAt)) {
-        const remaining = feedbackDeadline - Date.now();
-        if (!isCurrent() || remaining <= 0) {
-          if (isCurrent()) {
-            if (!isDucking && hold.volume) hold.volume.restore = "feedback_missing";
-            this.logger.debug("Audio ducking volume feedback still pending", { playerId, isDucking });
-          }
-          break;
-        }
-        await this.waitForVolumeFeedback(hold, Math.min(remaining, VOLUME_FEEDBACK_POLL_MS));
-        if (!isCurrent()) break;
+      if ((hold.volume || (isDucking && !hold.isOverridden)) && !this.isJournalUnavailable) {
+        await this.music.withPlayerVolume(playerId, async (player, setLevel) => {
+          if (isCurrent()) retryMs = await this.updateVolume(playerId, hold, player, setLevel, isCurrent, activatedAt);
+        });
       }
     } catch (error) {
-      if (!isCurrent() || error instanceof SupersededVolumeChange) return;
-      this.logger.warn("Audio ducking MCP operation failed", { playerId, operation: isDucking ? "duck" : "restore" });
-      if (isDucking || !hold.volume) return;
-      // One bounded reconciliation on failure. If a restore went on the wire,
-      // re-read for diagnosis, but never repeat that unconfirmed write.
-      try {
-        await this.updateVolume(playerId, hold, isCurrent, false);
-      } catch (retryError) {
-        if (!(retryError instanceof SupersededVolumeChange)) {
-          this.logger.warn("Audio ducking could not reconcile volume", { playerId });
-        }
+      if (isCurrent() && !(error instanceof SupersededVolumeChange)) {
+        this.logger.warn("Audio ducking MCP operation failed", { playerId, operation: isDucking ? "duck" : "restore" });
+        retryMs = RETRY_POLL_MS;
+      }
+    } finally {
+      if (isCurrent()) {
+        hold.pending = undefined;
+        if (!hold.owners.size && !hold.volume) this.holds.delete(playerId);
+        else if (!this.isClosed && retryMs !== undefined) this.retry(playerId, hold, isCurrent, retryMs);
       }
     }
+  }
+
+  private retry(playerId: string, hold: PlayerHold, isCurrent: () => boolean, retryMs: number): void {
+    const remaining = hold.retryUntil - Date.now();
+    if (remaining <= 0) {
+      if (hold.volume) this.logger.debug("Audio ducking reconciliation deferred", { playerId, phase: hold.volume.phase });
+      return;
+    }
+    hold.retry = setTimeout(() => {
+      hold.retry = undefined;
+      hold.pending = Promise.resolve().then(() => this.reconcile(playerId, hold, isCurrent));
+    }, Math.min(retryMs, remaining));
+    hold.retry.unref?.();
   }
 
   private async updateVolume(
-    playerId: string, hold: PlayerHold, isCurrent: () => boolean, isDucking: boolean, activatedAt?: number,
-  ): Promise<boolean> {
-    let shouldRetry = false;
-    await this.music.withPlayerVolume(playerId, async (player, setLevel) => {
-      if (!isCurrent()) return;
-      if (!player) {
-        this.logger.debug(isDucking ? "Audio ducking skipped" : "Audio ducking restore skipped", {
-          playerId, reason: "player_unavailable",
-        });
-        return;
+    playerId: string, hold: PlayerHold, player: PlayerVolumeSnapshot | undefined, setLevel: SetPlayerLevel,
+    isCurrent: () => boolean, activatedAt?: number,
+  ): Promise<number | undefined> {
+    const volume = hold.volume;
+    const isDucking = hold.owners.size > 0;
+    const unsafeReason = player ? getUnsafePlayerReason(player) : "player_unavailable";
+    if (!player || unsafeReason || !isValidLevel(player.volume)) {
+      this.traceSkipped(playerId, player, volume, unsafeReason ?? "volume_unavailable");
+      return RETRY_POLL_MS;
+    }
+    if (volume) {
+      const matchesApplied = player.volume === volume.applied;
+      const isInFeedbackWindow = Date.now() - volume.writtenAt < FEEDBACK_WINDOW_MS;
+      const feedbackPollMs = isInFeedbackWindow ? FEEDBACK_POLL_MS : RETRY_POLL_MS;
+      if (volume.phase === "conflict") {
+        if (matchesTarget(volume, player) || Date.now() - volume.writtenAt < RETRY_WINDOW_MS) return feedbackPollMs;
+        await this.saveVolume(playerId, hold, undefined);
+        hold.isOverridden = true;
+      } else if (volume.phase === "restore") {
+        if (matchesTarget(volume, player) && player.volume !== volume.user) return feedbackPollMs;
+        await this.saveVolume(playerId, hold, undefined);
+        this.logger.debug("Audio ducking restore feedback settled", { playerId, matchesRestore: player.volume === volume.user });
+        if (player.volume !== volume.user) hold.isOverridden = true;
+      } else if (matchesApplied) {
+        return this.handleAppliedVolume(playerId, hold, volume, setLevel, isCurrent, isDucking);
+      } else if (!hold.isObserved && (player.volume === volume.user || player.volume === volume.previousApplied)) {
+        // A later wake may retry from the original full level, never from a
+        // possible temporary target. This does not multiply the attenuation.
+        if (activatedAt !== undefined && player.volume === volume.user && !isInFeedbackWindow) {
+          return this.applyDucking(player, player.volume, hold, setLevel, isCurrent, activatedAt);
+        }
+        return feedbackPollMs;
+      } else {
+        hold.isOverridden = true;
+        this.traceSkipped(playerId, player, volume, "volume_changed");
+        if (!hold.isObserved && Date.now() - volume.writtenAt < RETRY_WINDOW_MS) {
+          // A manual change supersedes the older baseline. Keep tracking the
+          // unconfirmed target, in case the already-sent write arrives later.
+          await this.saveVolume(playerId, hold, { ...volume, user: player.volume, phase: "conflict" });
+          return feedbackPollMs;
+        }
+        await this.saveVolume(playerId, hold, undefined);
       }
-      const current = hold.volume;
-      if (current?.restore && player.volume === current.applied) {
-        this.traceVolumeFeedback(current, player, current.user);
-        shouldRetry = isDucking && !getUnsafePlayerReason(player);
-        return;
-      }
-      if (!isDucking && current?.isAcknowledged && !current.restore && isAwaitingDuckingFeedback(current, player)) {
-        this.traceVolumeFeedback(current, player, current.applied);
-        shouldRetry = true;
-        return;
-      }
-      const volume = this.matchVolume(hold, player);
-      if (isDucking) {
-        if (!volume) await this.applyDucking(hold, player, setLevel, isCurrent, activatedAt);
-      } else if (volume) {
-        if (volume.user !== volume.applied) await this.restoreVolume(volume, playerId, setLevel, isCurrent);
-        else hold.volume = undefined;
-      }
-    });
-    return shouldRetry;
+    }
+    if (!isCurrent() || !isDucking || hold.isOverridden) return;
+    return this.applyDucking(player, player.volume, hold, setLevel, isCurrent, activatedAt);
   }
 
-  private traceVolumeFeedback(volume: VolumeHold, player: PlayerVolumeSnapshot, expectedVolume: number): void {
-    if (volume.isFeedbackPending) return;
-    volume.isFeedbackPending = true;
-    this.logger.debug("Audio ducking awaiting volume feedback", {
-      ...describePlayerVolume(player), expectedVolume, operation: volume.restore ? "restore" : "duck",
-    });
-  }
-
-  private waitForVolumeFeedback(hold: PlayerHold, waitMs: number): Promise<void> {
-    return new Promise((resolve) => {
-      const finish = () => {
-        clearTimeout(timer);
-        hold.cancelFeedbackWait = undefined;
-        resolve();
-      };
-      const timer = setTimeout(finish, waitMs);
-      hold.cancelFeedbackWait = finish;
-    });
+  private async handleAppliedVolume(
+    playerId: string, hold: PlayerHold, volume: DuckingVolumeRecord, setLevel: SetPlayerLevel,
+    isCurrent: () => boolean, isDucking: boolean,
+  ): Promise<number | undefined> {
+    if (isStale(volume)) {
+      this.logger.debug("Audio ducking restore skipped", { playerId, reason: "stale_journal_entry" });
+      return;
+    }
+    hold.isObserved = true;
+    if (isDucking) return;
+    if (volume.user === volume.applied) {
+      await this.saveVolume(playerId, hold, undefined);
+      return;
+    }
+    await this.writeLevel(playerId, hold, { ...volume, phase: "restore", writtenAt: Date.now() },
+      volume.user, setLevel, isCurrent);
+    this.logger.debug("Audio ducking restore command acknowledged", { playerId, volume: volume.user });
+    return FEEDBACK_POLL_MS;
   }
 
   private async applyDucking(
-    hold: PlayerHold, player: PlayerVolumeSnapshot, setLevel: SetPlayerLevel, isCurrent: () => boolean, activatedAt?: number,
-  ): Promise<void> {
-    const user = player.volume;
-    const unsafeReason = getUnsafePlayerReason(player);
-    const reason = unsafeReason ?? (player.state === "playing" ? getLevelSkipReason(user) : "player_not_playing");
-    if (reason || user === undefined) {
-      this.logger.debug("Audio ducking skipped", { ...describePlayerVolume(player), reason });
-      return;
+    player: PlayerVolumeSnapshot, user: number, hold: PlayerHold, setLevel: SetPlayerLevel,
+    isCurrent: () => boolean, activatedAt?: number,
+  ): Promise<number | undefined> {
+    if (player.state !== "playing" || user === 0) {
+      this.traceSkipped(player.id, player, undefined, user === 0 ? "volume_zero" : "player_not_playing");
+      return RETRY_POLL_MS;
     }
     const applied = this.reduce(user);
+    if (applied === user) return;
     const started = performance.now();
-    const volume: VolumeHold = { user, applied, feedbackLevels: new Set([user]) };
-    await setLevel(applied, () => {
-      assertCurrent(isCurrent);
-      // A timed-out POST may have changed the player; keep the two values for a fresh comparison.
-      hold.volume = volume;
-    });
-    volume.isAcknowledged = true;
+    await this.writeLevel(player.id, hold, { user, applied, phase: "duck", writtenAt: Date.now() }, applied, setLevel, isCurrent);
     this.logger.debug("Audio ducking volume command acknowledged", {
       playerId: player.id, userVolume: user, duckedVolume: applied, commandMs: Math.round(performance.now() - started),
       ...(activatedAt === undefined ? {} : { sinceActivationMs: Date.now() - activatedAt }),
     });
+    return FEEDBACK_POLL_MS;
   }
 
-  private async restoreVolume(volume: VolumeHold, playerId: string, setLevel: SetPlayerLevel, isCurrent: () => boolean): Promise<void> {
-    const started = performance.now();
-    await setLevel(volume.user, () => {
-      assertCurrent(isCurrent);
-      volume.restore = "sent";
-    });
-    volume.restore = "acknowledged";
-    this.logger.debug("Audio ducking restore command acknowledged", {
-      playerId, volume: volume.user, commandMs: Math.round(performance.now() - started),
-    });
-  }
-
-  private matchVolume(hold: PlayerHold, player: PlayerVolumeSnapshot): VolumeHold | undefined {
-    const volume = hold.volume;
-    if (!volume) return undefined;
-    if (volume.restore) {
-      if (player.volume === undefined || getUnsafePlayerReason(player)) return undefined;
-      hold.volume = undefined;
-      this.logger.debug("Audio ducking restore feedback settled", {
-        ...describePlayerVolume(player),
-        expectedVolume: volume.user,
-        matchesRestore: player.volume === volume.user,
+  private async writeLevel(
+    playerId: string, hold: PlayerHold, next: DuckingVolumeRecord, level: number, setLevel: SetPlayerLevel,
+    isCurrent = () => true,
+  ): Promise<void> {
+    const previous = hold.volume;
+    const wasObserved = hold.isObserved;
+    const wasAcknowledged = hold.isAcknowledged;
+    await this.saveVolume(playerId, hold, next);
+    let wasSent = false;
+    try {
+      await setLevel(level, () => {
+        if (!isCurrent()) throw new SupersededVolumeChange();
+        wasSent = true;
       });
-      return undefined;
-    }
-    if (!getUnsafePlayerReason(player)) {
-      if (player.volume === volume.applied) {
-        volume.isFeedbackPending = false;
-        volume.feedbackLevels = undefined;
-        volume.previous = undefined;
-        return volume;
+    } catch (error) {
+      if (!wasSent) {
+        await this.saveVolume(playerId, hold, previous);
+        hold.isObserved = wasObserved;
+        hold.isAcknowledged = wasAcknowledged;
       }
-      if (volume.isAcknowledged && isAwaitingDuckingFeedback(volume, player)) return volume;
-      if (volume.previous && player.volume === volume.previous.applied) {
-        hold.volume = { user: volume.previous.user, applied: volume.previous.applied };
-        return hold.volume;
-      }
+      throw error;
     }
-    hold.volume = undefined;
-    this.logger.debug("Audio ducking restore skipped", {
-      ...describePlayerVolume(player),
-      expectedVolume: volume.applied,
-      reason: getUnsafePlayerReason(player) ?? (player.volume === undefined ? "volume_unavailable" : "volume_changed"),
+    hold.isAcknowledged = true;
+  }
+
+  private async saveVolume(playerId: string, hold: PlayerHold, volume: DuckingVolumeRecord | undefined): Promise<void> {
+    try {
+      await this.journal?.save(playerId, volume);
+    } catch (error) {
+      this.logger.warn("Audio ducking volume journal write failed", { playerId });
+      throw error;
+    }
+    hold.volume = volume;
+    hold.isObserved = false;
+    hold.isAcknowledged = false;
+  }
+
+  private traceSkipped(playerId: string, player: PlayerVolumeSnapshot | undefined, volume: DuckingVolumeRecord | undefined, reason: string): void {
+    this.logger.debug(volume ? "Audio ducking restore skipped" : "Audio ducking skipped", {
+      playerId, volume: player?.volume ?? null, state: player?.state ?? null,
+      isGroup: player?.isGroup ?? null, isGroupMember: player?.isGroupMember ?? null,
+      ...(volume ? { expectedVolume: volume.applied } : {}), reason,
     });
-    return undefined;
   }
 
   private reduce(level: number): number {
-    return Math.floor(level * this.settings.volumePercent / 100);
+    // Some devices report zero as muted, which makes automatic restoration unsafe.
+    return level === 0 ? 0 : Math.max(1, Math.floor(level * this.settings.volumePercent / 100));
   }
+}
+
+function isValidLevel(volume: number | undefined): volume is number {
+  return volume !== undefined && Number.isInteger(volume) && volume >= 0 && volume <= 100;
+}
+
+function matchesTarget(volume: DuckingVolumeRecord, player: PlayerVolumeSnapshot): boolean {
+  return player.volume !== undefined && (player.volume === volume.applied || player.volume === volume.previousApplied);
+}
+
+function isStale(volume: DuckingVolumeRecord): boolean {
+  const age = Date.now() - volume.writtenAt;
+  return age < 0 || age > MAX_RESTORE_AGE_MS;
 }
 
 function getUnsafePlayerReason(player: PlayerVolumeSnapshot): string | undefined {
@@ -275,31 +352,4 @@ function getUnsafePlayerReason(player: PlayerVolumeSnapshot): string | undefined
   if (player.powered === false) return "player_powered_off";
   if (player.muted === true) return "player_muted";
   if (player.canSetVolume === false) return "volume_tool_unavailable";
-}
-
-function describePlayerVolume(player: PlayerVolumeSnapshot) {
-  return {
-    playerId: player.id,
-    state: player.state ?? null,
-    volume: player.volume ?? null,
-    powered: player.powered ?? null,
-    muted: player.muted ?? null,
-    isGroup: player.isGroup ?? null,
-    isGroupMember: player.isGroupMember ?? null,
-  };
-}
-
-function getLevelSkipReason(volume: number | undefined): string | undefined {
-  if (volume === undefined) return "volume_unavailable";
-  if (!Number.isInteger(volume) || volume < 0 || volume > 100) return "volume_invalid";
-  if (volume === 0) return "volume_zero";
-}
-
-function isAwaitingDuckingFeedback(volume: VolumeHold, player: PlayerVolumeSnapshot): boolean {
-  if (getUnsafePlayerReason(player) || player.volume === undefined || player.volume === volume.applied) return false;
-  return volume.feedbackLevels?.has(player.volume) === true;
-}
-
-function assertCurrent(isCurrent: () => boolean): void {
-  if (!isCurrent()) throw new SupersededVolumeChange();
 }

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Journal Sunny's temporary volume targets before sending them to Music Assistant. Reconcile delayed feedback, outages and gateway restarts without compounding ducking or guessing a relative volume. Recheck speakers that start playing during a turn and bound missing relay drains independently of the listening window.
 - Require a fresh Gemini checkpoint for Sunny recovery, discard interrupted microphone input and unsolicited resumed output, and preserve eligible device checkpoints and delivered Hermes result offers across wakes. Confirm Gemini notice delivery from completed audio and relay playback when available.
 - Bound stalled Sunny voice turns separately from listening inactivity, keep valid barge-ins and delayed playback drains, and recover cleanly from interrupted Gemini setup, renewed wake, and silent replies.
 - Return Sunny's Xiaozhi speaker to wake-word standby after configurable voice inactivity. Keep a separate, short Gemini context window for the same trusted device and defer queued spoken task results until the next conversation.

@@ -642,7 +642,10 @@ export class LiveGatewaySession {
           this.client.close(reason === "stalled" ? 1011 : 1000, `Xiaozhi listening ${reason}`);
         },
         (isTentative) => {
-          if (isTentative) this.liveSession?.settleTentativeAudio?.();
+          if (isTentative) {
+            this.liveSession?.settleTentativeAudio?.();
+            this.audioDucking?.settleTentativeInput();
+          }
           this.scheduleNotificationFlush();
         });
     }
@@ -2306,7 +2309,7 @@ export class LiveGatewaySession {
         error: "Realtime provider response failed. Check the gateway logs.",
       });
     } else if (event.status === "completed") {
-      const playbackGeneration = this.audioDucking?.completeResponse() ?? this.xiaozhiResponseGeneration;
+      const playbackGeneration = this.audioDucking?.completeResponse(event.isInteractionInProgress === true) ?? this.xiaozhiResponseGeneration;
       this.xiaozhi?.completeResponse(playbackGeneration, event.isInteractionInProgress === true,
         wasNotification || event.scope === "task_notification");
       if (this.xiaozhi && event.scope !== "conversation" && this.notificationSpeech?.hasAudio) {

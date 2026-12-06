@@ -1,12 +1,11 @@
 import type { VoiceLifecycleMessage } from "../../domain/protocol/voice-lifecycle.js";
 import type { Logger } from "../../logger.js";
+import { CLIENT_PLAYBACK_MARGIN_MS, OUTPUT_DRAIN_GRACE_MS } from "./relay-playback.js";
 
-const CLIENT_PLAYBACK_MARGIN_MS = 500;
 const MAX_UNCONFIRMED_SPEECH_MS = 60_000;
 const RESPONSE_WATCHDOG_MS = 60_000;
 const UNCONFIRMED_RESPONSE_GRACE_MS = 5_000;
 const SILENT_RESPONSE_GRACE_MS = 5_000;
-const OUTPUT_DRAIN_GRACE_MS = 5_000;
 
 type ListeningEnd = "idle" | "stalled" | "ended";
 

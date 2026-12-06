@@ -2,8 +2,8 @@ import type { AppConfig } from "../../config.js";
 import type { VoiceLifecycleMessage } from "../../domain/protocol/voice-lifecycle.js";
 import type { Logger } from "../../logger.js";
 import type { AudioDuckingController } from "./audio-ducking-controller.js";
+import { CLIENT_PLAYBACK_MARGIN_MS, OUTPUT_DRAIN_GRACE_MS } from "./relay-playback.js";
 
-const CLIENT_PLAYBACK_MARGIN_MS = 500;
 type Settings = Pick<NonNullable<AppConfig["audioDucking"]>, "players" | "idleMs" | "timeoutMs">;
 type InputSource = "gemini_vad" | "transcript" | "text" | "openai" | "local";
 
@@ -21,16 +21,18 @@ export class AudioDuckingSession {
   private speechStartedAt?: number;
   private lastSpeechEndedAt?: number;
   private isDrainDeferred = false;
+  private isInteractionInProgress = false;
   private lastIdleReleaseAt?: number;
   private completedGeneration?: number;
   private outputUntil = 0;
   private watchdogAt = 0;
   private watchdog?: ReturnType<typeof setTimeout>;
   private idle?: ReturnType<typeof setTimeout>;
+  private idleAt = 0;
   private lastRelease?: Promise<void>;
 
   constructor(
-    private readonly controller: Pick<AudioDuckingController, "acquire" | "release">,
+    private readonly controller: Pick<AudioDuckingController, "acquire" | "release" | "refresh">,
     private readonly settings: Settings,
     private readonly logger: Logger,
     private readonly sessionId: string,
@@ -44,8 +46,10 @@ export class AudioDuckingSession {
       this.interaction = interaction;
       this.isInteractionOpen = true;
       this.hasTurnInput = false;
+      this.speechStartedAt = this.lastSpeechEndedAt = undefined;
       this.trace("activated", { source: event.source, playerId: this.playerId, interaction, relayDelayMs: event.relayDelayMs });
       this.acquire("activation", event.relayDelayMs);
+      this.refreshPlayer();
       this.interrupt();
       return;
     }
@@ -56,7 +60,8 @@ export class AudioDuckingSession {
     } else if (event.generation === this.completedGeneration && this.isHolding) {
       this.completedGeneration = undefined;
       this.trace("finished sending audio", { interaction, generation: event.generation });
-      if (this.speechStartedAt === undefined) this.waitForFollowUp("output_drained");
+      if (this.isInteractionInProgress) return;
+      if (this.speechStartedAt === undefined) this.waitForFollowUp("output_drained", this.outputUntil);
       else {
         this.isDrainDeferred = true;
         this.trace("deferred restore during speech", { generation: event.generation });
@@ -68,8 +73,18 @@ export class AudioDuckingSession {
 
   observeInputTranscript(isFinal: boolean): void {
     if (!isFinal) {
-      if (this.speechStartedAt !== undefined || (this.lastSpeechEndedAt !== undefined && this.hasTurnInput)) this.touch();
-      else this.observeInput(false, "transcript");
+      if (this.speechStartedAt !== undefined || (this.lastSpeechEndedAt !== undefined && this.hasTurnInput)) {
+        this.touch();
+      } else if (this.idle || this.completedGeneration !== undefined || this.response) {
+        // A delayed interim after a response cannot establish a new turn.
+        // VAD, a tool call or the next response can still cancel the release.
+        return;
+      } else if (this.isHolding) {
+        this.observeInput(false, "transcript");
+      } else {
+        this.acquire("transcript");
+        if (this.isHolding) this.waitForFollowUp("transcript_without_vad");
+      }
       return;
     }
     // A final transcript can arrive after the corresponding response boundary.
@@ -83,6 +98,7 @@ export class AudioDuckingSession {
 
   observeInput(isSpeechStart = false, source: InputSource = "transcript"): void {
     this.acquire(source);
+    if (isSpeechStart) this.refreshPlayer();
     this.hasTurnInput = true;
     if (isSpeechStart && this.isHolding) this.trace("input started", { interaction: this.interaction, source });
     if (isSpeechStart || this.idle || this.completedGeneration !== undefined) this.interrupt(source);
@@ -122,11 +138,20 @@ export class AudioDuckingSession {
     }
   }
 
+  settleTentativeInput(): void {
+    if (this.response || this.completedGeneration !== undefined || this.isInteractionInProgress) return;
+    this.finishSpeech();
+    this.hasTurnInput = false;
+    if (this.isHolding && !this.idle) this.waitForFollowUp("tentative_input_settled", this.outputUntil);
+  }
+
   beginResponse(): number {
     this.acquire("response");
+    this.refreshPlayer();
     this.cancelIdle("new_response");
     this.completedGeneration = undefined;
     this.isDrainDeferred = false;
+    this.isInteractionInProgress = false;
     this.touch();
     this.isSilentCompletionSuppressed = false;
     this.response = { generation: ++this.generation, acceptsDrain: true };
@@ -144,24 +169,36 @@ export class AudioDuckingSession {
     this.touch();
   }
 
-  completeResponse(): number | undefined {
+  completeResponse(isInProgress = false): number | undefined {
     if (!this.response) {
-      if (this.isSilentCompletionSuppressed) return undefined;
+      if (this.isInteractionInProgress && !isInProgress) {
+        this.isInteractionInProgress = false;
+        this.hasTurnInput = false;
+        this.isDrainDeferred = this.speechStartedAt !== undefined && this.completedGeneration === undefined;
+        if (this.isHolding) this.waitForCompletedPlayback();
+        return undefined;
+      }
+      if (this.isSilentCompletionSuppressed || this.idle || this.completedGeneration !== undefined) return undefined;
       if (!this.isHolding) return undefined;
       this.beginResponse(); // Silent tool success and other turns without media.
     }
     const response = this.response!;
     this.response = undefined;
-    this.hasTurnInput = false;
-    this.lastSpeechEndedAt = undefined;
+    this.isInteractionInProgress = isInProgress;
     if (response.acceptsDrain) {
+      this.hasTurnInput = false;
+      this.lastSpeechEndedAt = undefined;
       this.completedGeneration = response.generation;
       if (this.isHolding) this.trace("awaiting relay drain", { generation: response.generation });
+      if (this.isHolding && !isInProgress) this.waitForCompletedPlayback();
     }
     return response.acceptsDrain ? response.generation : undefined;
   }
 
   observeToolCall(): void {
+    this.acquire("tool_call");
+    this.refreshPlayer();
+    if (this.idle || this.completedGeneration !== undefined) this.interrupt("tool_call");
     this.isSilentCompletionSuppressed = false;
     this.touch();
   }
@@ -170,15 +207,18 @@ export class AudioDuckingSession {
     if (this.response || this.completedGeneration !== undefined) return;
     this.finishSpeech();
     this.hasTurnInput = false;
+    this.isInteractionInProgress = false;
     this.isSilentCompletionSuppressed = true;
     if (this.isHolding) this.waitForFollowUp("silent_tool");
   }
 
   prepareNotification(): void {
     this.acquire("task_notification");
+    this.refreshPlayer();
     this.cancelIdle("task_notification");
     this.completedGeneration = undefined;
     this.isDrainDeferred = false;
+    this.isInteractionInProgress = false;
     this.touch();
   }
 
@@ -186,6 +226,7 @@ export class AudioDuckingSession {
     this.cancelIdle(reason);
     this.completedGeneration = undefined;
     this.isDrainDeferred = false;
+    this.isInteractionInProgress = false;
     this.outputUntil = 0;
     if (this.response) this.response.acceptsDrain = false;
     this.touch();
@@ -211,7 +252,9 @@ export class AudioDuckingSession {
     this.lastSpeechEndedAt = Date.now();
     if (this.isDrainDeferred) {
       this.isDrainDeferred = false;
-      this.waitForFollowUp("speech_ended_after_drain");
+      this.waitForFollowUp("speech_ended_after_drain", this.outputUntil);
+    } else if (this.completedGeneration !== undefined && !this.isInteractionInProgress) {
+      this.waitForCompletedPlayback();
     } else this.touch();
   }
 
@@ -228,9 +271,13 @@ export class AudioDuckingSession {
     this.trace("acquired", { reason, playerId: this.playerId, interaction: this.interaction });
   }
 
+  private refreshPlayer(): void {
+    if (this.isHolding && this.playerId) this.controller.refresh(this.playerId);
+  }
+
   private touch(): void {
     if (!this.isHolding) return;
-    this.watchdogAt = Math.max(Date.now(), this.outputUntil) + this.settings.timeoutMs;
+    this.watchdogAt = Math.max(Date.now(), this.outputUntil, this.idleAt) + this.settings.timeoutMs;
     this.watchdog ??= setTimeout(() => this.checkWatchdog(), this.settings.timeoutMs);
     this.watchdog.unref?.();
   }
@@ -247,17 +294,23 @@ export class AudioDuckingSession {
     }
   }
 
+  private waitForCompletedPlayback(): void {
+    const drainGrace = this.outputUntil && this.completedGeneration !== undefined ? OUTPUT_DRAIN_GRACE_MS : 0;
+    this.waitForFollowUp("response_completed", Math.max(Date.now(), this.outputUntil) + drainGrace);
+  }
+
   private waitForFollowUp(reason: string, outputUntil = 0): void {
     if (this.speechStartedAt !== undefined) return;
     this.cancelIdle(reason);
     const now = Date.now();
-    this.outputUntil = Math.max(now, outputUntil) + CLIENT_PLAYBACK_MARGIN_MS + this.settings.idleMs;
+    this.idleAt = Math.max(now, outputUntil) + CLIENT_PLAYBACK_MARGIN_MS + this.settings.idleMs;
     this.touch();
-    const waitMs = this.outputUntil - now;
+    const waitMs = this.idleAt - now;
     this.trace("waiting for follow-up", { reason, waitMs });
     this.idle = setTimeout(() => {
       this.idle = undefined;
-      if (this.speechStartedAt !== undefined) return;
+      this.idleAt = 0;
+      if (this.speechStartedAt !== undefined || this.isInteractionInProgress) return;
       this.lastIdleReleaseAt = Date.now();
       this.release("idle");
     }, waitMs);
@@ -268,7 +321,8 @@ export class AudioDuckingSession {
     if (!this.idle) return;
     clearTimeout(this.idle);
     this.idle = undefined;
-    this.trace("cancelled pending restore", { reason, remainingMs: Math.max(0, this.outputUntil - Date.now()) });
+    this.trace("cancelled pending restore", { reason, remainingMs: Math.max(0, this.idleAt - Date.now()) });
+    this.idleAt = 0;
   }
 
   private release(reason: string): void {
@@ -277,6 +331,9 @@ export class AudioDuckingSession {
     this.watchdog = undefined;
     this.outputUntil = 0;
     this.completedGeneration = undefined;
+    this.response = undefined;
+    this.isInteractionInProgress = false;
+    this.isSilentCompletionSuppressed = true;
     this.hasTurnInput = false;
     this.speechStartedAt = undefined;
     this.lastSpeechEndedAt = undefined;
