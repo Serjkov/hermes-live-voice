@@ -115,7 +115,7 @@ export class XiaozhiListening {
       }
       return;
     }
-    if (!this.hasInput || isText || (!isFinal && this.responseInputGeneration === this.inputGeneration)) {
+    if (!this.hasInput || isText || (!isFinal && (this.silentUntil > 0 || this.responseInputGeneration === this.inputGeneration))) {
       this.beginInput();
     }
     this.hasInputEvidence = true;
@@ -179,6 +179,7 @@ export class XiaozhiListening {
   observeToolCall(): number {
     if (!this.hasInput) this.beginInput();
     this.hasInputEvidence = true;
+    this.silentUntil = 0;
     this.requestUntil = Date.now() + RESPONSE_WATCHDOG_MS;
     this.observeProviderProgress();
     return this.inputGeneration;

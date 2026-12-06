@@ -106,6 +106,19 @@ describe("Xiaozhi listening lifecycle", () => {
     expect(noise.listening.hasCompletedUserTurn).toBe(false);
   });
 
+  it.each(["tool call", "interim transcript"])("keeps new progress instead of applying an older silent deadline (%s)", (progress) => {
+    const { listening } = createListening();
+    listening.observeInput(true, true);
+    listening.observeSilentTool(listening.observeToolCall());
+    vi.advanceTimersByTime(4_000);
+    if (progress === "tool call") listening.observeToolCall();
+    else listening.observeInput(false);
+    listening.refresh();
+    vi.advanceTimersByTime(1_001);
+    expect(listening.hasCompletedUserTurn).toBe(false);
+    expect(listening.isInputPending()).toBe(true);
+  });
+
   it.each(["final transcript", "IN_PROGRESS", "response.started"])("bounds a stalled %s independently of idle", (event) => {
     const { listening, onIdle } = createListening(0);
     if (event === "final transcript") listening.observeInput(true);
