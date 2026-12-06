@@ -6,7 +6,9 @@ const MAX_UNCONFIRMED_SPEECH_MS = 60_000;
 const RESPONSE_WATCHDOG_MS = 60_000;
 const UNCONFIRMED_RESPONSE_GRACE_MS = 5_000;
 const SILENT_RESPONSE_GRACE_MS = 5_000;
-const LATE_TRANSCRIPT_GRACE_MS = 1_000;
+const OUTPUT_DRAIN_GRACE_MS = 5_000;
+
+type ListeningEnd = "idle" | "stalled" | "ended";
 
 /** Listening and playback state for one negotiated relay connection. */
 export class XiaozhiListening {
@@ -21,11 +23,11 @@ export class XiaozhiListening {
   private speechUntil = 0;
   private requestUntil = 0;
   private silentUntil = 0;
+  private providerUntil = 0;
   private playbackUntil = 0;
-  private lastSpeechOffset?: number;
   private hasInput = false;
-  private isInputConfirmed = false;
-  private isProviderWorking = false;
+  private hasInputEvidence = false;
+  private hasSettledTurn = false;
   private hasOutput = false;
   private inputGeneration = 0;
   private responseInputGeneration?: number;
@@ -38,9 +40,9 @@ export class XiaozhiListening {
     private readonly idleMs: number,
     private readonly logger: Logger,
     private readonly sessionId: string,
-    private readonly isBusy: () => boolean,
-    private readonly onIdle: () => void,
-    private readonly onFirstTurn: () => void,
+    private readonly isSupervisedWorkActive: () => boolean,
+    private readonly onEnd: (reason: ListeningEnd) => void,
+    private readonly onInputSettled: () => void,
   ) {}
 
   accept({ interaction, event }: VoiceLifecycleMessage): boolean {
@@ -54,11 +56,19 @@ export class XiaozhiListening {
         return false;
       }
       if (interaction <= this.interaction) return true;
+      if (this.interaction) {
+        this.inputGeneration += 1;
+        this.resetInput();
+        this.hasCompletedUserTurn = false;
+        this.clearPlayback();
+      }
       this.deviceId = event.deviceId;
       this.interaction = interaction;
-      this.completedGeneration = undefined;
       this.silenceSince = Date.now();
     } else if (interaction !== this.interaction) {
+      return true;
+    } else if (event.kind === "ended") {
+      this.end("ended");
       return true;
     } else if (event.kind === "output_drained" && event.generation === this.completedGeneration) {
       this.completedGeneration = undefined;
@@ -74,45 +84,46 @@ export class XiaozhiListening {
     this.refresh();
   }
 
-  observeSpeech(activity: "ACTIVITY_START" | "ACTIVITY_END", offset?: number): void {
-    if (offset !== undefined) {
-      if (this.lastSpeechOffset !== undefined && offset <= this.lastSpeechOffset) return;
-      this.lastSpeechOffset = offset;
-    }
+  observeSpeech(activity: "ACTIVITY_START" | "ACTIVITY_END"): void {
     const now = Date.now();
     if (activity === "ACTIVITY_START") {
-      if (this.speechUntil > now) return;
-      this.hasInput = true;
-      this.inputGeneration += 1;
+      if (this.hasInputEvidence && this.speechUntil > now && this.responseInputGeneration !== this.inputGeneration) return;
+      this.beginInput();
       this.tentativeSpeechLimit ||= now + MAX_UNCONFIRMED_SPEECH_MS;
-      this.speechUntil = this.isInputConfirmed ? now + MAX_UNCONFIRMED_SPEECH_MS : this.tentativeSpeechLimit;
-      this.silentUntil = 0;
+      this.speechUntil = this.tentativeSpeechLimit;
     } else if (this.speechUntil > 0) {
       this.speechUntil = 0;
-      this.requestUntil = Math.min(now + UNCONFIRMED_RESPONSE_GRACE_MS, this.tentativeSpeechLimit);
+      this.requestUntil = this.hasInputEvidence
+        ? now + RESPONSE_WATCHDOG_MS
+        : Math.min(now + Math.max(this.idleMs, UNCONFIRMED_RESPONSE_GRACE_MS), this.tentativeSpeechLimit);
     }
     this.refresh();
   }
 
   observeInput(isFinal: boolean, isText = false): void {
-    // A standalone final transcript can arrive after the turn boundary.
     const now = Date.now();
-    if (isFinal && !isText && !this.hasInput && this.hasCompletedUserTurn && now - this.silenceSince < LATE_TRANSCRIPT_GRACE_MS) return;
-    if (!this.hasInput || isText) this.inputGeneration += 1;
-    this.hasInput = true;
-    if (isFinal) this.isInputConfirmed = true;
-    if (!isFinal) this.speechUntil = now + MAX_UNCONFIRMED_SPEECH_MS;
+    // A bare final after a settled turn can be late, regardless of arrival time.
+    // A real follow-up without START can still establish a turn with interim
+    // transcription, a tool call, or assistant output.
+    if (isFinal && !isText && !this.hasInput && this.hasSettledTurn) {
+      if (this.idleMs) {
+        const idleAt = Math.max(this.silenceSince, this.getPlaybackDeadline()) + this.idleMs;
+        this.requestUntil = Math.min(now + UNCONFIRMED_RESPONSE_GRACE_MS, idleAt + UNCONFIRMED_RESPONSE_GRACE_MS);
+        this.refresh();
+      }
+      return;
+    }
+    if (!this.hasInput || isText || (!isFinal && this.responseInputGeneration === this.inputGeneration)) {
+      this.beginInput();
+    }
+    this.hasInputEvidence = true;
+    this.speechUntil = isFinal ? 0 : now + MAX_UNCONFIRMED_SPEECH_MS;
     this.requestUntil = now + RESPONSE_WATCHDOG_MS;
     this.refresh();
   }
 
   endInput(): void {
     this.observeSpeech("ACTIVITY_END");
-    this.resetSpeechOffset();
-  }
-
-  resetSpeechOffset(): void {
-    this.lastSpeechOffset = undefined;
   }
 
   startResponse(): number {
@@ -120,99 +131,121 @@ export class XiaozhiListening {
     this.responseInputGeneration = this.inputGeneration;
     this.completedGeneration = undefined;
     this.silentUntil = 0;
-    this.stopTimer("response_started");
+    this.observeProviderProgress();
+    this.refresh();
     return ++this.generation;
+  }
+
+  observeProviderProgress(): void {
+    this.providerUntil = Date.now() + RESPONSE_WATCHDOG_MS;
   }
 
   observeAudio(durationMs: number): void {
     this.hasOutput = true;
+    this.observeProviderProgress();
     this.playbackUntil = Math.max(Date.now(), this.playbackUntil - CLIENT_PLAYBACK_MARGIN_MS)
       + durationMs + CLIENT_PLAYBACK_MARGIN_MS;
   }
 
-  completeResponse(generation: number | undefined, isInProgress: boolean): void {
-    this.completedGeneration = this.hasOutput ? generation : undefined;
+  completeResponse(generation: number | undefined, isInProgress: boolean, isNotification = false): void {
+    if (this.hasOutput) this.completedGeneration = generation;
+    this.hasOutput = false;
     this.silenceSince = Date.now();
-    this.silentUntil = 0;
-    this.isProviderWorking = isInProgress;
+    const belongsToInput = this.responseInputGeneration === undefined || this.responseInputGeneration === this.inputGeneration;
     if (isInProgress) {
-      this.requestUntil = Date.now() + RESPONSE_WATCHDOG_MS;
-    } else if (this.speechUntil <= Date.now() || this.responseInputGeneration === this.inputGeneration) {
-      this.finishUserTurn();
+      this.observeProviderProgress();
+    } else {
+      this.providerUntil = 0;
+      if (belongsToInput && !isNotification) this.finishUserTurn();
     }
     this.responseInputGeneration = undefined;
     this.refresh();
   }
 
-  observeSilentTool(): void {
+  observeSilentTool(inputGeneration: number): boolean {
+    if (inputGeneration !== this.inputGeneration) return false;
+    this.providerUntil = 0;
     if (this.hasInput) {
+      this.speechUntil = 0;
       this.silentUntil = Date.now() + SILENT_RESPONSE_GRACE_MS;
       this.refresh();
     }
+    return true;
   }
 
-  observeToolCall(): void {
-    if (this.hasInput) this.isInputConfirmed = true;
+  observeToolCall(): number {
+    if (!this.hasInput) this.beginInput();
+    this.hasInputEvidence = true;
+    this.requestUntil = Date.now() + RESPONSE_WATCHDOG_MS;
+    this.observeProviderProgress();
+    return this.inputGeneration;
   }
 
   cancelResponse(): void {
-    if (this.responseInputGeneration === this.inputGeneration || this.speechUntil <= Date.now()) this.resetInput();
+    if (this.responseInputGeneration === this.inputGeneration) this.resetInput();
+    this.providerUntil = 0;
     this.hasOutput = false;
-    this.responseInputGeneration = undefined;
-    this.completedGeneration = undefined;
-    this.playbackUntil = 0;
+    this.clearPlayback();
     this.silenceSince = Date.now();
   }
 
   resetInput(): void {
     this.hasInput = false;
-    this.isInputConfirmed = false;
-    this.lastSpeechOffset = undefined;
-    this.isProviderWorking = false;
+    this.hasInputEvidence = false;
     this.speechUntil = this.requestUntil = this.silentUntil = this.tentativeSpeechLimit = 0;
   }
 
+  resetProvider(): void {
+    this.resetInput();
+    this.retireResponse();
+  }
+
+  retireResponse(): void {
+    this.responseInputGeneration = undefined;
+    this.providerUntil = 0;
+  }
+
   isUnsettled(): boolean {
-    return this.isInputConfirmed || this.isProviderWorking ||
-      Math.max(this.speechUntil, this.requestUntil, this.playbackUntil, this.silentUntil) > Date.now();
+    return this.isInputPending() || this.providerUntil > 0 || this.getPlaybackDeadline() > Date.now();
+  }
+
+  isInputPending(): boolean {
+    return this.hasInputEvidence || Math.max(this.speechUntil, this.requestUntil, this.silentUntil) > Date.now();
   }
 
   getPlaybackDeadline(): number {
-    return this.playbackUntil;
+    return this.playbackUntil + (this.completedGeneration === undefined ? 0 : OUTPUT_DRAIN_GRACE_MS);
   }
 
   refresh(): void {
-    if (!this.isReady || !this.deviceId || this.isClosed || this.isBusy() || this.isProviderWorking ||
-        (this.isInputConfirmed && !this.silentUntil)) {
-      this.stopTimer("voice_busy");
+    if (!this.isReady || !this.deviceId || this.isClosed) return;
+    const now = Date.now();
+    if (this.isSupervisedWorkActive()) {
+      this.stopTimer("supervised_work");
       return;
     }
-    const now = Date.now();
     if (this.silentUntil && this.silentUntil <= now && this.speechUntil <= now) {
       this.silenceSince = this.silentUntil;
       this.finishUserTurn();
+      if (this.isClosed) return;
     }
-    const inputSettledAt = Math.max(this.speechUntil, this.requestUntil);
-    if (inputSettledAt && inputSettledAt <= now) this.resetInput();
-    const idleAt = this.idleMs ? Math.max(this.silenceSince, this.playbackUntil) + this.idleMs : 0;
-    const timeoutAt = this.silentUntil
-      ? Math.max(this.silentUntil, this.speechUntil)
-      : idleAt && Math.max(idleAt, inputSettledAt);
-    if (timeoutAt > now) {
-      if (this.timer && timeoutAt === this.timerAt) return;
-      this.stopTimer("deadline_changed");
-      this.timerAt = timeoutAt;
-      this.timer = setTimeout(() => {
-        this.timer = undefined;
-        this.refresh();
-      }, timeoutAt - now);
-      this.timer.unref?.();
-      this.logger.debug("Xiaozhi listening timer started", { sessionId: this.sessionId, waitMs: timeoutAt - now });
-    } else if (idleAt && !this.silentUntil) {
-      this.close();
-      this.logger.info("Xiaozhi listening timer expired", { sessionId: this.sessionId });
-      this.onIdle();
+    const inputUntil = Math.max(this.speechUntil, this.requestUntil);
+    if ((this.providerUntil && this.providerUntil <= now)
+      || (!this.providerUntil && this.hasInputEvidence && !this.silentUntil && inputUntil && inputUntil <= now)) {
+      this.end("stalled");
+      return;
     }
+    if (!this.providerUntil && inputUntil && inputUntil <= now) {
+      this.resetInput();
+      this.onInputSettled();
+      if (this.isClosed) return;
+    }
+    const idleAt = this.idleMs ? Math.max(this.silenceSince, this.getPlaybackDeadline()) + this.idleMs : Infinity;
+    let nextDeadline = this.providerUntil || idleAt;
+    if (this.silentUntil) nextDeadline = Math.max(this.silentUntil, this.speechUntil);
+    else if (inputUntil > now) nextDeadline = Math.min(this.providerUntil || Infinity, inputUntil);
+    if (nextDeadline <= now) this.end("idle");
+    else this.scheduleRefresh(nextDeadline, now);
   }
 
   close(): void {
@@ -221,13 +254,42 @@ export class XiaozhiListening {
   }
 
   private finishUserTurn(): void {
-    const isFirstTurn = this.hasInput && !this.hasCompletedUserTurn;
-    this.speechUntil = this.requestUntil = this.silentUntil = this.tentativeSpeechLimit = 0;
-    this.hasInput = this.isInputConfirmed = false;
-    if (isFirstTurn) {
-      this.hasCompletedUserTurn = true;
-      this.onFirstTurn();
-    }
+    const hadInput = this.hasInput;
+    this.hasSettledTurn = true;
+    this.resetInput();
+    if (hadInput) this.hasCompletedUserTurn = true;
+    this.onInputSettled();
+  }
+
+  private beginInput(): void {
+    this.inputGeneration += 1;
+    this.hasInput = true;
+    this.hasInputEvidence = false;
+    this.requestUntil = this.silentUntil = 0;
+  }
+
+  private clearPlayback(): void {
+    this.completedGeneration = undefined;
+    this.playbackUntil = 0;
+  }
+
+  private end(reason: ListeningEnd): void {
+    this.close();
+    this.logger.info("Xiaozhi listening ended", { sessionId: this.sessionId, reason });
+    this.onEnd(reason);
+  }
+
+  private scheduleRefresh(deadline: number, now: number): void {
+    if (this.timer && deadline === this.timerAt) return;
+    this.stopTimer("deadline_changed");
+    if (!Number.isFinite(deadline)) return;
+    this.timerAt = deadline;
+    this.timer = setTimeout(() => {
+      this.timer = undefined;
+      this.refresh();
+    }, deadline - now);
+    this.timer.unref?.();
+    this.logger.debug("Xiaozhi listening timer started", { sessionId: this.sessionId, waitMs: deadline - now });
   }
 
   private stopTimer(reason: string): void {

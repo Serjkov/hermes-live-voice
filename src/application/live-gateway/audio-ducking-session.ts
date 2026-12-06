@@ -19,9 +19,7 @@ export class AudioDuckingSession {
   private isSilentCompletionSuppressed = false;
   private hasTurnInput = false;
   private speechStartedAt?: number;
-  private lastSpeechOffsetMs?: number;
   private lastSpeechEndedAt?: number;
-  private isInputStreamEnded = false;
   private isDrainDeferred = false;
   private lastIdleReleaseAt?: number;
   private completedGeneration?: number;
@@ -94,17 +92,6 @@ export class AudioDuckingSession {
   observeSpeechActivity(activity: "ACTIVITY_START" | "ACTIVITY_END", audioOffsetMs?: number): void {
     if (!this.isInteractionOpen || !this.playerId) return;
     const fields = { source: "gemini_vad", activity, audioOffsetMs };
-    if (this.isInputStreamEnded) {
-      this.trace("ignored speech activity", { ...fields, reason: "input_stream_ended" });
-      return;
-    }
-    const previousOffset = this.lastSpeechOffsetMs;
-    if (audioOffsetMs !== undefined && previousOffset !== undefined && audioOffsetMs <= previousOffset) {
-      this.trace("ignored speech activity", { ...fields, reason: "stale_or_duplicate_offset", previousOffsetMs: previousOffset });
-      return;
-    }
-    if (audioOffsetMs !== undefined) this.lastSpeechOffsetMs = audioOffsetMs;
-
     if (activity === "ACTIVITY_END") {
       if (this.speechStartedAt === undefined) {
         this.trace("ignored speech activity", { ...fields, reason: "no_active_speech" });
@@ -112,10 +99,6 @@ export class AudioDuckingSession {
       }
       this.trace("speech activity", { ...fields, sinceSpeechStartMs: Date.now() - this.speechStartedAt });
       this.finishSpeech();
-      return;
-    }
-    if (this.speechStartedAt !== undefined && (audioOffsetMs === undefined || previousOffset === undefined)) {
-      this.trace("ignored speech activity", { ...fields, reason: "already_speaking" });
       return;
     }
     this.speechStartedAt = Date.now();
@@ -130,19 +113,7 @@ export class AudioDuckingSession {
     if (this.isHolding) this.trace("input speech ended", { interaction: this.interaction, source });
   }
 
-  resetSpeechOffset(): void {
-    this.lastSpeechOffsetMs = undefined;
-  }
-
-  observeInputAudio(): void {
-    if (!this.isInputStreamEnded) return;
-    this.isInputStreamEnded = false;
-    this.resetSpeechOffset();
-  }
-
   observeInputEnd(): void {
-    // Gemini may still report a boundary for submitted audio after stream end.
-    this.isInputStreamEnded = true;
     this.finishSpeech();
     if (!this.isHolding) return;
     this.trace("input stream ended", { hasTurnInput: this.hasTurnInput });
@@ -193,6 +164,14 @@ export class AudioDuckingSession {
   observeToolCall(): void {
     this.isSilentCompletionSuppressed = false;
     this.touch();
+  }
+
+  completeSilentTool(): void {
+    if (this.response || this.completedGeneration !== undefined) return;
+    this.finishSpeech();
+    this.hasTurnInput = false;
+    this.isSilentCompletionSuppressed = true;
+    if (this.isHolding) this.waitForFollowUp("silent_tool");
   }
 
   prepareNotification(): void {

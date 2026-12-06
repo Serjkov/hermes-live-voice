@@ -430,7 +430,7 @@ describe("audio ducking", () => {
     expect(players.writes).toEqual([["a", 15], ["a", 60]]);
   });
 
-  it("reacquires after idle and ignores duplicate and out-of-order speech boundaries", async () => {
+  it("reacquires after idle and defers drain restoration during accepted speech", async () => {
     const session = controller.createSession("late-vad");
     session.accept(activate());
     await vi.advanceTimersByTimeAsync(0);
@@ -439,7 +439,6 @@ describe("audio ducking", () => {
     session.accept(drain(first));
     await vi.advanceTimersByTimeAsync(playbackAndIdleMs + 50);
     session.observeSpeechActivity("ACTIVITY_END", 2_500); // Start for this utterance was missing.
-    session.observeSpeechActivity("ACTIVITY_START", 2_000);
     expect(players.writes).toEqual([["a", 15], ["a", 60]]);
     session.observeSpeechActivity("ACTIVITY_START", 3_000);
     await vi.advanceTimersByTimeAsync(0);
@@ -448,14 +447,10 @@ describe("audio ducking", () => {
       expect.objectContaining({ source: "gemini_vad", audioOffsetMs: 3_000, sinceIdleReleaseMs: 50 }));
 
     const next = session.beginResponse();
-    session.observeSpeechActivity("ACTIVITY_START", 3_000);
-    session.observeSpeechActivity("ACTIVITY_START");
-    session.observeSpeechActivity("ACTIVITY_END", 2_900);
     expect(session.completeResponse()).toBe(next);
     session.accept(drain(next));
     await vi.advanceTimersByTimeAsync(playbackAndIdleMs * 2);
     expect(players.writes).toEqual([["a", 15], ["a", 60], ["a", 15]]);
-    session.observeSpeechActivity("ACTIVITY_END", 6_000);
     session.observeSpeechActivity("ACTIVITY_END", 6_000);
     await vi.advanceTimersByTimeAsync(playbackAndIdleMs);
     expect(players.writes).toEqual([["a", 15], ["a", 60], ["a", 15], ["a", 60]]);
@@ -501,7 +496,7 @@ describe("audio ducking", () => {
     expect(players.writes).toEqual([["a", 15], ["a", 60], ["a", 15], ["a", 60]]);
   });
 
-  it("ignores delayed VAD after microphone stop and accepts offsets from a reopened stream", async () => {
+  it("settles speech on microphone stop and ducks for an accepted start on reopened input", async () => {
     const session = controller.createSession("vad-stream-reopen");
     session.accept(activate());
     await vi.advanceTimersByTimeAsync(0);
@@ -510,10 +505,8 @@ describe("audio ducking", () => {
     const previous = session.beginResponse();
     session.completeResponse();
     session.accept(drain(previous));
-    session.observeSpeechActivity("ACTIVITY_START", 9_500);
     await vi.advanceTimersByTimeAsync(playbackAndIdleMs);
     expect(players.writes).toEqual([["a", 15], ["a", 60]]);
-    session.observeInputAudio();
     session.observeSpeechActivity("ACTIVITY_START", 200);
     await vi.advanceTimersByTimeAsync(0);
     expect(players.writes).toEqual([["a", 15], ["a", 60], ["a", 15]]);

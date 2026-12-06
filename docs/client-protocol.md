@@ -152,8 +152,9 @@ A trusted v6 server-side relay can offer `X-Hermes-Live-Voice-Lifecycle: 1` in
 the WebSocket upgrade request. Send the lifecycle frames below only if the
 gateway echoes the header in the upgrade response. `session.start` remains
 the first JSON frame; after it, activation may be sent before `session.ready`.
-The gateway only echoes the header when ducking is configured. Proxies must
-forward both upgrade headers for the extension to work.
+The gateway echoes the header when ducking or the Gemini relay listening
+lifecycle is enabled. Proxies must forward both upgrade headers for the
+extension to work.
 
 ```json
 {"type":"voice.lifecycle","interaction":1,"event":{"kind":"activated","deviceId":"02:00:00:00:00:02","source":"detect","relayDelayMs":0}}

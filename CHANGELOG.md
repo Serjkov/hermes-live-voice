@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Bound stalled Sunny voice turns separately from listening inactivity, keep valid barge-ins and delayed playback drains, and recover cleanly from interrupted Gemini setup, renewed wake, and silent replies.
 - Return Sunny's Xiaozhi speaker to wake-word standby after configurable voice inactivity. Keep a separate, short Gemini context window for the same trusted device and defer queued spoken task results until the next conversation.
 - Use Gemini Live speech boundaries for Sunny ducking in both final and streaming delivery, keeping music low through speech, request processing, and the matching relay drain.
 - Keep Sunny ducking safe across delayed Music Assistant volume feedback, reacquire for spoken task results, and match restoration to the Xiaozhi relay drain without changing client listening modes.

@@ -203,7 +203,9 @@ export async function startServer({
       socket.destroy();
       return;
     }
-    if (sessions.size >= config.server.maxSessions) {
+    // A detached relay may still be closing its provider when the same speaker
+    // wakes again. Count open clients separately and bound concurrent cleanup.
+    if (wss.clients.size >= config.server.maxSessions || sessions.size >= config.server.maxSessions * 2) {
       socket.write("HTTP/1.1 503 Service Unavailable\r\nRetry-After: 5\r\n\r\n");
       socket.destroy();
       return;

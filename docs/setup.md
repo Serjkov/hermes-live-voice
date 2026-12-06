@@ -432,14 +432,17 @@ HERMES_LIVE_GEMINI_CONTEXT_TTL_MS="300000"
 ```
 
 The listening clock starts after activation with no speech, or after a
-settled answer. It pauses for speech, tools in the current turn, interactive
-Hermes work, and output playback. With audio, timing uses PCM duration and the
-matching relay drain when available, with a client playback margin. This is
-an estimate; the relay cannot confirm what came out of the speaker. Known
-silent tool replies can settle without TTS. Unconfirmed voice activity gets
-a bounded grace period, and sustained background noise can still be mistaken
-for speech. When the clock expires, HLV closes the relay connection using the
-existing flow that puts ESP32 back into wake-word standby.
+settled answer. Speech and playback suspend the idle countdown. Confirmed
+requests and active Gemini responses have a separate 60-second watchdog for
+missing progress; interactive Hermes work and tool execution keep their own
+deadlines. With audio, timing uses PCM duration and the matching relay drain
+when available, with a client playback margin. A missing drain gets at most
+five additional seconds. This is an estimate; the relay cannot confirm what
+came out of the speaker. Known silent tool replies can settle without TTS.
+Unconfirmed voice activity gets a bounded grace period, and sustained
+background noise can still be mistaken for speech. On idle or an explicit
+interaction end, HLV closes the relay connection using the existing flow that
+puts ESP32 back into wake-word standby.
 
 Context retention uses Gemini Developer API Session Resumption. It enables
 resumption on the eligible device connection even if the general
