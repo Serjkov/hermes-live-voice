@@ -453,6 +453,7 @@ class GeminiStreamingSession implements LiveModelSession {
   private readonly calls = new WeakMap<LiveToolCall, { epoch: number; original: LiveToolCall }>();
   private readonly recentAudio: Array<{ audio: LiveModelAudio; bytes: number; time: number }> = [];
   private recentAudioBytes = 0;
+  private recentAudioRevision = 0;
 
   private constructor(private readonly open: OpenGeminiSession, private readonly callbacks: GeminiCallbacks) {}
 
@@ -485,8 +486,11 @@ class GeminiStreamingSession implements LiveModelSession {
     if (session !== this.activeSession || this.isClosed) return;
     const normalized = normalizePcm16Audio(audio, GEMINI_LIVE_INPUT_SAMPLE_RATE);
     const bytes = Buffer.byteLength(normalized.data, "base64");
+    const revision = this.recentAudioRevision;
     if (await session.sendRealtimeAudio(normalized) === false) return false;
-    if (bytes > 0 && session === this.activeSession && !this.isClosed) this.rememberAudio(normalized, bytes);
+    if (bytes > 0 && session === this.activeSession && !this.isClosed && revision === this.recentAudioRevision) {
+      this.rememberAudio(normalized, bytes);
+    }
   }
 
   async sendText(text: string): Promise<void | false> {
@@ -498,6 +502,10 @@ class GeminiStreamingSession implements LiveModelSession {
     const session = await this.pendingSession;
     if (session === this.activeSession && !this.isClosed) return session.sendAudioStreamEnd();
     return false;
+  }
+
+  settleTentativeAudio(): void {
+    this.activeSession?.settleTentativeAudio?.();
   }
 
   async cancelResponse(): Promise<boolean> {
@@ -537,10 +545,11 @@ class GeminiStreamingSession implements LiveModelSession {
       onError: (error) => { if (isCurrent()) this.callbacks.onError?.(error); },
       onEvent: (event) => { if (isCurrent()) this.forwardEvent(epoch, event); },
       canResume: () => isCurrent() && this.callbacks.canResume?.() !== false,
-      onRecovering: (interrupted) => {
+      onRecovering: (interrupted, audioInterrupted) => {
         if (!isCurrent()) return;
         this.clearRecentAudio();
-        this.callbacks.onRecovering?.(interrupted);
+        if (audioInterrupted) this.callbacks.onRecovering?.(interrupted, audioInterrupted);
+        else this.callbacks.onRecovering?.(interrupted);
       },
       onRecovered: (resumed) => { if (isCurrent()) this.callbacks.onRecovered?.(resumed); },
       onResumedInput: () => { if (isCurrent()) this.callbacks.onResumedInput?.(); },
@@ -564,6 +573,8 @@ class GeminiStreamingSession implements LiveModelSession {
     // Function IDs correlate calls inside a Gemini connection only.
     const scope = (id: string) => epoch === 0 ? id : `${epoch}:${id}`;
     if (event.type === "tool_call") {
+      // Audio preceding a tool call may have already caused a side effect.
+      this.clearRecentAudio();
       const original = event.call;
       const call = { ...original, id: original.id ? scope(original.id) : original.id };
       this.calls.set(call, { epoch, original });
@@ -585,6 +596,7 @@ class GeminiStreamingSession implements LiveModelSession {
   }
 
   private clearRecentAudio(): void {
+    this.recentAudioRevision += 1;
     this.recentAudio.length = 0;
     this.recentAudioBytes = 0;
   }
@@ -708,7 +720,17 @@ export function normalizeGeminiLiveMessage(
   if (streamingConversation && activity === VoiceActivityType.ACTIVITY_END) {
     events.push({ type: "conversation_input_stopped" });
   }
-  if (streamingConversation && isInterrupted) return events; // Suppress media from the interrupted frame.
+  if (isInterrupted) {
+    // Neither relay nor streaming clients should play media packed with an interruption.
+    if (!streamingConversation) {
+      if (cancelledToolCallIds) events.push({ type: "tool_call_cancelled", callIds: cancelledToolCallIds });
+      events.push({
+        type: "response", status: "cancelled",
+        ...(captureAudioTranscripts && isTurnComplete ? { turnComplete: true } : {}),
+      });
+    }
+    return events;
+  }
 
   const assistantTranscriptEvent = normalizeTranscription(outputTranscription, "assistant");
   if (assistantTranscriptEvent) {
@@ -754,13 +776,7 @@ export function normalizeGeminiLiveMessage(
       });
     }
   }
-  if (isInterrupted) {
-    events.push({
-      type: "response",
-      status: "cancelled",
-      ...(captureAudioTranscripts && isTurnComplete ? { turnComplete: true } : {}),
-    });
-  } else if (isTurnComplete) {
+  if (isTurnComplete) {
     const isInProgress = (serverContent.interactionStatus ?? serverContent.interaction_status) === "IN_PROGRESS";
     events.push({ type: "response", status: "completed", ...(isInProgress ? { isInteractionInProgress: true } : {}) });
   }

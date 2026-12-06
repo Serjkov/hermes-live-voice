@@ -76,6 +76,141 @@ function setup(options: {
 }
 
 describe("Gemini Live session resumption", () => {
+  it.each(["socket close", "GoAway"] as const)("never resumes the previous turn's checkpoint on %s", async (boundary) => {
+    const { opening, initial, sockets, callbacks } = setup({ deviceResumption: true });
+    const session = await opening;
+    initial.turnComplete("old");
+    await session.sendText("another completed request");
+    initial.message({ serverContent: { turnComplete: true } });
+    expect(session.getResumePoint?.()).toBeUndefined();
+    if (boundary === "GoAway") {
+      initial.message({ goAway: { timeLeft: "2s" } });
+      await vi.advanceTimersByTimeAsync(500);
+      expect(sockets).toHaveLength(1);
+      initial.message({ sessionResumptionUpdate: { resumable: true, newHandle: "current" } });
+      await vi.advanceTimersByTimeAsync(250);
+      expect(sockets[1]?.config?.sessionResumption).toEqual({ handle: "current" });
+    } else {
+      initial.closeFromProvider(1006);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(sockets[1]?.config?.sessionResumption).toEqual({});
+      sockets[1]!.completeSetup();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(callbacks.onRecovered).toHaveBeenLastCalledWith(false);
+    }
+    await session.close();
+  });
+
+  it("does not export or resume a checkpoint after meaningful PCM before provider VAD", async () => {
+    const { opening, initial, sockets, callbacks } = setup({ deviceResumption: true });
+    const session = await opening;
+    initial.turnComplete();
+    await session.sendRealtimeAudio({ ...audio, data: "AAA=" });
+    expect(session.getResumePoint?.()).toBeDefined();
+    await session.sendRealtimeAudio(audio);
+    initial.message({ sessionResumptionUpdate: { resumable: true, newHandle: "not-an-audio-ack" } });
+    expect(session.getResumePoint?.()).toBeUndefined();
+    initial.closeFromProvider(1006);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sockets[1]?.config?.sessionResumption).toEqual({});
+    expect(callbacks.onRecovering).toHaveBeenCalledExactlyOnceWith(true, true);
+    await session.close();
+  });
+
+  it.each(["audio", "new tool id"] as const)("rejects stale %s after PCM and a late final transcript", async (stale) => {
+    const { opening, initial, sockets, callbacks } = setup();
+    const session = await opening;
+    initial.turnComplete();
+    initial.closeFromProvider(1006);
+    await vi.advanceTimersByTimeAsync(0);
+    const resumed = sockets[1]!;
+    resumed.completeSetup();
+    await delay(400);
+    callbacks.onEvent.mockClear();
+    await session.sendRealtimeAudio(audio);
+    resumed.message({ serverContent: { inputTranscription: { text: "Old input", finished: true } } });
+    expect(callbacks.onResumedInput).not.toHaveBeenCalled();
+    resumed.message(stale === "audio"
+      ? { serverContent: { modelTurn: { parts: [{ inlineData: audio }] } } }
+      : { toolCall: { functionCalls: [{ id: "changed-id", name: "start_background_task", args: {} }] } });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(callbacks.onEvent).not.toHaveBeenCalled();
+    expect(sockets[2]?.config?.sessionResumption).toEqual({});
+    await session.close();
+  });
+
+  it("exports a provider checkpoint after a false VAD window settles without a reply", async () => {
+    const { opening, initial } = setup({ deviceResumption: true });
+    const session = await opening;
+    initial.turnComplete("before-noise");
+    await session.sendRealtimeAudio(audio);
+    initial.message({ voiceActivity: { type: "ACTIVITY_START" } });
+    initial.message({ voiceActivity: { type: "ACTIVITY_END" } });
+    initial.message({ sessionResumptionUpdate: { resumable: true, newHandle: "noise-settled" } });
+    expect(session.getResumePoint?.()).toBeUndefined();
+    session.settleTentativeAudio?.();
+    expect(session.getResumePoint?.()).toMatchObject({ handle: "noise-settled" });
+    await session.close();
+  });
+
+  it.each(["barge-in", "explicit cancel"] as const)("exports a fresh checkpoint after a clean turn following %s", async (mode) => {
+    const { opening, initial } = setup({ deviceResumption: true });
+    const session = await opening;
+    await session.sendText("First request");
+    initial.message({ serverContent: { outputTranscription: { text: "Beginning of the old answer" } } });
+    if (mode === "barge-in") {
+      await session.sendRealtimeAudio(audio);
+      initial.message({ voiceActivity: { type: "ACTIVITY_START" } });
+      initial.message({ serverContent: { interrupted: true } });
+    } else {
+      await session.cancelResponse();
+    }
+    initial.turnComplete("interrupted");
+    expect(session.getResumePoint?.()).toBeUndefined();
+    if (mode === "explicit cancel") await session.sendText("Clean request");
+    initial.message({ serverContent: { outputTranscription: { text: "Clean answer" } } });
+    initial.turnComplete("new-safe");
+    expect(session.getResumePoint?.()).toMatchObject({ handle: "new-safe" });
+    await session.close();
+  });
+
+  it.each(["policy close", "slow setup"] as const)("reserves time for a fresh startup after %s", async (reason) => {
+    const { opening, initial, sockets, connectVoice, callbacks } = setup({ deviceResumption: true });
+    const original = await opening;
+    initial.turnComplete();
+    const resumePoint = original.getResumePoint?.();
+    await original.close();
+    const reopened = connectVoice({ resumePoint, setupTimeoutMs: 2_000 });
+    expect(sockets[1]?.config?.sessionResumption).toHaveProperty("handle");
+    if (reason === "policy close") sockets[1]!.closeFromProvider(1008, "Request contains an invalid argument.");
+    else await vi.advanceTimersByTimeAsync(700);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(sockets[2]?.config?.sessionResumption).toEqual({});
+    sockets[2]!.completeSetup();
+    const session = await reopened;
+    expect(callbacks.onInitialResumption).toHaveBeenLastCalledWith(reason === "policy close" ? "provider_rejected" : "unavailable");
+    await session.close();
+  });
+
+  it("exposes the accepted checkpoint for an empty wake without treating rotation as a new turn", async () => {
+    const { opening, initial, sockets, connectVoice } = setup({ deviceResumption: true });
+    const original = await opening;
+    initial.turnComplete("original");
+    const resumePoint = original.getResumePoint?.();
+    await original.close();
+    const reopened = connectVoice({ resumePoint });
+    sockets[1]!.completeSetup();
+    await delay(400);
+    const session = await reopened;
+    expect(session.getResumePoint?.()).toMatchObject({ handle: "original", isUnchanged: true });
+    sockets[1]!.message({ sessionResumptionUpdate: { resumable: true, newHandle: "rotated" } });
+    expect(session.getResumePoint?.()).toMatchObject({ handle: "rotated", isUnchanged: true });
+    await session.sendText("new request");
+    sockets[1]!.turnComplete("later");
+    expect(session.getResumePoint?.()).not.toHaveProperty("isUnchanged");
+    await session.close();
+  });
+
   it("does not promise a response on audio.end after VAD without a model turn", async () => {
     const { opening, initial } = setup({ deviceResumption: true });
     const session = await opening;

@@ -1,5 +1,6 @@
 import { setTimeout as delay } from "node:timers/promises";
 import type { LiveServerMessage, SessionResumptionConfig } from "@google/genai";
+import { isQuietPcm16 } from "../../../domain/audio/pcm.js";
 import type {
   LiveModelAudio, LiveModelCallbacks, LiveModelEvent, LiveModelResumePoint, LiveModelSession, LiveTaskNotification,
   LiveToolCall, LiveToolResponseOptions,
@@ -21,7 +22,8 @@ export interface GeminiConnectionCallbacks extends LiveModelCallbacks {
 }
 
 type OpenConnection = (callbacks: GeminiConnectionCallbacks) => Promise<LiveModelSession>;
-type FailureReason = "transient" | "already_connected" | "session_not_found" | "unsafe_output" | "terminal";
+type FailureReason = "transient" | "already_connected" | "handle_rejected" | "unsafe_output" | "terminal";
+type ResumeOutcome = "restored" | "provider_rejected" | "unavailable";
 
 class ConnectionFailure extends Error {
   constructor(readonly reason: FailureReason) {
@@ -33,17 +35,24 @@ interface Connection {
   namespace: number;
   resumed: boolean;
   isAwaitingUserInput: boolean;
-  hasNewAudio: boolean;
+  isUnchanged: boolean;
+  hasSentAudio: boolean;
+  hasUnsettledAudio: boolean;
+  hasTentativeAudio: boolean;
+  hasUserEvidence: boolean;
   isTurnOpen: boolean;
-  isResumeBlocked: boolean;
+  needsCleanTurn: boolean;
+  isEndingInterruptedTurn: boolean;
+  hasCleanInput: boolean;
+  isLedgerFull: boolean;
   hasSettledTurn: boolean;
   hasAssistantOutput: boolean;
   expectsToolOutput: boolean;
   turnRevision: number;
   pendingCalls: Set<string>;
   knownCalls: Set<string>;
-  handle?: string;
-  checkpointHandle?: string;
+  checkpoint?: string;
+  tentativeCheckpoint?: string;
   session?: LiveModelSession;
   failure?: ConnectionFailure;
   abort: AbortController;
@@ -82,12 +91,12 @@ export class GeminiRecoveringSession implements LiveModelSession {
   ): Promise<GeminiRecoveringSession> {
     const logical = new GeminiRecoveringSession(open, callbacks, setupFingerprint, initial);
     try {
-      const resumed = initial && await logical.tryResume({
+      const outcome = initial && await logical.tryResume({
         handle: initial.handle, namespace: initial.namespace, knownCalls: new Set(initial.knownCalls),
-      }, startupSignal);
+      }, startupSignal, Math.floor(setupTimeoutMs / 2));
       startupSignal?.throwIfAborted();
-      if (initial) callbacks.onInitialResumption?.(resumed ? "restored" : "provider_rejected");
-      if (!resumed) await logical.connectSocket(undefined, setupTimeoutMs, startupSignal);
+      if (outcome) callbacks.onInitialResumption?.(outcome);
+      if (outcome !== "restored") await logical.connectSocket(undefined, setupTimeoutMs, startupSignal);
       startupSignal?.throwIfAborted();
       callbacks.onOpen?.();
       return logical;
@@ -100,16 +109,19 @@ export class GeminiRecoveringSession implements LiveModelSession {
   async sendRealtimeAudio(audio: LiveModelAudio): Promise<void | false> {
     const connection = this.current;
     if (!connection?.session) return false;
-    connection.hasNewAudio = true;
+    connection.hasSentAudio = true;
+    if (!isQuietPcm16(audio)) {
+      connection.hasUnsettledAudio = true;
+      this.invalidateCheckpoint(connection);
+    }
     await connection.session.sendRealtimeAudio(audio);
   }
 
   async sendText(text: string): Promise<void | false> {
     const connection = this.current;
     if (!connection?.session) return false;
-    this.beginTurn(connection);
-    connection.checkpointHandle = undefined;
-    await connection.session.sendText(text);
+    this.beginTurn(connection, true);
+    if (await connection.session.sendText(text) === false || this.current !== connection) return false;
     this.confirmNewInput(connection);
   }
 
@@ -119,13 +131,21 @@ export class GeminiRecoveringSession implements LiveModelSession {
     return connection.session.sendAudioStreamEnd();
   }
 
+  settleTentativeAudio(): void {
+    const connection = this.current;
+    if (!connection?.hasTentativeAudio || connection.hasUserEvidence || connection.hasAssistantOutput ||
+        connection.pendingCalls.size || connection.needsCleanTurn) return;
+    connection.hasUnsettledAudio = false;
+    connection.isTurnOpen = false;
+    connection.hasTentativeAudio = false;
+    connection.checkpoint = connection.tentativeCheckpoint;
+    connection.tentativeCheckpoint = undefined;
+  }
+
   async cancelResponse(): Promise<boolean> {
     const connection = this.current;
     if (connection) {
-      connection.handle = undefined;
-      connection.checkpointHandle = undefined;
-      connection.isTurnOpen = true;
-      connection.isResumeBlocked = true;
+      this.blockInterruptedTurn(connection);
     }
     return connection?.session?.cancelResponse() ?? false;
   }
@@ -134,10 +154,9 @@ export class GeminiRecoveringSession implements LiveModelSession {
     const owner = this.calls.get(call);
     const connection = this.current;
     if (!connection?.session || owner?.connection !== connection) return false;
-    connection.checkpointHandle = undefined;
+    this.invalidateCheckpoint(connection);
     if (response.cancelled === true) {
-      connection.handle = undefined;
-      connection.isResumeBlocked = true;
+      this.blockInterruptedTurn(connection);
     }
     const sent = await connection.session.sendToolResponse(owner.original, response, options);
     if (sent !== false && call.id && !options?.willContinue) connection.pendingCalls.delete(call.id);
@@ -155,8 +174,7 @@ export class GeminiRecoveringSession implements LiveModelSession {
   async sendTaskNotification(notification: LiveTaskNotification): Promise<void> {
     const connection = this.current;
     if (!connection?.session) throw new Error("Gemini notification could not be sent during recovery.");
-    connection.isTurnOpen = true;
-    connection.checkpointHandle = undefined;
+    this.beginTurn(connection, false);
     await connection.session.sendTaskNotification!(notification);
   }
 
@@ -170,11 +188,11 @@ export class GeminiRecoveringSession implements LiveModelSession {
 
   getResumePoint(): LiveModelResumePoint | undefined {
     const connection = this.current;
-    if (!this.setupFingerprint || !connection?.session || !connection.checkpointHandle ||
-        connection.isResumeBlocked || !this.isSettled(connection)) return undefined;
-    return {
-      handle: connection.checkpointHandle, namespace: connection.namespace,
-      knownCalls: [...connection.knownCalls], setupFingerprint: this.setupFingerprint,
+    if (!this.setupFingerprint || !connection) return undefined;
+    const checkpoint = this.getSafeCheckpoint(connection);
+    return checkpoint && {
+      ...checkpoint, knownCalls: [...checkpoint.knownCalls], setupFingerprint: this.setupFingerprint,
+      ...(connection.isUnchanged ? { isUnchanged: true } : {}),
     };
   }
 
@@ -184,7 +202,10 @@ export class GeminiRecoveringSession implements LiveModelSession {
     const connection: Connection = {
       namespace: previous?.namespace ?? this.namespace++,
       resumed: Boolean(previous), isAwaitingUserInput: Boolean(previous),
-      hasNewAudio: false, isTurnOpen: false, isResumeBlocked: false,
+      isUnchanged: Boolean(previous),
+      hasSentAudio: false, hasUnsettledAudio: false, hasTentativeAudio: false, hasUserEvidence: false,
+      isTurnOpen: false, needsCleanTurn: false, isEndingInterruptedTurn: false, hasCleanInput: false,
+      isLedgerFull: false, checkpoint: previous?.handle,
       hasSettledTurn: false, hasAssistantOutput: false, expectsToolOutput: false, turnRevision: 0,
       pendingCalls: new Set(), knownCalls: previous?.knownCalls ?? new Set(), abort: new AbortController(),
     };
@@ -202,11 +223,12 @@ export class GeminiRecoveringSession implements LiveModelSession {
       signal,
       acceptMessage: (message, activity) => this.acceptMessage(connection, message, activity),
       onEvent: (event) => this.forwardEvent(connection, event),
-      onClose: (event) => this.onClose(connection, classifyClose(event)),
+      onClose: (event) => this.onClose(connection, classifyClose(event, connection.resumed && !connection.session)),
       onError: (event) => {
         // ws follows transport errors with a close; it may carry a more useful
         // provider reason. HTTP handshake refusal has no Live close reason.
-        if (isTerminalHandshakeError(event)) this.onClose(connection, "terminal");
+        const failure = classifyHandshakeError(event, connection.resumed);
+        if (failure) this.onClose(connection, failure);
       },
     });
     void opening.then((session) => {
@@ -243,42 +265,60 @@ export class GeminiRecoveringSession implements LiveModelSession {
     }
     const content = message.serverContent;
     const hasSpeechBoundary = activity === "ACTIVITY_START";
-    const hasInterim = Boolean(content?.interimInputTranscription?.text
-      || (content?.inputTranscription?.finished === false && content.inputTranscription.text));
-    const isUserActivity = hasSpeechBoundary || hasInterim
-      || (Boolean(content?.inputTranscription?.text) && (connection.isTurnOpen || !connection.hasSettledTurn));
-    if (hasSpeechBoundary || (!connection.isTurnOpen && (isUserActivity
-      || (message.toolCall && connection.pendingCalls.size === 0)))) this.beginTurn(connection);
     const hasOutput = Boolean(content?.modelTurn || content?.outputTranscription?.text
       || content?.generationComplete || content?.interrupted || content?.turnComplete
       || message.toolCall || message.toolCallCancellation);
-    if (connection.isAwaitingUserInput && hasOutput) {
-      this.onClose(connection, "unsafe_output", true);
-      return false;
-    }
-    if (isUserActivity || content?.modelTurn || content?.outputTranscription?.text ||
-        message.toolCall || message.toolCallCancellation) connection.checkpointHandle = undefined;
-    if (connection.hasNewAudio && isUserActivity) this.confirmNewInput(connection);
-    if (content?.interrupted) {
-      connection.handle = undefined;
-      connection.checkpointHandle = undefined;
-      connection.isResumeBlocked = true;
-    }
-    if (message.sessionResumptionUpdate && !connection.isResumeBlocked) {
-      const { resumable, newHandle } = message.sessionResumptionUpdate;
-      connection.handle = resumable === true && typeof newHandle === "string" && newHandle ? newHandle : undefined;
-      connection.checkpointHandle = connection.handle && connection.handle.length <= MAX_RESUME_HANDLE_CHARS
-        ? connection.handle : undefined;
-    }
-    if (content?.turnComplete) {
-      connection.isTurnOpen = content.interactionStatus === "IN_PROGRESS";
-      if (!connection.isTurnOpen) this.finishTurn(connection);
-    } else if (hasOutput || isUserActivity) {
-      connection.isTurnOpen = true;
-      if (content?.modelTurn || content?.outputTranscription?.text || content?.generationComplete) {
-        connection.hasAssistantOutput = true;
+    const hasTranscript = Boolean(content?.interimInputTranscription?.text || content?.inputTranscription?.text);
+    if (connection.isAwaitingUserInput) {
+      if (hasOutput) {
+        this.onClose(connection, "unsafe_output", true);
+        return false;
+      }
+      if (hasSpeechBoundary && connection.session && connection.hasSentAudio) {
+        this.confirmNewInput(connection);
+      } else if (hasTranscript || activity) {
+        return false;
       }
     }
+    const isUserActivity = hasSpeechBoundary || (hasTranscript && (
+      Boolean(content?.interimInputTranscription?.text) || content?.inputTranscription?.finished === false ||
+      connection.isTurnOpen || connection.hasUnsettledAudio || !connection.hasSettledTurn
+    ));
+    const hasAssistantOutput = Boolean(content?.modelTurn || content?.outputTranscription?.text ||
+      content?.generationComplete || message.toolCall);
+    if (hasSpeechBoundary || (!connection.isTurnOpen && (isUserActivity || message.toolCall))) {
+      this.beginTurn(connection, isUserActivity);
+      connection.hasTentativeAudio = hasSpeechBoundary;
+    }
+    if (isUserActivity && hasTranscript) connection.hasUserEvidence = true;
+    if (hasAssistantOutput || message.toolCallCancellation) {
+      connection.isUnchanged = false;
+      this.invalidateCheckpoint(connection);
+    }
+    if (content?.interrupted || message.toolCallCancellation) {
+      // VAD can announce the new input before Gemini finishes the old response.
+      const hasBargeIn = connection.hasTentativeAudio && !connection.hasAssistantOutput;
+      this.blockInterruptedTurn(connection);
+      connection.hasCleanInput = hasBargeIn;
+    } else if (connection.hasCleanInput && hasAssistantOutput) {
+      connection.isEndingInterruptedTurn = false;
+    }
+    if (content?.turnComplete) {
+      if (connection.isEndingInterruptedTurn) {
+        connection.isEndingInterruptedTurn = false;
+        if (!connection.hasCleanInput) this.finishTurn(connection);
+      } else {
+        connection.isTurnOpen = content.interactionStatus === "IN_PROGRESS";
+        if (!connection.isTurnOpen) {
+          if (connection.hasCleanInput || hasAssistantOutput) connection.isUnchanged = false;
+          this.finishTurn(connection);
+        }
+      }
+    } else if (hasOutput || isUserActivity) {
+      connection.isTurnOpen = true;
+      if (hasAssistantOutput && !message.toolCall) connection.hasAssistantOutput = true;
+    }
+    if (message.sessionResumptionUpdate) this.updateCheckpoint(connection, message.sessionResumptionUpdate);
     this.checkGoAway(connection);
     return Boolean(connection.session);
   }
@@ -292,7 +332,7 @@ export class GeminiRecoveringSession implements LiveModelSession {
       if (call.id && !connection.knownCalls.has(call.id)) {
         connection.pendingCalls.add(call.id);
         if (connection.knownCalls.size < MAX_KNOWN_TOOL_CALLS) connection.knownCalls.add(call.id);
-        else connection.isResumeBlocked = true;
+        else connection.isLedgerFull = true;
       }
       this.calls.set(call, { connection, original, turnRevision: connection.turnRevision });
       event = { ...event, call, ...(connection.resumed ? { resumed: true } : {}) };
@@ -305,18 +345,49 @@ export class GeminiRecoveringSession implements LiveModelSession {
     this.callbacks.onEvent(event);
   }
 
-  private beginTurn(connection: Connection): void {
+  private beginTurn(connection: Connection, hasUserInput: boolean): void {
+    this.invalidateCheckpoint(connection);
     connection.turnRevision += 1;
     connection.isTurnOpen = true;
+    if (hasUserInput) connection.hasCleanInput = true;
+    connection.hasTentativeAudio = connection.hasUserEvidence = false;
     connection.hasAssistantOutput = false;
     connection.expectsToolOutput = false;
   }
 
   private finishTurn(connection: Connection): void {
+    if (connection.hasCleanInput && !connection.isEndingInterruptedTurn) connection.needsCleanTurn = false;
     connection.isTurnOpen = false;
     connection.hasSettledTurn = true;
+    connection.hasCleanInput = connection.hasUnsettledAudio = false;
+    connection.hasTentativeAudio = connection.hasUserEvidence = false;
     connection.hasAssistantOutput = false;
     connection.expectsToolOutput = false;
+  }
+
+  private invalidateCheckpoint(connection: Connection): void {
+    connection.checkpoint = connection.tentativeCheckpoint = undefined;
+  }
+
+  private blockInterruptedTurn(connection: Connection): void {
+    connection.isUnchanged = false;
+    this.invalidateCheckpoint(connection);
+    connection.needsCleanTurn = connection.isEndingInterruptedTurn = true;
+    connection.hasCleanInput = false;
+    connection.isTurnOpen = true;
+  }
+
+  private updateCheckpoint(connection: Connection, update: NonNullable<LiveServerMessage["sessionResumptionUpdate"]>): void {
+    const { resumable, newHandle } = update;
+    this.invalidateCheckpoint(connection);
+    if (resumable !== true || typeof newHandle !== "string" || !newHandle || newHandle.length > MAX_RESUME_HANDLE_CHARS ||
+        connection.needsCleanTurn || connection.isLedgerFull) return;
+    if (!connection.isTurnOpen && !connection.hasUnsettledAudio && !connection.pendingCalls.size) {
+      connection.checkpoint = newHandle;
+    } else if (connection.hasTentativeAudio && !connection.hasUserEvidence && !connection.hasAssistantOutput &&
+        !connection.pendingCalls.size) {
+      connection.tentativeCheckpoint = newHandle;
+    }
   }
 
   private confirmNewInput(connection: Connection): void {
@@ -326,7 +397,7 @@ export class GeminiRecoveringSession implements LiveModelSession {
   }
 
   private onClose(connection: Connection, reason: FailureReason, shouldClose = false): void {
-    if (this.current !== connection) return;
+    if (this.current !== connection || connection.abort.signal.aborted) return;
     if (!connection.session) {
       connection.failure = new ConnectionFailure(reason);
       connection.abort.abort();
@@ -346,7 +417,7 @@ export class GeminiRecoveringSession implements LiveModelSession {
       connection.goAwayTimer = undefined;
       if (this.current !== connection || connection.abort.signal.aborted) return;
       const expiresAt = connection.goAwayAt ?? 0;
-      if (connection.session && ((connection.handle && this.isSettled(connection)) || Date.now() >= expiresAt)) {
+      if (connection.session && (this.getSafeCheckpoint(connection) || Date.now() >= expiresAt)) {
         this.startRecovery(connection, true);
       } else if (Date.now() < expiresAt) {
         this.checkGoAway(connection);
@@ -356,17 +427,25 @@ export class GeminiRecoveringSession implements LiveModelSession {
   }
 
   private isSettled(connection: Connection): boolean {
-    return !connection.isTurnOpen && connection.pendingCalls.size === 0 && this.callbacks.canResume?.() !== false;
+    return !connection.isTurnOpen && !connection.hasUnsettledAudio && connection.pendingCalls.size === 0
+      && this.callbacks.canResume?.() !== false;
+  }
+
+  private getSafeCheckpoint(connection: Connection): ResumePoint | undefined {
+    if (!connection.session || !connection.checkpoint || !this.isSettled(connection)) return undefined;
+    return { handle: connection.checkpoint, namespace: connection.namespace, knownCalls: connection.knownCalls };
   }
 
   private startRecovery(connection: Connection, shouldClose: boolean, forceFresh = false): void {
     if (this.isRecovering || this.lifetime.signal.aborted) return;
     const isSettled = this.isSettled(connection);
-    const previous = !forceFresh && isSettled && !connection.isResumeBlocked && connection.handle
-      ? { handle: connection.handle, namespace: connection.namespace, knownCalls: connection.knownCalls } : undefined;
+    const previous = forceFresh ? undefined : this.getSafeCheckpoint(connection);
     this.isRecovering = true;
     this.retire(connection);
-    this.callbacks.onRecovering?.(!isSettled);
+    const interrupted = !isSettled || connection.needsCleanTurn;
+    const audioInterrupted = connection.hasUnsettledAudio || connection.hasTentativeAudio;
+    if (audioInterrupted) this.callbacks.onRecovering?.(true, true);
+    else this.callbacks.onRecovering?.(interrupted);
     void this.reconnect(shouldClose ? connection.session : undefined, previous).catch(() => {
       this.isRecovering = false;
       if (!this.lifetime.signal.aborted) this.callbacks.onClose?.();
@@ -376,25 +455,33 @@ export class GeminiRecoveringSession implements LiveModelSession {
   private async reconnect(retired?: LiveModelSession, previous?: ResumePoint): Promise<void> {
     await retired?.close().catch(() => undefined);
     this.lifetime.signal.throwIfAborted();
-    if (previous && await this.tryResume(previous)) return;
+    if (previous && await this.tryResume(previous) === "restored") return;
     this.lifetime.signal.throwIfAborted();
     await this.connectSocket();
   }
 
-  private async tryResume(previous: ResumePoint, startupSignal?: AbortSignal): Promise<boolean> {
+  private async tryResume(
+    previous: ResumePoint, startupSignal?: AbortSignal, budgetMs = SETUP_TIMEOUT_MS * 2 + ALREADY_CONNECTED_RETRY_MS,
+  ): Promise<ResumeOutcome> {
+    const deadline = Date.now() + budgetMs;
     for (let attempt = 0; attempt < 2; attempt += 1) {
+      const timeoutMs = Math.min(SETUP_TIMEOUT_MS, deadline - Date.now() - RESUMED_SETTLE_MS);
+      if (timeoutMs <= 0) return "unavailable";
       try {
-        await this.connectSocket(previous, SETUP_TIMEOUT_MS, startupSignal);
-        return true;
+        await this.connectSocket(previous, timeoutMs, startupSignal);
+        return "restored";
       } catch (error) {
+        startupSignal?.throwIfAborted();
         const reason = error instanceof ConnectionFailure ? error.reason : "terminal";
         if (reason === "terminal") throw error;
-        if (reason !== "already_connected" || attempt > 0) return false;
+        if (reason === "handle_rejected" || reason === "unsafe_output") return "provider_rejected";
+        if (reason !== "already_connected" || attempt > 0 ||
+            deadline - Date.now() <= ALREADY_CONNECTED_RETRY_MS + RESUMED_SETTLE_MS) return "unavailable";
         const signal = startupSignal ? AbortSignal.any([this.lifetime.signal, startupSignal]) : this.lifetime.signal;
         await delay(ALREADY_CONNECTED_RETRY_MS, undefined, { signal });
       }
     }
-    return false;
+    return "unavailable";
   }
 
   private finishRecovery(resumed: boolean): void {
@@ -404,28 +491,32 @@ export class GeminiRecoveringSession implements LiveModelSession {
 
   private retire(connection: Connection): void {
     this.current = undefined;
-    connection.handle = undefined;
+    this.invalidateCheckpoint(connection);
     clearTimeout(connection.goAwayTimer);
     connection.abort.abort();
   }
 }
 
-function classifyClose(event: unknown): FailureReason {
+function classifyClose(event: unknown, isResuming: boolean): FailureReason {
   const close = event as { code?: number; reason?: string } | undefined;
   const reason = typeof close?.reason === "string" ? close.reason : "";
   if (close?.code === 1008 && /already connected/iu.test(reason)) return "already_connected";
-  if (close?.code === 1008 && /session not found|(?:invalid|expired|unknown).*(?:session handle|resumption)|(?:session handle|resumption).*(?:invalid|expired|unknown)/iu.test(reason)) {
-    return "session_not_found";
+  if (/quota|resource.exhausted|rate.limit|permission|authenticat|api.key|unauthoriz|forbidden/iu.test(reason)) return "terminal";
+  if (isResuming && (close?.code === 1008 || close?.code === 1007 ||
+      /session not found|(?:invalid|expired|unknown).*(?:session handle|resumption)|(?:session handle|resumption).*(?:invalid|expired|unknown)/iu.test(reason))) {
+    return "handle_rejected";
   }
-  if (/quota|resource.exhausted|rate.limit|permission|authenticat|api.key/iu.test(reason)
-    || [1002, 1003, 1007, 1008, 1009].includes(close?.code ?? 0)) return "terminal";
+  if ([1002, 1003, 1007, 1008, 1009].includes(close?.code ?? 0)) return "terminal";
   return "transient";
 }
 
-function isTerminalHandshakeError(event: unknown): boolean {
+function classifyHandshakeError(event: unknown, isResuming: boolean): FailureReason | undefined {
   const error = event as { message?: string; error?: { message?: string } } | undefined;
   const message = error?.message ?? error?.error?.message ?? "";
-  return typeof message === "string" && /unexpected server response: (?:400|401|403|404|429)\b/iu.test(message);
+  if (typeof message !== "string") return undefined;
+  if (isResuming && /unexpected server response: 400\b/iu.test(message)) return "handle_rejected";
+  if (/unexpected server response: (?:400|401|403|404|429)\b/iu.test(message)) return "terminal";
+  return undefined;
 }
 
 function parseGoAwayMs(timeLeft: string | undefined): number | undefined {

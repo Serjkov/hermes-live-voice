@@ -397,6 +397,16 @@ describe("Gemini Live adapter helpers", () => {
     ]);
   });
 
+  it("suppresses interrupted media in non-streaming relay conversations too", () => {
+    expect(normalizeGeminiLiveMessage({
+      serverContent: {
+        interrupted: true,
+        outputTranscription: { text: "Old output" },
+        modelTurn: { parts: [{ inlineData: { data: "AAA=" } }] },
+      },
+    })).toEqual([{ type: "response", status: "cancelled" }]);
+  });
+
   it("accepts the Developer API's actual SDK voice activity shape in streaming mode", () => {
     const forward = vi.fn();
     const onMessage = createGeminiLiveEventForwarder(forward, true, true, true);

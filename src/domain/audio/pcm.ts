@@ -7,10 +7,22 @@ export const MAX_PCM_SAMPLE_RATE = 192_000;
 // rate range. Keep the resulting allocation bounded even if an upstream frame
 // limit is raised or this helper is called outside the gateway.
 export const MAX_RESAMPLED_PCM16_BYTES = 16 * 1024 * 1024;
+const PCM16_QUIET_PEAK = 64;
 
 export interface PcmAudioFrame {
   data: string;
   mimeType: string;
+}
+
+/** A conservative transport hint, never a substitute for provider VAD. */
+export function isQuietPcm16(frame: PcmAudioFrame): boolean {
+  if (!isPcmMimeType(frame.mimeType)) return false;
+  const samples = Buffer.from(frame.data, "base64");
+  if (samples.length % Int16Array.BYTES_PER_ELEMENT !== 0) return false;
+  for (let offset = 0; offset < samples.length; offset += Int16Array.BYTES_PER_ELEMENT) {
+    if (Math.abs(samples.readInt16LE(offset)) > PCM16_QUIET_PEAK) return false;
+  }
+  return true;
 }
 
 export function normalizePcm16Audio<T extends PcmAudioFrame>(audio: T, targetRate: number): T {

@@ -94,10 +94,10 @@ export interface LiveModelCallbacks {
   onClose?(event?: unknown): void;
   onError?(error: unknown): void;
   canResume?(): boolean;
-  onRecovering?(interrupted: boolean): void;
+  onRecovering?(interrupted: boolean, audioInterrupted?: true): void;
   onRecovered?(resumed: boolean): void;
   onResumedInput?(): void;
-  onInitialResumption?(reason: "restored" | "configuration_changed" | "provider_rejected"): void;
+  onInitialResumption?(reason: "restored" | "configuration_changed" | "provider_rejected" | "unavailable"): void;
 }
 
 /** Internal provider state. Never put this checkpoint on the client wire. */
@@ -106,6 +106,8 @@ export interface LiveModelResumePoint {
   namespace: number;
   knownCalls: readonly string[];
   setupFingerprint: string;
+  /** Resumed conversation saw no new input or output; keep its original local retention deadline. */
+  isUnchanged?: true;
 }
 
 export interface LiveToolResponseOptions {
@@ -119,6 +121,7 @@ export interface LiveModelSession {
   sendText(text: string): Promise<void | false>;
   /** Returns true when this call starts or schedules a provider response. */
   sendAudioStreamEnd(): Promise<boolean>;
+  settleTentativeAudio?(): void;
   cancelResponse(reason?: string, truncate?: RealtimeResponseTruncation): Promise<boolean>;
   /** Retire the uncorrelatable output stream before accepting replacement input. */
   restartStreamingSession?(replayRecentAudio: boolean): Promise<void>;
