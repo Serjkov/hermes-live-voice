@@ -47,6 +47,7 @@ export class AudioDuckingSession {
       this.isInteractionOpen = true;
       this.hasTurnInput = false;
       this.speechStartedAt = this.lastSpeechEndedAt = undefined;
+      if (!this.isHolding) this.isSilentCompletionSuppressed = false;
       this.trace("activated", { source: event.source, playerId: this.playerId, interaction, relayDelayMs: event.relayDelayMs });
       this.acquire("activation", event.relayDelayMs);
       this.refreshPlayer();
@@ -97,6 +98,7 @@ export class AudioDuckingSession {
   }
 
   observeInput(isSpeechStart = false, source: InputSource = "transcript"): void {
+    if (isSpeechStart && !this.isHolding) this.isSilentCompletionSuppressed = false;
     this.acquire(source);
     if (isSpeechStart) this.refreshPlayer();
     this.hasTurnInput = true;

@@ -569,6 +569,20 @@ describe("audio ducking", () => {
     expect(players.writes).toEqual([["a", 15], ["a", 60], ["a", 15], ["a", 60]]);
   });
 
+  it("accepts a silent turn boundary after new VAD reacquires a released player", async () => {
+    const session = controller.createSession("new-silent-turn");
+    session.accept(activate());
+    session.completeSilentTool();
+    await vi.advanceTimersByTimeAsync(playbackAndIdleMs);
+    expect(players.writes).toEqual([["a", 15], ["a", 60]]);
+    expect(session.completeResponse()).toBeUndefined();
+    session.observeSpeechActivity("ACTIVITY_START");
+    session.observeSpeechActivity("ACTIVITY_END");
+    expect(session.completeResponse()).toEqual(expect.any(Number));
+    await vi.advanceTimersByTimeAsync(playbackAndIdleMs);
+    expect(players.writes).toEqual([["a", 15], ["a", 60], ["a", 15], ["a", 60]]);
+  });
+
   it("does not restore for cancellation of an earlier response during barge-in processing", async () => {
     const session = controller.createSession("vad-barge-in");
     session.accept(activate());
