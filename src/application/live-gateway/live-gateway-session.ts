@@ -290,6 +290,7 @@ export class LiveGatewaySession {
     let connected: LiveModelSession | undefined;
     let unsubscribe: (() => void) | undefined;
     const providerSetup = new AbortController();
+    const providerEvents: LiveModelEvent[] = [];
     try {
       this.protocolVersion = message.protocolVersion;
       this.initializeVoiceLifecycle();
@@ -318,7 +319,6 @@ export class LiveGatewaySession {
       startupPhase = "realtime";
       await this.reserveDeviceContext();
       if (this.closing) return;
-      const providerEvents: LiveModelEvent[] = [];
       let providerEventBytes = 0;
       let providerOpened = false;
       let startupFailure: Error | undefined;
@@ -360,10 +360,12 @@ export class LiveGatewaySession {
         signal: AbortSignal.any([this.abort.signal, providerSetup.signal]),
         callbacks: {
           onOpen: () => {
+            if (providerSetup.signal.aborted) return;
             providerOpened = true;
             resolveOpen();
           },
           onClose: (event) => {
+            if (providerSetup.signal.aborted) return;
             if (!this.readySent) {
               rejectStartup(new Error("Realtime provider session closed before ready."));
               return;
@@ -377,6 +379,7 @@ export class LiveGatewaySession {
             void this.closeClientAfterCleanup(1011, "realtime provider closed");
           },
           onError: (error) => {
+            if (providerSetup.signal.aborted) return;
             if (!this.readySent) {
               rejectStartup(new Error(publicRealtimeStartupError(error, this.deps.config.server.providerReadyTimeoutMs)));
               return;
@@ -404,7 +407,7 @@ export class LiveGatewaySession {
             this.deps.logger.info("Gemini device context selected", { sessionId: this.id, reason });
           },
           onEvent: (event) => {
-            if (this.closing) return;
+            if (this.closing || providerSetup.signal.aborted) return;
             if (!this.readySent) {
               const bytes = safeJsonByteLength(event);
               if (
@@ -566,6 +569,7 @@ export class LiveGatewaySession {
         if (this.xiaozhi?.deviceId) void this.closeClientAfterCleanup(1011, "Xiaozhi voice setup failed");
       }
     } finally {
+      providerEvents.length = 0;
       this.starting = false;
     }
   }

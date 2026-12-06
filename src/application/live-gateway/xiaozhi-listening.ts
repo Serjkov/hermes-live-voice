@@ -59,6 +59,8 @@ export class XiaozhiListening {
       if (this.interaction) {
         this.inputGeneration += 1;
         this.resetInput();
+        this.providerUntil = 0;
+        this.hasOutput = false;
         this.hasCompletedUserTurn = false;
         this.clearPlayback();
       }
@@ -148,12 +150,13 @@ export class XiaozhiListening {
   }
 
   completeResponse(generation: number | undefined, isInProgress: boolean, isNotification = false): void {
-    if (this.hasOutput) this.completedGeneration = generation;
+    const hasOutput = this.hasOutput;
+    if (hasOutput) this.completedGeneration = generation;
     this.hasOutput = false;
     this.silenceSince = Date.now();
     const belongsToInput = this.responseInputGeneration === undefined || this.responseInputGeneration === this.inputGeneration;
     if (isInProgress) {
-      this.observeProviderProgress();
+      if (!this.providerUntil || hasOutput) this.observeProviderProgress();
     } else {
       this.providerUntil = 0;
       if (belongsToInput && !isNotification) this.finishUserTurn();

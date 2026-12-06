@@ -137,6 +137,18 @@ describe("Xiaozhi listening lifecycle", () => {
     expect(onIdle).toHaveBeenCalledExactlyOnceWith("idle");
   });
 
+  it("does not renew the progress watchdog on repeated empty IN_PROGRESS boundaries", () => {
+    const { listening, onIdle } = createListening();
+    listening.completeResponse(undefined, true);
+    for (let second = 0; second < 50; second += 10) {
+      vi.advanceTimersByTime(10_000);
+      listening.completeResponse(undefined, true);
+    }
+    expect(onIdle).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(10_000);
+    expect(onIdle).toHaveBeenCalledExactlyOnceWith("stalled");
+  });
+
   it("does not turn a late standalone final transcript into new listening activity", () => {
     const { listening, onIdle } = createListening();
     listening.observeInput(true);
@@ -215,6 +227,7 @@ describe("Xiaozhi listening lifecycle", () => {
   it("starts a fresh VAD window on reactivation and closes only on the current ended event", () => {
     const { listening, onIdle } = createListening();
     listening.observeSpeech("ACTIVITY_START");
+    listening.startResponse();
     vi.advanceTimersByTime(59_000);
     listening.accept({ type: "voice.lifecycle", interaction: 2, event: {
       kind: "activated", deviceId: "room_a", source: "detect",
