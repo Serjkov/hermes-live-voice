@@ -288,7 +288,9 @@ log entry (use each device's own value, including letter case). From your
 authorized MCP client's `players_list_players` (FastMCP) or `get_players`
 (built-in endpoint) result, copy the exact `player_id` of the individual
 speaker. With FastMCP this can be a Music Assistant Universal Player that wraps
-one speaker's output protocols. Do not select a group, a sync leader or member,
+one speaker's output protocols. Map all Xiaozhi devices controlling the same
+speaker to that same visible Music Assistant `player_id`; do not map its hidden
+output protocols separately. Do not select a group, a sync leader or member,
 or use the display name. Grant the
 gateway permission to read players and set the target player's volume.
 
@@ -307,11 +309,16 @@ gateway permission to read players and set the target player's volume.
    [`xiaozhi-audio-ducking-lifecycle.patch`](../xiaozhi-audio-ducking-lifecycle.patch)
    the same way. It waits for the device WebSocket's send buffer and handles a
    new response starting while the previous queue is still draining.
-3. Verify on a separate gateway/relay first; then restart your services manually
+3. Optionally check and apply
+   [`xiaozhi-audio-ducking-drain-timeout.patch`](../xiaozhi-audio-ducking-drain-timeout.patch)
+   after both patches. It gives the encoder and transport five seconds to drain
+   once the relay's paced audio queue is empty, then releases the gate on
+   `tts:stop` without reporting a drain it could not confirm.
+4. Verify on a separate gateway/relay first; then restart your services manually
    when ready. Make sure a reverse proxy passes the optional
    [relay lifecycle headers](client-protocol.md#optional-relay-voice-lifecycle).
    Avoid separate gateway instances managing the same speaker concurrently.
-4. To disable, stop the gateway gracefully and set `AUDIO_DUCKING_ENABLED=false`
+5. To disable, stop the gateway gracefully and set `AUDIO_DUCKING_ENABLED=false`
    for its next start. The patched relay can stay in place, or reverse the patch
    files in reverse order with `git apply -R` once the feature is disabled.
    Neither action changes the Direct MCP Music switches.
@@ -335,6 +342,17 @@ music returns to its regular level after the acknowledgement, ducks again for
 the completion notice or spoken result, and restores after the matching relay
 drain. A silent music command should release without producing an audio frame.
 
+On an isolated speaker, drop MCP connectivity while the level is low. Restore
+connectivity and check that the original level returns without another duck
+cycle. Repeat with mute/unmute and temporarily unavailable player feedback.
+Then terminate the test gateway while the level is low and start it again with
+the same task-state path, MCP endpoint and player mapping; check that a recent,
+still-matching duck is recovered. Repeat after changing the slider to a
+different level while the gateway is down; that choice should be preserved.
+Test a long or interrupted answer with a delayed or missing relay drain, and
+confirm that the gateway keeps the music low through estimated playback while
+the separate listening timer still controls when the relay connection closes.
+
 With `HERMES_LIVE_LOG_LEVEL=debug` in the gateway process, inspect `Audio ducking`
 entries for activation source, player, volumes, drain, follow-up, and skips.
 Skip entries include a reason and the normalized player state, level, mute,
@@ -351,30 +369,41 @@ pre-connect delay for relay wake signals. It excludes acoustic detection and
 unmeasured network transit. `commandMs` measures the MCP write round trip.
 Measure when the Bluetooth speaker actually changes loudness separately.
 
-**Limits.** The relay reports handing off its last Opus frame, not the physical
-end of playback. The gateway adds a 500 ms client margin and the configured
-follow-up window. A longer pause in continuous listening can end the current
-duck; Gemini VAD can acquire it again before a transcript is available. The idle
-timer cannot restore during detected speech. `ACTIVITY_END` does not replace
-the response or drain boundary. Transcripts still help when no VAD start
-arrives; if a start arrives without an end, the watchdog bounds how long the
-volume can stay low. A speech signal received after a restore write was sent
-cannot recall that write. Without a wire wake signal,
-initial `listen.start` is the earliest fallback. Reset, pause and mute commands
-are not used for ducking. A restore is skipped if the player is off, muted,
-unavailable, or no longer reports the last applied level. Music Assistant does
-not provide an atomic compare-and-set or a separate ducking gain over MCP:
-device reporting may lag and an external write can race a restore. The gateway
-re-reads known stale levels within Music Assistant's two-second command-feedback
-window. It will not compound ducking if the old level still appears afterward.
-An external change to the exact same level as an in-flight command or its
-previous reading cannot be distinguished from delayed reports. Notification
-ducking starts before the handoff to Gemini, but slow MCP or device I/O can
-still make the first audio audible at the previous level. The gateway attempts
-restoration before closing MCP on graceful shutdown and does not blindly retry
-an unacknowledged write. The snapshot is in memory; after a crash,
-or if the player cannot be read safely on release, inspect the level in Music
-Assistant and restore it manually if needed.
+**Playback limits.** The relay reports sending its last Opus frame. It cannot
+confirm physical playback. The gateway uses the later of its PCM estimate and
+a matching drain, then adds a 500 ms client margin and the configured
+follow-up window. When a response contains audio but no drain arrives, it
+allows up to five extra seconds. A late transcript alone cannot cancel a
+pending release; new VAD, a tool call or a new answer can. Slow MCP or device
+I/O can still leave the first audio audible at the previous level.
+
+**Volume recovery.** The gateway journals the target and original level before
+sending a write, in a separate file beside `HERMES_LIVE_TASK_STATE_FILE` scoped
+to the configured MCP endpoint. Recovery only considers still configured
+player IDs. Restoring requires a fresh, safe snapshot matching a recent
+temporary level (at most ten minutes old); off, muted, missing and grouped
+players are left alone while their snapshot is retained. The gateway checks
+again for up to twelve seconds per reconciliation, and revisits unresolved
+entries on a later interaction or restart. If it sees a different user level,
+it does not restore the old one.
+
+The supported MCP volume commands lack compare-and-set and a separate ducking
+gain. A manual change can still race an already-sent write, and a manual
+choice of exactly the temporary level can look identical to delayed feedback.
+The gateway does not resend a restore whose outcome is unknown. If Music
+Assistant never executed that restore and continues to report the temporary
+level, set an exact volume via Direct Music or adjust it in Music Assistant.
+Relative Direct Music requests are declined while the base is ambiguous;
+with ducking configured, Direct Music volume failures do not fall back to
+Hermes because it does not see the temporary-volume policy. Volume commands
+issued independently in Hermes still operate on Music Assistant's current level.
+The gateway attempts restoration before closing MCP on graceful shutdown.
+
+The adapter still serializes operations across players: a search or a command
+for another player can delay ducking. The two supported MCP dialects do not
+provide a common stable physical-volume identity; FastMCP `PlayerBrief`
+reports group relationships but no protocol-to-volume-owner mapping. Music
+Assistant itself manages [protocol linking and Universal Players](https://github.com/music-assistant/server/blob/2.10.14/music_assistant/controllers/players/README.md#protocol-linking).
 
 Automatic ducking skips groups and ambiguous volume readings. A group's reported
 level alone cannot reveal changes to individual members or guarantee restoration

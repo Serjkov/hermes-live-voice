@@ -1,0 +1,31 @@
+diff --git a/app.js b/app.js
+--- a/app.js
++++ b/app.js
+@@ -730,12 +730,21 @@ wssXiaozhi.on('connection', (ws, req) => {
+           const chunkToSend = audioOutputQueue.shift();
+           if (ws.readyState === WebSocket.OPEN) ws.send(chunkToSend);
+         }
+-        // An empty encoder queue doesn't imply the last frame left the WebSocket send buffer.
+-        if (duckingDrain && audioOutputQueue.length === 0 && encoder.writableLength === 0
+-            && ws.readyState === WebSocket.OPEN && ws.bufferedAmount === 0) {
+-          provider?.sendAudioDrained(duckingDrain);
+-          logger.debug(`[${sessionId}] Hermes relay drained generation ${duckingDrain.generation}`);
+-          duckingDrain = null;
++        if (duckingDrain && audioOutputQueue.length === 0) {
++          // Start only once the paced queue is empty; a long valid answer can
++          // take longer to send than the wait for the final encoder/socket tail.
++          const drainTimeoutMs = 5000;
++          duckingDrain.waitStartedAt ??= performance.now();
++          if (encoder.writableLength === 0 && ws.readyState === WebSocket.OPEN && ws.bufferedAmount === 0) {
++            provider?.sendAudioDrained(duckingDrain);
++            logger.debug(`[${sessionId}] Hermes relay drained generation ${duckingDrain.generation}`);
++            duckingDrain = null;
++          } else if (performance.now() - duckingDrain.waitStartedAt >= drainTimeoutMs) {
++            // Let the existing TTS stop path run, without confirming a drain
++            // the device transport did not complete.
++            logger.warn(`[${sessionId}] Hermes relay drain timed out for generation ${duckingDrain.generation}`);
++            duckingDrain = null;
++          }
+         }
+         if (!hadAudio && (modelDone || !isSpeaking) && ttsTextQueue.length === 0 && !duckingDrain) {
+           if (isSpeaking) {
