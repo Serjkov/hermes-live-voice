@@ -240,6 +240,25 @@ describe("audio ducking", () => {
     expect(players.writes).toEqual([["a", 15], ["a", 60]]);
   });
 
+  it("finds music started externally late in a long active turn and stops checking on release", async () => {
+    const speaker = players.players.get("a")!;
+    speaker.state = "idle";
+    const session = controller.createSession("long-turn-starts-with-music-off");
+    session.accept(activate());
+    session.beginResponse();
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(players.writes).toEqual([]);
+    speaker.state = "playing";
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(players.writes).toEqual([["a", 15]]);
+    await session.close();
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(players.writes).toEqual([["a", 15], ["a", 60]]);
+    const reads = players.reads.length;
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(players.reads).toHaveLength(reads);
+  });
+
   it("checks a lost duck receipt and never repeats an unconfirmed restore", async () => {
     players.hasLostReceipt = true;
     const session = controller.createSession("unknown-outcome");

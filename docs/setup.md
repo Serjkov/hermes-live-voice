@@ -385,7 +385,9 @@ temporary level (at most ten minutes old); off, muted, missing and grouped
 players are left alone while their snapshot is retained. The gateway checks
 again for up to twelve seconds per reconciliation, and revisits unresolved
 entries on a later interaction or restart. If it sees a different user level,
-it does not restore the old one.
+it does not restore the old one. During a long active interaction, a player
+that has not yet been ducked is checked at a lower rate after the initial
+window, so music started externally can still be ducked.
 
 The supported MCP volume commands lack compare-and-set and a separate ducking
 gain. A manual change can still race an already-sent write, and a manual

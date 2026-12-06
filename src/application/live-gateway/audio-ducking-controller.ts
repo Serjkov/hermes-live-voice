@@ -21,6 +21,7 @@ const FEEDBACK_POLL_MS = 200;
 const RETRY_POLL_MS = 1_000;
 const FEEDBACK_WINDOW_MS = 2_000;
 const RETRY_WINDOW_MS = 12_000;
+const ACTIVE_PLAYER_POLL_MS = 3_000;
 // An old coincidence between a player level and a journal entry is not
 // sufficient evidence to change the current volume after an outage or restart.
 const MAX_RESTORE_AGE_MS = 10 * 60_000;
@@ -181,14 +182,18 @@ export class AudioDuckingController implements VoiceVolumePolicy {
 
   private retry(playerId: string, hold: PlayerHold, isCurrent: () => boolean, retryMs: number): void {
     const remaining = hold.retryUntil - Date.now();
-    if (remaining <= 0) {
+    const isWaitingForPlayback = hold.owners.size > 0 && !hold.volume && !hold.isOverridden;
+    if (remaining <= 0 && !isWaitingForPlayback) {
       if (hold.volume) this.logger.debug("Audio ducking reconciliation deferred", { playerId, phase: hold.volume.phase });
       return;
     }
+    // A long active turn may start with a silent or disconnected player.
+    // Keep checking at a lower rate, but stop as soon as the last owner leaves.
+    const waitMs = remaining > 0 ? Math.min(retryMs, remaining) : ACTIVE_PLAYER_POLL_MS;
     hold.retry = setTimeout(() => {
       hold.retry = undefined;
       hold.pending = Promise.resolve().then(() => this.reconcile(playerId, hold, isCurrent));
-    }, Math.min(retryMs, remaining));
+    }, waitMs);
     hold.retry.unref?.();
   }
 
