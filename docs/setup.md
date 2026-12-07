@@ -627,7 +627,12 @@ outcome, and JSON response bytes (excluding Gemini's response envelope).
 `Gemini Live usage` records the SDK's reported token counts in either run
 when Gemini sends `usageMetadata`, including tool prompt tokens if present.
 Compare matching turns; do not sum partial/repeated usage snapshots or treat
-omitted counters as zero. Response size is in bytes, not tokens.
+omitted counters as zero. `Gemini Live instruction setup` records the effective
+prompt mode, Agent turn delivery, Direct Music and Speaker ID flags, and sizes in
+Unicode characters and UTF-8 bytes for the system instruction and the compact
+JSON declaration array. It does not log the instruction text or notice markers.
+These setup sizes are not token counts; `Gemini Live usage` covers the session's
+model input and output, not an isolated count for each setup field.
 
 ### Sunny customization
 
@@ -654,21 +659,18 @@ SUNNY_PROMPT_FILE="/home/example/.hermes/hermes-live/system-prompt.txt"
 SUNNY_GEMINI_VOICE="Charon"
 ```
 
-The prompt file is not created automatically. A suitable starting text is:
+The prompt file is not created automatically. Set a name and language preference
+that suit the installation; see the [recommended Sunny custom prompt](#recommended-sunny-custom-prompt)
+for a Russian-speaking setup. There is no default preference for Russian.
 
-```txt
-Your spoken name is Sunny (Санни). You are the voice interface of Hermes Agent.
-Do not change the original routing and task-control rules.
-Do not claim an action was completed without a confirmed tool result. Preserve all original task-control, notification, approval and interruption rules.
-```
-
-Both modes instruct the conversational model to use the user's current language
-unless explicitly asked otherwise, including when conveying tool output. Separate
-out-of-band announcements and local exact speech can still use their source
+Both modes keep an explicitly preferred language, or the established language of
+the conversation if no preference is set. A clear request can switch it;
+uncertain recognition, isolated foreign words, and a tool's output language do
+not. Out-of-band announcements and local exact speech can still use their source
 language. With Agent turn off, unbound `custom` conversations handle casual
-dialogue, general knowledge, and simple reasoning directly. They delegate to Hermes in the background
-when a request needs careful reasoning, reliable verification, current information,
-persistent memory, personal context, external tools, or real-world actions.
+dialogue, general knowledge, and simple reasoning directly. They can offer
+background work when needed capabilities are unavailable in the current turn.
+Explicit background requests take priority for the relevant part of a request.
 Selected Hermes chats retain their existing routing. The extra prompt file and
 voice setting apply only to Gemini. Set `SUNNY_PROMPT_MODE` to `original` to
 restore the original prompt mode without changing the voice. Restart the gateway
@@ -677,6 +679,20 @@ session connects. These are model instructions, not guarantees of model behavior
 Known Gemini voices also set the assistant's grammatical agreement in both modes
 (for example, Charon is masculine, and Kore and Aoede are feminine). An unknown
 or unspecified voice uses neutral self-reference where possible.
+
+The Dashboard shows an example of the base instructions for a selected chat
+without Agent turn, with the notice marker redacted. It does not show the
+assembled instructions for a running session.
+
+#### Recommended Sunny custom prompt
+
+For a Russian-speaking installation, put the following text in the user prompt
+in `custom` mode. It is an optional preference for Gemini's speech and does not
+replace gateway instructions or configure how Hermes stores memory.
+
+```txt
+Ты — Санни. Отвечай по-русски, пока пользователь явно не попросит ответить на другом языке; отдельное иностранное слово, сомнительная расшифровка и язык результата этого не меняют. Сохраняй названия и смысл цитат. Говори прямо и без лишних вступлений. Если ослышка или неоднозначность меняет ответ либо действие, задай один короткий уточняющий вопрос; учитывай последнюю ясную поправку.
+```
 
 #### Spoken background results
 
@@ -732,7 +748,9 @@ execution and voice delivery states. A completed run can have an interrupted
 answer. The status tool does not cancel work, but asking aloud may itself
 interrupt the active request before Gemini knows what the question is about.
 Sunny can continue a confirmed cancelled request in the background after an
-explicit request or agreement; the gateway reuses the original assignment.
+explicit request or agreement, only if no dispatch attempt was made; the gateway
+reuses the original assignment. If it may have already been sent, check its
+effects before asking for new work.
 This starts a new task, and does not resume the old process mid-execution.
 Gemini interprets spoken consent and task references; this is not a
 client-confirmed authorization mechanism.
