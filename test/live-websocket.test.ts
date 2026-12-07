@@ -116,7 +116,8 @@ describe("Sunny barge-in across response generations", () => {
     current.message(geminiAudio("AQE="));
     current.message({ serverContent: { turnComplete: true } });
     const completion = await client.messages.wait("response.completed");
-    await delay(400); // Longer than the PCM-only estimate; relay has not drained.
+    // Even the Listening grace is not evidence that the paced relay drained.
+    vi.spyOn(Date, "now").mockReturnValue(Date.now() + 6_500);
     current.message({ voiceActivity: { type: "ACTIVITY_START", audioOffset: "0s" } });
     expect(await client.messages.wait("response.cancelled"))
       .toMatchObject({ playbackGeneration: completion.playbackGeneration });

@@ -1310,7 +1310,11 @@ export class LiveGatewaySession {
   private hasPendingRelayPlayback(): boolean {
     const playback = this.relayPlayback;
     if (!playback?.hasAudio) return false;
-    return (playback.drainUntil ?? Math.max(this.providerPlaybackUntil, this.xiaozhi?.getPlaybackDeadline() ?? 0)) > Date.now();
+    if (playback.drainUntil !== undefined) return playback.drainUntil > Date.now();
+    // The listening deadline is a fallback for idling, not evidence that
+    // the paced relay (or the network) has delivered all of this response.
+    if (playback.interaction > 0) return playback.interaction === this.relayAudioInteraction;
+    return this.providerPlaybackUntil > Date.now();
   }
 
   private cancelCompletedRelayPlayback(playbackGeneration: number): void {
