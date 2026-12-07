@@ -3399,7 +3399,7 @@ describe("transport, tool-call, and notification safety", () => {
       },
     });
     await expect(provider.latest.toolResponses.wait((entry) => entry.call.id === "unknown_active_list")).resolves
-      .toMatchObject({ response: { ok: true, tasks: [] } });
+      .toMatchObject({ response: { ok: true, tasks: [], uncertain_task_ids: [taskId] } });
 
     provider.emit({
       type: "tool_call",

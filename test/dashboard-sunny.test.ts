@@ -99,8 +99,8 @@ describe("Sunny Dashboard settings", () => {
   });
 
   it.each([
-    [false, "733db17eb00c418218a4f54dbc4168f47a466be882ecb7740315207fbdbeb6ab"],
-    [true, "9afa43bdda452ea8a65b853c8605d78b6e877098593a87e786ea42c16e6fc5ef"],
+    [false, "6dcccca6a3d595e03fd17600ef9264671c3bb9d8a6eee171a2ccf045a28d37d5"],
+    [true, "11f53d946c8d6f1b237ffd4caf00180a6d09f0e90378a93c739a38b5578e0dfa"],
   ] as const)("keeps the translation aligned with the original prompt (read-only trust=%s)", (trust, hash) => {
     const { en, ru } = previewOriginalInstruction(trust);
     // A change to the upstream wording requires reviewing the matching Russian translation.

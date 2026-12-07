@@ -5,7 +5,8 @@ import { join } from "node:path";
 import { hostname, platform, tmpdir } from "node:os";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
-  FileTaskStore,
+  FileTaskStore as RuntimeFileTaskStore,
+  type FileTaskStoreOptions,
   syncDirectoryHandle,
   TaskStoreCapacityError,
   TaskStoreConflictError,
@@ -23,8 +24,17 @@ import {
 } from "../src/domain/tasks/index.js";
 
 const cleanupPaths: string[] = [];
+const stores: RuntimeFileTaskStore[] = [];
+
+class FileTaskStore extends RuntimeFileTaskStore {
+  constructor(options: FileTaskStoreOptions) {
+    super(options);
+    stores.push(this);
+  }
+}
 
 afterEach(async () => {
+  await Promise.allSettled(stores.splice(0).map((store) => store.close()));
   await Promise.all(cleanupPaths.splice(0).map((path) => rm(path, { recursive: true, force: true })));
 });
 

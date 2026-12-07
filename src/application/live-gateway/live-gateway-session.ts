@@ -1685,7 +1685,9 @@ export class LiveGatewaySession {
           }
           // Working tasks precede the queue and history in a bounded voice
           // response. Reconnect snapshots still hydrate the complete inbox.
-          const selected = [...records].sort((left, right) => taskInboxPriority(left) - taskInboxPriority(right));
+          const blockingTasks = includeCompleted ? [] : records.filter((record) => isTaskNotificationState(record.status));
+          const selected = (includeCompleted ? [...records] : records.filter((record) => !isTaskNotificationState(record.status)))
+            .sort((left, right) => taskInboxPriority(left) - taskInboxPriority(right));
           const visible = summaryOnly ? [
             ...selected.filter((record) => !isTaskNotificationState(record.status)),
             ...selected.filter((record) => isTaskNotificationState(record.status))
@@ -1713,10 +1715,12 @@ export class LiveGatewaySession {
             } : {}),
             ...(summaryOnly ? {
               spoken_response: taskInboxSpokenSummary(visible, includeCompleted)
+                + (blockingTasks.length ? " Work with an unconfirmed outcome may delay new background tasks." : "")
                 + (partial ? " This list is partial. Open the task inbox for retained details." : "")
                 + (agentRequest && includeCompleted ? agentSpokenStatus(agentRequest.execution_status, agentRequest.voice_status) : ""),
               has_older_tasks: hasOlderTasks,
             } : {}),
+            ...(blockingTasks.length ? { uncertain_task_ids: blockingTasks.slice(0, MAX_PUBLIC_TASKS).map((task) => task.taskId) } : {}),
             ok: true,
             tasks,
             truncated: partial,
@@ -2403,7 +2407,7 @@ export class LiveGatewaySession {
     if (event.type === "ducking_speech_activity") {
       if (event.activity === "ACTIVITY_START") {
         this.isAwaitingRecoveryInput = false;
-        this.clearNotificationResponsePending("interrupted");
+        if (!this.isAgentStreaming()) this.clearNotificationResponsePending("interrupted");
         this.musicInputRevision++;
         this.voiceToolTurn = undefined;
       }
@@ -2638,6 +2642,10 @@ export class LiveGatewaySession {
     if (offer && (!record.notification.unread || record.notification.voiceDisposition || offer.notificationId !== notification?.notificationId)) {
       this.resultOffers.delete(record.taskId);
     }
+    const claimed = this.claimedNotifications.get(record.taskId);
+    if (claimed && (notificationIdForTask(claimed) !== notification?.notificationId || !isEligibleForVoiceNotice(record))) {
+      this.releaseNotificationClaim(record.taskId);
+    }
     if (notification && isEligibleForVoiceNotice(record)) {
       this.queueNotification(record, "terminal");
     } else {
@@ -2733,7 +2741,7 @@ export class LiveGatewaySession {
     if (candidates.length === 0) return;
     const single = this.hasBackgroundSpeech() && (candidates.find(needsIndividualNotice) || candidates.find(hasSubstantiveResult));
     this.notificationFlushRunning = true;
-    const records: TaskRecord[] = [];
+    let records: TaskRecord[] = [];
     const epoch = this.streamingSessionEpoch;
     try {
       for (const candidate of single ? [single] : candidates) {
@@ -2771,6 +2779,7 @@ export class LiveGatewaySession {
           });
         }
       }
+      records = records.filter((record) => this.claimedNotifications.get(record.taskId) === record);
       if (records.length === 0) return;
 
       // A claim is asynchronous. Speech or a normal provider response can
