@@ -15,6 +15,7 @@ export interface StartRunParams {
   input: string;
   sessionId: string;
   sessionKey: string;
+  idempotencyKey?: string;
   instructions?: string;
   conversationHistory?: Array<{ role: string; content: string }>;
 }
@@ -90,7 +91,9 @@ export type HermesRunStatus =
   | "stopping"
   | "completed"
   | "failed"
-  | "cancelled";
+  | "cancelled"
+  | "unknown"
+  | "interrupted";
 
 export interface HermesRunUsage {
   input_tokens: number;
@@ -112,6 +115,12 @@ export interface HermesRunSnapshotBase {
 
 export interface HermesRunActiveSnapshot extends HermesRunSnapshotBase {
   status: "queued" | "running" | "waiting_for_approval" | "stopping";
+  pendingApprovals?: readonly HermesApprovalTarget[];
+}
+
+export interface HermesApprovalTarget {
+  requestId: string;
+  executionGeneration: number;
 }
 
 export interface HermesRunCompletedSnapshot extends HermesRunSnapshotBase {
@@ -133,7 +142,8 @@ export type HermesRunSnapshot =
   | HermesRunActiveSnapshot
   | HermesRunCompletedSnapshot
   | HermesRunFailedSnapshot
-  | HermesRunCancelledSnapshot;
+  | HermesRunCancelledSnapshot
+  | (HermesRunSnapshotBase & { status: "unknown" | "interrupted" });
 
 export interface HermesRequestOptions {
   signal?: AbortSignal;
@@ -175,11 +185,14 @@ export interface HermesRunsPort {
   ): Promise<HermesSessionChatResult>;
   startRun(params: StartRunParams, signal?: AbortSignal): Promise<StartRunResult>;
   getRun(runId: string, options?: AbortSignal | HermesRequestOptions): Promise<HermesRunSnapshot>;
-  stopRun(runId: string, options?: AbortSignal | HermesRequestOptions): Promise<{ run_id: string; status: "stopping" }>;
+  stopRun(runId: string, options?: AbortSignal | HermesRequestOptions): Promise<{
+    run_id: string;
+    status: "stopping" | "cancelled" | "completed" | "failed" | "interrupted";
+  }>;
   submitApproval(
     runId: string,
     choice: ApprovalChoice,
-    options?: { approvalId?: string; resolveAll?: boolean; signal?: AbortSignal; sessionKey?: string },
+    options?: HermesRequestOptions & { approvalId?: string; resolveAll?: boolean; target?: HermesApprovalTarget },
   ): Promise<ApprovalResult>;
   streamRunEvents(runId: string, options?: AbortSignal | HermesRequestOptions): AsyncGenerator<HermesRunEvent>;
 }

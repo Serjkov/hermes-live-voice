@@ -22,7 +22,7 @@ const ALLOWED_TASK_TRANSITIONS: Readonly<Record<TaskStatus, ReadonlySet<TaskStat
   queued: new Set(["dispatching", "cancelled"]),
   dispatching: new Set(["queued", "running", "failed", "cancelled", "dispatch_unknown"]),
   running: new Set(["waiting_for_approval", "stopping", "completed", "failed", "cancelled", "unknown"]),
-  waiting_for_approval: new Set(["running", "stopping", "failed", "cancelled", "unknown"]),
+  waiting_for_approval: new Set(["running", "stopping", "completed", "failed", "cancelled", "unknown"]),
   stopping: new Set(["completed", "failed", "cancelled", "unknown"]),
   completed: new Set(),
   failed: new Set(),
@@ -40,6 +40,7 @@ export interface TaskTransitionOptions {
   usage?: unknown;
   error?: string;
   upstreamRunMissing?: boolean;
+  upstreamRunInterrupted?: boolean;
 }
 
 export interface AppendTaskEventInput {
@@ -64,6 +65,11 @@ export function isTaskTerminal(status: TaskStatus): boolean {
   return TERMINAL_TASK_STATUSES.has(status);
 }
 
+export function isTaskOperationallyClosed(record: TaskRecord): boolean {
+  return isTaskTerminal(record.status) || record.upstreamRunMissingAt !== undefined
+    || record.upstreamRunInterruptedAt !== undefined || record.operatorContainedAt !== undefined;
+}
+
 export function canTransitionTask(from: TaskStatus, to: TaskStatus): boolean {
   return from === to || ALLOWED_TASK_TRANSITIONS[from].has(to);
 }
@@ -75,12 +81,12 @@ export function transitionTask(
 ): TaskRecord {
   const record = parseTaskRecord(value);
   const target = TaskStatusSchema.parse(nextStatus);
-  const recordingMissingRun = record.status === target
+  const recordingDisposition = record.status === target
     && target === "unknown"
-    && options.upstreamRunMissing === true
-    && record.upstreamRunMissingAt === undefined;
-  if (record.status === target && !recordingMissingRun) return record;
-  if (!recordingMissingRun && !ALLOWED_TASK_TRANSITIONS[record.status].has(target)) {
+    && ((options.upstreamRunMissing === true && record.upstreamRunMissingAt === undefined)
+      || (options.upstreamRunInterrupted === true && record.upstreamRunInterruptedAt === undefined));
+  if (record.status === target && !recordingDisposition) return record;
+  if (!recordingDisposition && !ALLOWED_TASK_TRANSITIONS[record.status].has(target)) {
     throw new TaskTransitionError(record.status, target);
   }
   if (options.output !== undefined && target !== "completed") {
@@ -92,7 +98,7 @@ export function transitionTask(
   if (options.outputTruncated === true && options.output === undefined && record.output === undefined) {
     throw new Error("Truncated task output requires a retained output prefix.");
   }
-  if (options.upstreamRunMissing === true && target !== "unknown") {
+  if ((options.upstreamRunMissing || options.upstreamRunInterrupted) && target !== "unknown") {
     throw new Error("A confirmed missing upstream run can be recorded only on an unknown task.");
   }
 
@@ -126,13 +132,17 @@ export function transitionTask(
     ...(usage ? { usage } : {}),
     ...(options.error === undefined ? {} : { error: sanitizeTaskError(options.error) }),
     ...(options.upstreamRunMissing === true ? { upstreamRunMissingAt: now } : {}),
+    ...(options.upstreamRunInterrupted === true ? { upstreamRunInterruptedAt: now } : {}),
     notification: notificationRequired
       ? { unread: true }
       : clearNotification
         ? { unread: false }
         : record.notification,
   };
-  if (target !== "unknown") delete next.upstreamRunMissingAt;
+  if (target !== "unknown") {
+    delete next.upstreamRunMissingAt;
+    delete next.upstreamRunInterruptedAt;
+  }
   if (target === "completed") delete next.error;
   return TaskRecordSchema.parse(next);
 }

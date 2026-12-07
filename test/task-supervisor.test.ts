@@ -169,6 +169,48 @@ describe("TaskSupervisor", () => {
     await supervisor.close();
   });
 
+  it("retries persisting an ambiguous POST without sending it again", async () => {
+    const store = new MemoryTaskStore();
+    const update = store.update.bind(store);
+    let injected = false;
+    store.update = async (id, updater, options) => {
+      const current = await store.load(id);
+      if (!injected && current && updater(current).status === "dispatch_unknown") {
+        injected = true;
+        throw new Error("Transient disk error.");
+      }
+      return update(id, updater, options);
+    };
+    const hermes = new HermesHarness();
+    hermes.startBehavior = async () => { throw new Error("POST response lost."); };
+    const supervisor = new TaskSupervisor({ store, hermes, retryBaseMs: 10 });
+    await supervisor.initialize();
+    const task = await supervisor.submit({ ownerIdentity: "alice", sessionKey: "session-a", input: "One operation" });
+    await waitFor(async () => (await store.load(task.taskId))?.status === "dispatch_unknown");
+    expect(injected).toBe(true);
+    expect(hermes.startCalls).toHaveLength(1);
+    await supervisor.health();
+    await supervisor.close();
+  });
+
+  it("keeps a stable submission receipt across supervisors and does not deduplicate by text", async () => {
+    const store = new MemoryTaskStore();
+    const hermes = new HermesHarness();
+    const first = new TaskSupervisor({ store, hermes });
+    await first.initialize();
+    const request = { ownerIdentity: "alice", sessionKey: "session-a", input: "One operation", submissionId: "first" };
+    const accepted = await first.submit(request);
+    await waitFor(() => hermes.startCalls.length === 1);
+    await first.close();
+    const replacement = new TaskSupervisor({ store, hermes });
+    await replacement.initialize();
+    await expect(replacement.submit(request)).resolves.toMatchObject({ taskId: accepted.taskId });
+    await expect(replacement.submit({ ...request, input: "Different operation" })).rejects.toThrow(/different request/);
+    const distinct = await replacement.submit({ ...request, submissionId: "second" });
+    expect(distinct.taskId).not.toBe(accepted.taskId);
+    await replacement.close();
+  });
+
   it("keeps readiness degraded while an accepted run ID is only in volatile retry state", async () => {
     const scheduler = new ManualScheduler();
     const store = new GateAcceptedRunStore();

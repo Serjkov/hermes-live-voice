@@ -216,14 +216,14 @@ export function selectHermesLiveToolDeclarations(
     if (tool.name === "start_background_task" && conversationalDelegation) {
       return {
         ...tool,
-        description: "Start durable work explicitly requested in the background, an independent assignment, or a substantial standalone deliverable. To continue a cancelled Agent turn in the background, require explicit user consent and use its exact agent_request_id as resume_agent_request_id, without message or recent_voice_context. Tools, complexity, and duration alone do not justify background routing.",
+        description: "Start durable work explicitly requested in the background, an independent assignment, or a substantial standalone deliverable. Transfer a cancelled Agent turn only if it never reached Hermes, after explicit user consent, using its exact agent_request_id without message or recent_voice_context. Tools, complexity, and duration alone do not justify background routing.",
         parametersJsonSchema: {
           ...tool.parametersJsonSchema,
           required: [],
           properties: {
             ...tool.parametersJsonSchema.properties,
             voice_delivery: VOICE_DELIVERY_PARAMETER,
-            resume_agent_request_id: { type: "string", description: "Exact cancelled request ID from get_agent_turn_status; the gateway reuses the original assignment." },
+            resume_agent_request_id: { type: "string", description: "Exact cancelled request ID from get_agent_turn_status. Only requests never sent to Hermes can be transferred." },
           },
         },
       };

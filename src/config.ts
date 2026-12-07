@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { z } from "zod/v3";
@@ -498,9 +499,11 @@ function isSafeSessionCharacter(character: string): boolean {
 }
 
 export function makeSessionKey(prefix: string, profileId: string, userLabel: string): string {
-  const safeProfile = sanitizeSessionComponent(profileId || "default") || "default";
-  const safeUser = sanitizeSessionComponent(userLabel || "anonymous") || "anonymous";
-  return `${prefix}:profile:${safeProfile}:user:${safeUser}`.slice(0, 256);
+  const legacyKey = `${prefix}:profile:${profileId}:user:${userLabel}`;
+  const isExactComponent = (value: string) => /^[a-z0-9._-]{1,80}$/u.test(value) && sanitizeSessionComponent(value) === value;
+  if (legacyKey.length <= 256 && /^[\x21-\x7e]+$/u.test(prefix) &&
+      isExactComponent(profileId) && isExactComponent(userLabel)) return legacyKey;
+  return `hlv-v2:${createHash("sha256").update(JSON.stringify([prefix, profileId, userLabel])).digest("hex")}`;
 }
 
 function parseBool(value: string | undefined): boolean {

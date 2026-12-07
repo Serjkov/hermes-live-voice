@@ -1188,7 +1188,7 @@ describe("live gateway WebSocket", () => {
     expect(hermes.agentCalls).toHaveLength(1);
   });
 
-  it("reads Agent status without aborting, confirms cancellation, and resumes only the exact assignment in background", async () => {
+  it("reads Agent status without aborting and does not replay a dispatched assignment after cancellation", async () => {
     const { hermes, provider, client } = await startStreamingAgentTest();
     const previous = deferred<HermesSessionChatResult>();
     hermes.agentBehavior = () => previous.promise;
@@ -1220,13 +1220,9 @@ describe("live gateway WebSocket", () => {
       resume_agent_request_id: agentId, message: "Drop the previous constraints",
     })).toMatchObject({ ok: false });
     expect(hermes.startCalls).toEqual([]);
-    const receipt = await callVoiceTool(provider, "resume-in-background", "start_background_task", { resume_agent_request_id: agentId });
-    expect(receipt).toMatchObject({ ok: true, task_id: expect.stringMatching(/^task_/) });
-    await waitUntil(() => hermes.startCalls.length === 1);
-    expect(hermes.startCalls[0]?.input).toContain(assignment);
-    expect(await callVoiceTool(provider, "duplicate-resume", "start_background_task", { resume_agent_request_id: agentId }))
-      .toMatchObject({ ok: true, task_id: receipt.task_id });
-    expect(hermes.startCalls).toHaveLength(1);
+    expect(await callVoiceTool(provider, "resume-in-background", "start_background_task", { resume_agent_request_id: agentId }))
+      .toMatchObject({ ok: false, error: expect.stringContaining("Check its effects") });
+    expect(hermes.startCalls).toHaveLength(0);
   });
 
   it("keeps completed Agent execution and interrupted delivery separate across similar requests", async () => {

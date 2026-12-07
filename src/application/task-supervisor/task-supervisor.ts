@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type {
   FollowUpBackgroundTaskInput,
   SubmitBackgroundTaskInput,
@@ -6,6 +7,7 @@ import type {
   TaskSupervisorPort,
 } from "../live-gateway/ports/task-supervisor.port.js";
 import type {
+  HermesApprovalTarget,
   HermesRunSnapshot,
   HermesRunsPort,
 } from "../live-gateway/ports/hermes-runs.port.js";
@@ -21,6 +23,7 @@ import {
   canTransitionTask,
   createTaskRecord,
   hashTaskOwnerId,
+  isTaskOperationallyClosed,
   isTaskTerminal,
   markTaskStopRequested,
   markTaskNotificationAnnounced,
@@ -118,8 +121,7 @@ export class TaskSupervisor implements TaskSupervisorPort {
   private readonly acceptedRunsAwaitingPersistence = new Map<string, { runId: string; attempt: number }>();
   private readonly taskStateFailures = new Map<string, Error>();
   private readonly progressEventCounts = new Map<string, number>();
-  private readonly watching = new Set<string>();
-  private readonly pollSuppressed = new Set<string>();
+  private readonly watching = new Map<string, AbortController>();
   private readonly confirmedStopRequests = new Set<string>();
   private readonly stopRequests = new Map<string, Promise<void>>();
   private readonly containingApprovals = new Set<string>();
@@ -218,9 +220,8 @@ export class TaskSupervisor implements TaskSupervisorPort {
     this.assertReady();
     const ownerId = this.registerOwner(input.ownerIdentity, input.sessionKey);
     const record = await this.serialized(async () => {
-      const queued = await this.store.list({ statuses: ["queued"] });
-      if (queued.length >= this.maxQueued) throw new TaskQueueFullError(this.maxQueued);
       const created = createTaskRecord({
+        taskId: taskIdForSubmission(ownerId, "background", input.submissionId),
         ownerIdentity: input.ownerIdentity,
         input: input.input,
         title: input.title,
@@ -231,9 +232,7 @@ export class TaskSupervisor implements TaskSupervisorPort {
         now: this.nextCreationTimestamp(),
       });
       if (created.ownerId !== ownerId) throw new Error("Task owner registration mismatch.");
-      const persisted = await this.store.put(created);
-      this.publish(persisted);
-      return persisted;
+      return this.acceptSubmission(created, input.submissionId);
     });
     this.scheduleDrain();
     return cloneTask(record);
@@ -250,9 +249,8 @@ export class TaskSupervisor implements TaskSupervisorPort {
       if (!isTaskTerminal(parent.status)) {
         throw new Error("A follow-up can start after the selected task finishes.");
       }
-      const queued = await this.store.list({ statuses: ["queued"] });
-      if (queued.length >= this.maxQueued) throw new TaskQueueFullError(this.maxQueued);
       const created = createTaskRecord({
+        taskId: taskIdForSubmission(ownerId, "follow_up", input.submissionId),
         ownerIdentity: input.ownerIdentity,
         input: followUpTaskInput(parent, input.input),
         title: input.title ?? `Follow up: ${parent.title}`,
@@ -264,12 +262,31 @@ export class TaskSupervisor implements TaskSupervisorPort {
         executionMode: "exclusive",
         now: this.nextCreationTimestamp(),
       });
-      const persisted = await this.store.put(created);
-      this.publish(persisted);
-      return persisted;
+      return this.acceptSubmission(created, input.submissionId);
     });
     this.scheduleDrain();
     return cloneTask(record);
+  }
+
+  private async acceptSubmission(created: TaskRecord, submissionId?: string): Promise<TaskRecord> {
+    if (submissionId !== undefined) {
+      const existing = await this.store.load(created.taskId);
+      if (existing) {
+        if (existing.ownerId !== created.ownerId || existing.input !== created.input ||
+          existing.parentTaskId !== created.parentTaskId || existing.kind !== created.kind ||
+          existing.title !== created.title || existing.voiceDelivery !== created.voiceDelivery ||
+          existing.executionMode !== created.executionMode ||
+          JSON.stringify(existing.resourceKeys) !== JSON.stringify(created.resourceKeys)) {
+          throw new Error("Task submission ID was reused for a different request.");
+        }
+        return existing;
+      }
+    }
+    const queued = await this.store.list({ statuses: ["queued"] });
+    if (queued.length >= this.maxQueued) throw new TaskQueueFullError(this.maxQueued);
+    const persisted = await this.store.put(created);
+    this.publish(persisted);
+    return persisted;
   }
 
   list(ownerId: string, limit = 100): Promise<TaskRecord[]> {
@@ -286,7 +303,7 @@ export class TaskSupervisor implements TaskSupervisorPort {
       ownerId: parsedOwnerId,
       statuses: OWNER_ACTIVE_TASK_STATUSES,
     }).then((records) => records
-      .filter((record) => record.upstreamRunMissingAt === undefined && record.operatorContainedAt === undefined)
+      .filter((record) => !isTaskOperationallyClosed(record))
       .map(cloneTask));
   }
 
@@ -464,7 +481,7 @@ export class TaskSupervisor implements TaskSupervisorPort {
     );
     await runWithConcurrency(records, STARTUP_RECONCILIATION_CONCURRENCY, async (record) => {
       if (this.closed) return;
-      if (record.upstreamRunMissingAt !== undefined || record.operatorContainedAt !== undefined) return;
+      if (isTaskOperationallyClosed(record)) return;
       if (record.status === "dispatching" && !record.runId) {
         await this.transitionPersist(record.taskId, "dispatch_unknown", {
           summary: "Dispatch outcome is unknown after supervisor restart.",
@@ -506,7 +523,7 @@ export class TaskSupervisor implements TaskSupervisorPort {
       void request.finally(() => this.stopRequests.delete(stopping.taskId)).catch(() => undefined);
     }
     await request;
-    return (await this.get(stopping.ownerId, stopping.taskId)) ?? stopping;
+    return (await this.store.load(stopping.taskId)) ?? stopping;
   }
 
   private async sendStopRequest(record: TaskRecord): Promise<void> {
@@ -515,8 +532,11 @@ export class TaskSupervisor implements TaskSupervisorPort {
         signal: this.abortController.signal,
         sessionKey: this.ownerSessionKeys.get(record.ownerId),
       });
-      this.confirmedStopRequests.add(record.taskId);
-      if (!this.closed) this.schedulePoll(record.taskId, 0);
+      const current = await this.store.load(record.taskId);
+      if (!this.closed && current && !isTaskOperationallyClosed(current)) {
+        this.confirmedStopRequests.add(record.taskId);
+        this.schedulePoll(record.taskId, 0);
+      }
     } catch (error) {
       if (this.closed && isAbortError(error)) return;
       this.confirmedStopRequests.delete(record.taskId);
@@ -603,9 +623,7 @@ export class TaskSupervisor implements TaskSupervisorPort {
       // dispatch_unknown, because retrying or admitting an exclusive peer could
       // duplicate an already-running mutation without upstream idempotency.
       const active = records.filter((record) =>
-        ACTIVE_TASK_STATUSES.has(record.status)
-        && record.upstreamRunMissingAt === undefined
-        && record.operatorContainedAt === undefined);
+        ACTIVE_TASK_STATUSES.has(record.status) && !isTaskOperationallyClosed(record));
       if (active.length >= this.maxConcurrent) return undefined;
       const now = this.now();
       const queued = records
@@ -657,15 +675,29 @@ export class TaskSupervisor implements TaskSupervisorPort {
         input: task.input,
         sessionId: task.hermesSessionId,
         sessionKey,
+        idempotencyKey: task.taskId,
         ...(this.runInstructions ? { instructions: this.runInstructions } : {}),
       }, this.abortController.signal);
     } catch (error) {
-      await this.handleDispatchStartFailure(task, error);
+      await this.persistDispatchFailure(task, error);
       return;
     }
     // A valid run ID is now known. Errors below are task-state/runtime errors,
     // never ambiguous POST outcomes, and must not discard that exact identity.
     await this.activateAcceptedRun(task.taskId, started.runId);
+  }
+
+  private async persistDispatchFailure(task: TaskRecord, dispatchError: unknown, attempt = 0): Promise<void> {
+    try {
+      await this.handleDispatchStartFailure(task, dispatchError);
+    } catch (error) {
+      this.reportError(error);
+      if (this.closed) return;
+      const delay = Math.min(this.retryBaseMs * (2 ** Math.min(attempt, 20)), this.retryMaxMs);
+      this.scheduleTimer(`persist-dispatch:${task.taskId}`, delay, () => {
+        this.trackBackground(this.persistDispatchFailure(task, dispatchError, attempt + 1));
+      });
+    }
   }
 
   private async handleDispatchStartFailure(task: TaskRecord, error: unknown): Promise<void> {
@@ -751,9 +783,8 @@ export class TaskSupervisor implements TaskSupervisorPort {
     try {
       if (running.stopRequestedAt !== undefined) {
         await this.requestStop(running, "Stop requested during dispatch.");
-      } else {
-        this.startWatcher(running);
       }
+      this.startWatcher(await this.requireTask(taskId));
     } catch (error) {
       this.reportError(error);
       const current = await this.store.load(taskId).catch(() => undefined);
@@ -797,24 +828,24 @@ export class TaskSupervisor implements TaskSupervisorPort {
       || !record.runId
       || isTaskOperationallyClosed(record)
       || this.watching.has(record.taskId)
-      || this.pollSuppressed.has(record.taskId)
     ) return;
-    this.watching.add(record.taskId);
+    const watcher = new AbortController();
+    this.watching.set(record.taskId, watcher);
     this.schedulePoll(record.taskId, this.pollIntervalMs);
-    this.trackBackground(this.consumeRunEvents(record)
+    this.trackBackground(this.consumeRunEvents(record, watcher.signal)
       .catch((error) => {
         // Hermes can remove a terminal run's consumptive SSE stream before a
         // recovering gateway reconnects. The already-scheduled status poll is
         // authoritative and will project completed or confirmed-missing state.
-        if (!this.closed && !isAbortError(error) && httpStatus(error) !== 404) this.reportError(error);
+        if (!this.closed && !watcher.signal.aborted && !isAbortError(error) && httpStatus(error) !== 404) this.reportError(error);
       })
       .finally(() => this.watching.delete(record.taskId)));
   }
 
-  private async consumeRunEvents(record: TaskRecord): Promise<void> {
+  private async consumeRunEvents(record: TaskRecord, watcherSignal: AbortSignal): Promise<void> {
     try {
       const events = this.hermes.streamRunEvents(record.runId!, {
-        signal: this.abortController.signal,
+        signal: AbortSignal.any([this.abortController.signal, watcherSignal]),
         sessionKey: this.ownerSessionKeys.get(record.ownerId),
       });
       for await (const event of events) {
@@ -827,7 +858,7 @@ export class TaskSupervisor implements TaskSupervisorPort {
       // Once SSE ends, hand recovery back to the bounded polling loop. Doing
       // reconciliation inline here could let one transient state-store failure
       // escape before a replacement poll was scheduled.
-      if (!this.closed) this.schedulePoll(record.taskId, 0);
+      if (!this.closed && !watcherSignal.aborted) this.schedulePoll(record.taskId, 0);
     }
   }
 
@@ -870,6 +901,9 @@ export class TaskSupervisor implements TaskSupervisorPort {
       case "run.cancelled":
         await this.applySnapshot(taskId, { object: "hermes.run", run_id: runId, status: "cancelled" });
         return;
+      case "run.interrupted":
+        await this.applySnapshot(taskId, { object: "hermes.run", run_id: runId, status: "interrupted" });
+        return;
       case "approval.request":
         await this.handleApprovalRequest(taskId, runId);
         return;
@@ -896,7 +930,9 @@ export class TaskSupervisor implements TaskSupervisorPort {
     await this.containUncorrelatedApproval(waiting, runId);
   }
 
-  private async containUncorrelatedApproval(waiting: TaskRecord, runId: string): Promise<void> {
+  private async containUncorrelatedApproval(
+    waiting: TaskRecord, runId: string, targets?: readonly HermesApprovalTarget[],
+  ): Promise<void> {
     const taskId = waiting.taskId;
     if (
       this.containingApprovals.has(taskId)
@@ -905,19 +941,26 @@ export class TaskSupervisor implements TaskSupervisorPort {
     ) return;
     this.containingApprovals.add(taskId);
     try {
+      await this.mutatePersist(taskId, (current) => isTaskOperationallyClosed(current) ? current :
+        markTaskStopRequested(current, { now: this.now(), summary: "Stopping because the run requested approval." }));
+      const options = {
+        signal: this.abortController.signal,
+        sessionKey: this.ownerSessionKeys.get(waiting.ownerId),
+      };
       try {
-        await this.hermes.submitApproval(runId, "deny", {
-          resolveAll: true,
-          signal: this.abortController.signal,
-          sessionKey: this.ownerSessionKeys.get(waiting.ownerId),
-        });
+        if (targets === undefined) {
+          const snapshot = await this.hermes.getRun(runId, options).catch(() => undefined);
+          if (snapshot?.status === "waiting_for_approval") targets = snapshot.pendingApprovals;
+        }
+        if (targets === undefined) await this.hermes.submitApproval(runId, "deny", { ...options, resolveAll: true });
+        else await Promise.all(targets.map((target) => this.hermes.submitApproval(runId, "deny", { ...options, target })));
       } catch (error) {
         if (!this.closed && !isAbortError(error)) this.reportError(error);
       }
       if (!this.closed) {
         const current = await this.requireTask(taskId);
         if (!isTaskOperationallyClosed(current)) {
-          await this.requestStop(current, "Uncorrelated approval denied fail-closed.");
+          await this.requestStop(current, "Approval is unavailable; stopping the exact run.");
         }
       }
     } finally {
@@ -945,16 +988,14 @@ export class TaskSupervisor implements TaskSupervisorPort {
       });
       if (snapshot.run_id !== record.runId) {
         await this.markUnknown(taskId, "Hermes returned a snapshot for a different run.");
-        this.pollSuppressed.add(taskId);
         return;
       }
-      this.pollSuppressed.delete(taskId);
       await this.applySnapshot(taskId, snapshot);
     } catch (error) {
       if (this.closed && isAbortError(error)) return;
       if (httpStatus(error) === 404) {
         await this.markUnknown(taskId, "Hermes no longer recognizes this run.", true);
-        this.pollSuppressed.add(taskId);
+        this.scheduleDrain();
       } else if (!isAbortError(error)) {
         this.reportError(error);
       }
@@ -981,11 +1022,18 @@ export class TaskSupervisor implements TaskSupervisorPort {
       case "waiting_for_approval":
       {
         const waiting = await this.moveToStatus(taskId, "waiting_for_approval", { summary: "Task requires approval." });
-        await this.containUncorrelatedApproval(waiting, snapshot.run_id);
+        await this.containUncorrelatedApproval(waiting, snapshot.run_id, snapshot.pendingApprovals);
         return (await this.store.load(taskId)) ?? waiting;
       }
       case "stopping":
         return this.moveToStatus(taskId, "stopping", { summary: "Hermes is stopping the task." });
+      case "unknown":
+        return this.markUnknown(taskId, "Hermes cannot confirm the run outcome. The task was not retried.");
+      case "interrupted": {
+        const interrupted = await this.markUnknown(taskId, "Hermes interrupted the run; earlier effects may remain.", "interrupted");
+        this.scheduleDrain();
+        return interrupted;
+      }
       case "completed": {
         const completed = await this.moveToStatus(taskId, "completed", {
           output: snapshot.output,
@@ -1042,19 +1090,16 @@ export class TaskSupervisor implements TaskSupervisorPort {
     return current;
   }
 
-  private markUnknown(taskId: string, summary: string, upstreamRunMissing = false): Promise<TaskRecord> {
+  private markUnknown(taskId: string, summary: string, disposition?: true | "interrupted"): Promise<TaskRecord> {
     return this.mutatePersist(taskId, (record) => {
       if (isTaskOperationallyClosed(record)) return record;
-      if (record.status === "unknown") {
-        return upstreamRunMissing && record.upstreamRunMissingAt === undefined
-          ? transitionTask(record, "unknown", { now: this.now(), summary, upstreamRunMissing: true })
-          : record;
-      }
       if (record.status === "dispatching" && !record.runId) {
         return transitionTask(record, "dispatch_unknown", { now: this.now(), summary });
       }
       if (!canTransitionTask(record.status, "unknown")) return record;
-      return transitionTask(record, "unknown", { now: this.now(), summary, upstreamRunMissing });
+      return transitionTask(record, "unknown", {
+        now: this.now(), summary, upstreamRunMissing: disposition === true, upstreamRunInterrupted: disposition === "interrupted",
+      });
     });
   }
 
@@ -1125,7 +1170,6 @@ export class TaskSupervisor implements TaskSupervisorPort {
   }
 
   private schedulePoll(taskId: string, delayMs: number): void {
-    if (this.pollSuppressed.has(taskId)) return;
     this.scheduleTimer(`poll:${taskId}`, delayMs, () => {
       this.trackBackground(this.pollTask(taskId).catch((error) => this.reportError(error)));
     });
@@ -1139,11 +1183,11 @@ export class TaskSupervisor implements TaskSupervisorPort {
         this.scheduleDrain();
         return;
       }
-      if (current.runId && !this.pollSuppressed.has(taskId)) this.schedulePoll(taskId, this.pollIntervalMs);
+      if (current.runId) this.schedulePoll(taskId, this.pollIntervalMs);
     } catch (error) {
       if (this.closed && isAbortError(error)) return;
       this.reportError(error);
-      if (!this.closed && !this.pollSuppressed.has(taskId)) {
+      if (!this.closed) {
         this.schedulePoll(taskId, this.pollIntervalMs);
       }
     }
@@ -1161,6 +1205,19 @@ export class TaskSupervisor implements TaskSupervisorPort {
   }
 
   private publish(record: TaskRecord): void {
+    if (isTaskOperationallyClosed(record)) {
+      this.watching.get(record.taskId)?.abort();
+      this.progressEventCounts.delete(record.taskId);
+      this.confirmedStopRequests.delete(record.taskId);
+      this.retryAttempts.delete(record.taskId);
+      this.retryNotBefore.delete(record.taskId);
+      for (const prefix of ["poll", "retry", "persist-dispatch", "persist-run"]) {
+        const key = `${prefix}:${record.taskId}`;
+        const handle = this.timers.get(key);
+        if (handle !== undefined) this.scheduler.clearTimeout(handle);
+        this.timers.delete(key);
+      }
+    }
     if (this.closed) return;
     const listeners = this.subscribers.get(record.ownerId);
     if (!listeners) return;
@@ -1210,6 +1267,13 @@ const defaultScheduler: TaskSupervisorScheduler = {
     clearTimeout(handle as ReturnType<typeof setTimeout>);
   },
 };
+
+function taskIdForSubmission(ownerId: string, operation: "background" | "follow_up", submissionId?: string): string | undefined {
+  if (submissionId === undefined) return undefined;
+  if (submissionId.length === 0 || submissionId.length > 512) throw new Error("Invalid task submission ID.");
+  const digest = createHash("sha256").update(JSON.stringify([ownerId, operation, submissionId])).digest("hex");
+  return `task_${digest.slice(0, 32)}`;
+}
 
 function canAdmit(
   candidate: TaskRecord,
@@ -1272,12 +1336,6 @@ function redactActivityPreview(value: string): string {
     .replace(/\b(Bearer\s+)[^\s]+/giu, "$1[redacted]")
     .replace(/\b(api[_-]?key|token|password|secret)(\s*[:=]\s*)[^\s,;]+/giu, "$1$2[redacted]")
     .replace(/:\/\/[^\s/@:]+:[^\s/@]+@/gu, "://[redacted]@");
-}
-
-function isTaskOperationallyClosed(record: TaskRecord): boolean {
-  return isTaskTerminal(record.status)
-    || record.upstreamRunMissingAt !== undefined
-    || record.operatorContainedAt !== undefined;
 }
 
 function validateSessionKey(value: string): string {

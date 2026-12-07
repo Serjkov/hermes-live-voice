@@ -8,6 +8,7 @@ import type { AppConfig } from "../config.js";
 import {
   TaskIdSchema,
   containIndeterminateTask,
+  isTaskOperationallyClosed,
   type TaskRecord,
 } from "../domain/tasks/index.js";
 
@@ -131,8 +132,7 @@ export function taskCommandHelp(): string {
 
 function isOperationallyUnresolved(record: TaskRecord): boolean {
   return (record.status === "unknown" || record.status === "dispatch_unknown")
-    && record.upstreamRunMissingAt === undefined
-    && record.operatorContainedAt === undefined;
+    && !isTaskOperationallyClosed(record);
 }
 
 function operatorTaskSummary(record: TaskRecord): Record<string, unknown> {

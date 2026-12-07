@@ -332,9 +332,12 @@ describe("config", () => {
     expect(sanitizeSessionComponent("---Alice---Example---")).toBe("alice---example");
     expect(sanitizeSessionComponent("Alice!!!Example")).toBe("alice-example");
     expect(sanitizeSessionComponent(`${"-".repeat(100_000)}Alice`)).toBe("alice");
-    expect(makeSessionKey("agent:main:hermes-live", "Default Profile", "Alice Example")).toBe(
-      "agent:main:hermes-live:profile:default-profile:user:alice-example",
+    expect(makeSessionKey("agent:main:hermes-live", "default", "voice")).toBe(
+      "agent:main:hermes-live:profile:default:user:voice",
     );
+    expect(makeSessionKey("prefix", "default", "Анна")).not.toBe(makeSessionKey("prefix", "default", "Иван"));
+    expect(makeSessionKey("prefix", "lab:user:q", "a")).not.toBe(makeSessionKey("prefix", "lab", "q:user:a"));
+    expect(makeSessionKey("prefix", "default", "Alice Example")).not.toBe(makeSessionKey("prefix", "default", "alice-example"));
   });
 
   it("accepts mock provider without realtime provider credentials", () => {

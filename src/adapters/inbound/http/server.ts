@@ -144,6 +144,8 @@ export async function startServer({
     throw error;
   }
   const sessions = new Set<LiveGatewaySession>();
+  const unsettledConversationStops = new Map<string, Set<string>>();
+  const unconfirmedTaskReceipts = new Set<string>();
   const directMusic = config.realtime.provider === "gemini" ? config.directMusic : undefined;
   const musicConnection = directMusic ?? config.audioDucking?.music;
   const music = musicConnection && new MusicAssistantAdapter(musicConnection);
@@ -224,6 +226,8 @@ export async function startServer({
         liveModel,
         taskSupervisor,
         logger,
+        unsettledConversationStops,
+        unconfirmedTaskReceipts,
         ...(directMusic && music ? { directMusic: music.createSession(audioDucking) } : {}),
         ...(audioDucking && supportsVoiceLifecycle(req) ? { audioDucking } : {}),
         ...(supportsVoiceLifecycle(req) && useXiaozhiListening(req) ? { xiaozhiListening: true } : {}),

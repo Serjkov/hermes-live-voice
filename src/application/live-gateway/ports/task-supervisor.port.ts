@@ -9,6 +9,7 @@ export interface SubmitBackgroundTaskInput {
   resourceKeys?: readonly string[];
   originConversationId?: string;
   voiceDelivery?: TaskVoiceDelivery;
+  submissionId?: string;
 }
 
 export interface FollowUpBackgroundTaskInput {
@@ -20,6 +21,7 @@ export interface FollowUpBackgroundTaskInput {
   title?: string;
   originConversationId?: string;
   voiceDelivery?: TaskVoiceDelivery;
+  submissionId?: string;
 }
 
 export type TaskRecordListener = (record: TaskRecord) => void;

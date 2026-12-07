@@ -51,6 +51,8 @@ const HERMES_RUN_STATUSES = new Set<HermesRunStatus>([
   "completed",
   "failed",
   "cancelled",
+  "unknown",
+  "interrupted",
 ]);
 
 interface HermesModelSelection {
@@ -83,6 +85,7 @@ export class HermesClient implements HermesRunsPort {
   private readonly timeoutMs: number;
   private readonly chatTimeoutMs: number;
   private readonly streamIdleTimeoutMs: number;
+  private hasSessionAuthority = false;
   private readonly sessionModelsReady = new Set<string>();
 
   constructor(config: AppConfig["hermes"]) {
@@ -115,6 +118,7 @@ export class HermesClient implements HermesRunsPort {
     if (missing.length > 0) {
       throw new Error(`Hermes API Server is missing required features: ${missing.join(", ")}`);
     }
+    this.hasSessionAuthority = features.run_unknown_resolution === true;
     return capabilities;
   }
 
@@ -324,9 +328,7 @@ export class HermesClient implements HermesRunsPort {
         if (!runId || event.run_id !== runId) continue;
         if (event.event === "approval.request") {
           needsApproval = true;
-          denial ??= this.submitApproval(runId, "deny", {
-            sessionKey: options.sessionKey, resolveAll: true, signal: AbortSignal.timeout(CHAT_STOP_TIMEOUT_MS / 2),
-          }).catch(() => undefined);
+          denial ??= this.denyChatApprovals(runId, options.sessionKey).catch(() => undefined);
           requestStop();
         } else if (options.onAssistantDelta && !stopDeadline && content === undefined) {
           if (event.event === "message.started" && isRecord(event.message) && event.message.role === "assistant"
@@ -369,6 +371,22 @@ export class HermesClient implements HermesRunsPort {
     } catch (error) {
       if (!isTerminal && isAccepted) {
         requestStop();
+        if (runId) {
+          await stop;
+          const snapshot = await this.getRun(runId, {
+            sessionKey: options.sessionKey, signal: AbortSignal.timeout(CHAT_STOP_TIMEOUT_MS),
+          }).catch(() => undefined);
+          if (snapshot?.status === "completed" || snapshot?.status === "failed" || snapshot?.status === "cancelled") {
+            isTerminal = true;
+            options.onRunTerminal?.(snapshot.status);
+            if (snapshot.session_id) await options.onSessionResolved(snapshot.session_id);
+            throw new HermesChatError(needsApproval ? "approval" : "failed");
+          }
+          if (snapshot?.status === "interrupted") {
+            options.onRunTerminal?.("failed");
+            throw new HermesChatError(needsApproval ? "approval" : "failed");
+          }
+        }
         throw new HermesChatError("unconfirmed_stop");
       }
       if (error instanceof HermesChatError) throw error;
@@ -380,6 +398,19 @@ export class HermesClient implements HermesRunsPort {
       await Promise.all([stop, denial]);
       transport.abort();
       await events?.return(undefined);
+    }
+  }
+
+  private async denyChatApprovals(runId: string, sessionKey: string): Promise<void> {
+    const options = { sessionKey, signal: AbortSignal.timeout(CHAT_STOP_TIMEOUT_MS / 2) };
+    if (!this.hasSessionAuthority) {
+      await this.submitApproval(runId, "deny", { ...options, resolveAll: true });
+      return;
+    }
+    const snapshot = await this.getRun(runId, options);
+    if (snapshot.status === "waiting_for_approval") {
+      await Promise.all((snapshot.pendingApprovals ?? []).map((target) =>
+        this.submitApproval(runId, "deny", { ...options, target })));
     }
   }
 
@@ -478,34 +509,49 @@ export class HermesClient implements HermesRunsPort {
     if (params.conversationHistory?.length) {
       body.conversation_history = params.conversationHistory;
     }
-    const response = await this.requestJson<{ run_id?: string; runId?: string; status?: string }>("/v1/runs", {
+    const idempotency = params.idempotencyKey ? await this.getRunIdempotency(signal) : undefined;
+    const request = {
       method: "POST",
       body: JSON.stringify(body),
-      headers: this.sessionHeaders(params.sessionKey),
+      headers: {
+        ...this.sessionHeaders(params.sessionKey),
+        ...(idempotency && params.idempotencyKey ? { "Idempotency-Key": params.idempotencyKey } : {}),
+      },
       ...signalInit(signal),
-    });
-    if (response?.run_id !== undefined && !isBoundedHermesIdentifier(response.run_id)) {
-      throw new Error("Hermes returned an invalid run_id.");
-    }
-    if (response?.runId !== undefined && !isBoundedHermesIdentifier(response.runId)) {
-      throw new Error("Hermes returned an invalid runId alias.");
-    }
-    if (response?.run_id !== undefined && response.runId !== undefined && response.run_id !== response.runId) {
-      throw new Error("Hermes returned conflicting run identifiers.");
-    }
-    const runId = response?.run_id ?? response?.runId;
-    if (!isBoundedHermesIdentifier(runId)) {
-      throw new Error("Hermes did not return a valid bounded run_id.");
-    }
-    return {
-      runId,
-      status: response.status === "started" || (
-        typeof response.status === "string"
-        && HERMES_RUN_STATUSES.has(response.status as HermesRunStatus)
-      )
-        ? response.status
-        : "started",
     };
+    const send = async () => parseStartRunResult(await this.requestJson<{
+      run_id?: string; runId?: string; status?: string;
+    }>("/v1/runs", request));
+    const startedAt = performance.now();
+    try {
+      return await send();
+    } catch (error) {
+      if (!idempotency?.durable || signal?.aborted || (error instanceof HermesRequestError
+        && (error.status < 500 || error.errorCode === "gateway_draining"))) throw error;
+      const current = await this.getRunIdempotency(signal);
+      if (!current?.durable || signal?.aborted || performance.now() - startedAt + this.timeoutMs
+        >= Math.min(idempotency.retentionMs, current.retentionMs)) throw error;
+      try {
+        return await send();
+      } catch {
+        // A later rejection does not settle the earlier ambiguous admission.
+        throw error;
+      }
+    }
+  }
+
+  private async getRunIdempotency(signal?: AbortSignal): Promise<{ durable: boolean; retentionMs: number } | undefined> {
+    try {
+      const feature = (await this.capabilities(signal)).features?.runs_idempotency;
+      if (isRecord(feature) && feature.supported === true && typeof feature.retention_seconds === "number"
+        && Number.isSafeInteger(feature.retention_seconds) && feature.retention_seconds > 0) {
+        return { durable: feature.durable === true, retentionMs: feature.retention_seconds * 1_000 };
+      }
+    } catch {
+      // Older listeners (and negotiation failures) never authorize an ambiguous retry.
+    }
+    signal?.throwIfAborted();
+    return undefined;
   }
 
   async getRun(runId: string, options?: AbortSignal | HermesRequestOptions): Promise<HermesRunSnapshot> {
@@ -519,7 +565,7 @@ export class HermesClient implements HermesRunsPort {
     return parseHermesRunSnapshot(response, runId);
   }
 
-  async stopRun(runId: string, options?: AbortSignal | HermesRequestOptions): Promise<{ run_id: string; status: "stopping" }> {
+  async stopRun(runId: string, options?: AbortSignal | HermesRequestOptions): ReturnType<HermesRunsPort["stopRun"]> {
     requireHermesRunId(runId);
     const requestOptions = normalizeHermesRequestOptions(options);
     const response = await this.requestJson<Record<string, unknown>>(`/v1/runs/${encodeURIComponent(runId)}/stop`, {
@@ -528,25 +574,26 @@ export class HermesClient implements HermesRunsPort {
       headers: this.sessionHeaders(requestOptions.sessionKey),
       ...signalInit(requestOptions.signal),
     });
-    if (
-      response.run_id !== runId ||
-      response.status !== "stopping" ||
-      (response.runId !== undefined && response.runId !== runId)
-    ) {
+    const status = response.status;
+    if (response.run_id !== runId || (response.runId !== undefined && response.runId !== runId) ||
+      (status !== "stopping" && status !== "cancelled" && status !== "completed" &&
+        status !== "failed" && status !== "interrupted")) {
       throw new Error("Hermes returned an invalid stop confirmation.");
     }
-    return { run_id: runId, status: "stopping" };
+    return { run_id: runId, status };
   }
 
   async submitApproval(
     runId: string,
     choice: ApprovalChoice,
-    options: { approvalId?: string; resolveAll?: boolean; signal?: AbortSignal; sessionKey?: string } = {},
+    options: NonNullable<Parameters<HermesRunsPort["submitApproval"]>[2]> = {},
   ): Promise<ApprovalResult> {
     requireHermesRunId(runId);
     return await this.requestJson<ApprovalResult>(`/v1/runs/${encodeURIComponent(runId)}/approval`, {
       method: "POST",
-      body: JSON.stringify({
+      body: JSON.stringify(options.target ? {
+        choice, request_id: options.target.requestId, execution_generation: options.target.executionGeneration,
+      } : {
         choice,
         resolve_all: options.resolveAll ?? false,
         ...(options.approvalId ? { approval_id: options.approvalId } : {}),
@@ -784,7 +831,31 @@ function parseHermesRunSnapshot(value: unknown, expectedRunId: string): HermesRu
   if (status === "cancelled") {
     return { ...snapshot, status };
   }
+  if (status === "waiting_for_approval" && Number.isSafeInteger(value.execution_generation) &&
+      typeof value.execution_generation === "number" && value.execution_generation >= 0 && Array.isArray(value.pending_controls)) {
+    const executionGeneration = value.execution_generation;
+    const pendingApprovals = value.pending_controls.slice(0, 32).flatMap((prompt: unknown) =>
+      isRecord(prompt) && prompt.kind === "approval" && isBoundedHermesIdentifier(prompt.prompt_id)
+        ? [{ requestId: prompt.prompt_id, executionGeneration }] : []);
+    return { ...snapshot, status, pendingApprovals };
+  }
   return { ...snapshot, status };
+}
+
+function parseStartRunResult(response: { run_id?: string; runId?: string; status?: string }): StartRunResult {
+  if (response?.run_id !== undefined && !isBoundedHermesIdentifier(response.run_id)) {
+    throw new Error("Hermes returned an invalid run_id.");
+  }
+  if (response?.runId !== undefined && !isBoundedHermesIdentifier(response.runId)) {
+    throw new Error("Hermes returned an invalid runId alias.");
+  }
+  if (response?.run_id !== undefined && response.runId !== undefined && response.run_id !== response.runId) {
+    throw new Error("Hermes returned conflicting run identifiers.");
+  }
+  const runId = response?.run_id ?? response?.runId;
+  if (!isBoundedHermesIdentifier(runId)) throw new Error("Hermes did not return a valid bounded run_id.");
+  const status = response.status;
+  return { runId, status: typeof status === "string" && HERMES_RUN_STATUSES.has(status as HermesRunStatus) ? status : "started" };
 }
 
 function parseHermesRunUsage(value: unknown): HermesRunUsage {

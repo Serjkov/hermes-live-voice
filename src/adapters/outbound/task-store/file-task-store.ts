@@ -21,7 +21,7 @@ import {
   TaskRecordSchema,
   TaskStatusSchema,
   canTransitionTask,
-  isTaskTerminal,
+  isTaskOperationallyClosed,
   parseTaskRecord,
   parseTaskTimestamp,
   type TaskRecord,
@@ -323,6 +323,15 @@ export class FileTaskStore implements TaskStorePort {
           );
         }
       }
+      if (current.upstreamRunInterruptedAt !== undefined && updated.upstreamRunInterruptedAt !== current.upstreamRunInterruptedAt) {
+        throw new TaskStoreConflictError("A confirmed interrupted upstream run is append-only.");
+      }
+      if (current.upstreamRunInterruptedAt === undefined && updated.upstreamRunInterruptedAt !== undefined) {
+        const event = updated.events.at(-1);
+        if (event?.type !== "unknown" || event.timestamp !== updated.upstreamRunInterruptedAt) {
+          throw new TaskStoreConflictError("A confirmed interrupted upstream run requires its exact unknown event.");
+        }
+      }
       const expectedPriorEvents = current.events.length === MAX_TASK_EVENTS
         ? current.events.slice(1)
         : current.events;
@@ -336,7 +345,7 @@ export class FileTaskStore implements TaskStorePort {
         // A durable terminal/contained transition consumes the reserve held
         // for this active task. Queued capacity is proven again before the
         // scheduler can move another record into dispatching.
-        reserveQueuedCapacity: !isTaskOperationallyClosedForCapacity(updated),
+        reserveQueuedCapacity: !isTaskOperationallyClosed(updated),
         // Admission holds a shared control reserve. Later transitions consume
         // that reserve while retaining the terminal slots that are still owed.
         reserveControlCapacity: false,
@@ -631,13 +640,7 @@ export class FileTaskStore implements TaskStorePort {
     }
 
     const candidates = [...records.values()]
-      .filter((record) =>
-        !protectedTaskIds.has(record.taskId)
-        && (
-          isTaskTerminal(record.status)
-          || record.upstreamRunMissingAt !== undefined
-          || record.operatorContainedAt !== undefined
-        ))
+      .filter((record) => !protectedTaskIds.has(record.taskId) && isTaskOperationallyClosed(record))
       .sort(comparePrunableRecords);
 
     let candidateIndex = 0;
@@ -667,10 +670,7 @@ export class FileTaskStore implements TaskStorePort {
   private pruneMap(records: Map<string, TaskRecord>, terminalBefore: number, maxRecords: number): string[] {
     const deleted: string[] = [];
     const terminal = [...records.values()]
-      .filter((record) =>
-        isTaskTerminal(record.status)
-        || record.upstreamRunMissingAt !== undefined
-        || record.operatorContainedAt !== undefined)
+      .filter(isTaskOperationallyClosed)
       .sort(comparePrunableRecords);
     for (const record of terminal) {
       if (record.updatedAt < terminalBefore) {
@@ -989,11 +989,7 @@ function capacityReserveBytes(
   let active = 0;
   let queued = 0;
   for (const record of records.values()) {
-    if (
-      isTaskTerminal(record.status)
-      || record.upstreamRunMissingAt !== undefined
-      || record.operatorContainedAt !== undefined
-    ) continue;
+    if (isTaskOperationallyClosed(record)) continue;
     if (record.status === "queued") queued += 1;
     else active += 1;
   }
@@ -1009,12 +1005,6 @@ function capacityReserveBytes(
     : TERMINAL_TRANSITION_RESERVE_BYTES - CONTROL_TRANSITION_ALLOWANCE_BYTES_PER_SLOT;
   return (reserveControlCapacity ? CONTROL_TRANSITION_RESERVE_BYTES : 0)
     + slots * perSlotReserve;
-}
-
-function isTaskOperationallyClosedForCapacity(record: TaskRecord): boolean {
-  return isTaskTerminal(record.status)
-    || record.upstreamRunMissingAt !== undefined
-    || record.operatorContainedAt !== undefined;
 }
 
 function cloneTaskMap(records: ReadonlyMap<string, TaskRecord>): Map<string, TaskRecord> {

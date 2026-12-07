@@ -56,6 +56,33 @@ describe("HermesClient", () => {
     });
   });
 
+  it("replays an ambiguous POST with the exact key and payload only after negotiating durable support", async () => {
+    const capabilities = { features: { runs_idempotency: { supported: true, durable: true, retention_seconds: 3600 } } };
+    fetchMock.mockResolvedValueOnce(jsonResponse(capabilities))
+      .mockRejectedValueOnce(new Error("Lost admission response"))
+      .mockResolvedValueOnce(jsonResponse(capabilities))
+      .mockResolvedValueOnce(jsonResponse({ run_id: "run_replayed", status: "interrupted", replayed: true }));
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(hermesClient().startRun({
+      input: "One operation", sessionId: "worker", sessionKey: "family", idempotencyKey: "task_fixture",
+    })).resolves.toEqual({ runId: "run_replayed", status: "interrupted" });
+    const posts = fetchMock.mock.calls.filter(([, request]) => request?.method === "POST");
+    expect(posts).toHaveLength(2);
+    expect(posts[0]?.[1]?.headers).toHaveProperty("Idempotency-Key", "task_fixture");
+    expect(posts[1]?.[1]?.headers).toEqual(posts[0]?.[1]?.headers);
+    expect(posts[1]?.[1]?.body).toEqual(posts[0]?.[1]?.body);
+  });
+
+  it("does not replay the POST when the Hermes listener has no durable contract", async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse({ features: {} })).mockRejectedValueOnce(new Error("Lost admission response"));
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(hermesClient().startRun({
+      input: "One operation", sessionId: "worker", sessionKey: "family", idempotencyKey: "task_fixture",
+    })).rejects.toThrow("Lost admission response");
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.lastCall?.[1]?.headers).not.toHaveProperty("Idempotency-Key");
+  });
+
   it("lets Hermes choose its configured model when no override is set", async () => {
     fetchMock
       .mockResolvedValueOnce(jsonResponse({ run_id: "run_default", status: "queued" }))
@@ -186,6 +213,8 @@ describe("HermesClient", () => {
     ],
     ["failed", { status: "failed", error: "Provider request failed." }, { status: "failed", error: "Hermes run failed." }],
     ["cancelled", { status: "cancelled" }, { status: "cancelled" }],
+    ["unknown", { status: "unknown" }, { status: "unknown" }],
+    ["interrupted", { status: "interrupted" }, { status: "interrupted" }],
   ])("validates and normalizes a %s run snapshot", async (_label, statusFields, expectedStatusFields) => {
     const body = {
       object: "hermes.run",
@@ -706,7 +735,8 @@ describe("HermesClient", () => {
     emit("assistant.completed", { content: "Unconfirmed answer" });
     close();
     await expect(turn).rejects.toMatchObject({ reason: "unconfirmed_stop" });
-    expect(fetchMock.mock.lastCall?.[0]).toContain("/v1/runs/run_chat/stop");
+    expect(fetchMock.mock.calls.at(-2)?.[0]).toContain("/v1/runs/run_chat/stop");
+    expect(fetchMock.mock.lastCall?.[0]).toContain("/v1/runs/run_chat");
   });
 
   it("invalidates queued delta text as soon as Hermes reports an SSE error", async () => {
@@ -724,7 +754,8 @@ describe("HermesClient", () => {
     await vi.waitFor(() => expect(onStreamRevision).toHaveBeenCalled());
     close();
     await rejected;
-    expect(fetchMock.mock.lastCall?.[0]).toContain("/v1/runs/run_chat/stop");
+    expect(fetchMock.mock.calls.at(-2)?.[0]).toContain("/v1/runs/run_chat/stop");
+    expect(fetchMock.mock.lastCall?.[0]).toContain("/v1/runs/run_chat");
   });
 
   it("repairs current Hermes sessions that persisted the virtual profile model", async () => {

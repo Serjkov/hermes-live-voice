@@ -144,6 +144,7 @@ export const TaskRecordSchema = z.object({
   events: z.array(TaskEventSchema).min(1).max(MAX_TASK_EVENTS),
   stopRequestedAt: TaskTimestampSchema.optional(),
   upstreamRunMissingAt: TaskTimestampSchema.optional(),
+  upstreamRunInterruptedAt: TaskTimestampSchema.optional(),
   operatorContainedAt: TaskTimestampSchema.optional(),
   output: TaskOutputSchema.optional(),
   outputTruncated: z.boolean().optional(),
@@ -199,18 +200,19 @@ export const TaskRecordSchema = z.object({
   ) {
     context.addIssue({ code: z.ZodIssueCode.custom, message: "Task stop intent timestamp must fall within task lifetime." });
   }
-  if (record.upstreamRunMissingAt !== undefined) {
+  for (const dispositionAt of [record.upstreamRunMissingAt, record.upstreamRunInterruptedAt]) {
+    if (dispositionAt === undefined) continue;
     if (
       record.status !== "unknown"
       || record.runId === undefined
-      || record.upstreamRunMissingAt < record.createdAt
-      || record.upstreamRunMissingAt > record.updatedAt
+      || dispositionAt < record.createdAt
+      || dispositionAt > record.updatedAt
       || !record.events.some((event) =>
-        event.type === "unknown" && event.timestamp === record.upstreamRunMissingAt)
+        event.type === "unknown" && event.timestamp === dispositionAt)
     ) {
       context.addIssue({
         code: z.ZodIssueCode.custom,
-        message: "A confirmed missing upstream run must be an unknown task with a run ID and bounded timestamp.",
+        message: "A confirmed unavailable upstream run must be an unknown task with a run ID and bounded timestamp.",
       });
     }
   }

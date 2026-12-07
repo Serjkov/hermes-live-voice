@@ -97,6 +97,8 @@ export interface LiveGatewaySessionDeps {
   xiaozhiListening?: true;
   geminiDeviceContexts?: GeminiDeviceContextCache;
   captureVoiceHistory?: () => VoiceHistoryCapture;
+  unsettledConversationStops?: Map<string, Set<string>>;
+  unconfirmedTaskReceipts?: Set<string>;
 }
 
 interface ProviderToolCallRecord {
@@ -139,6 +141,7 @@ interface AgentRequest {
   execution: AgentExecutionState;
   voice: AgentVoiceState;
   originalInput?: string;
+  hasDispatchAttempt?: boolean;
   backgroundTaskId?: string;
   isBackgroundHandoffPending?: boolean;
 }
@@ -219,6 +222,8 @@ export class LiveGatewaySession {
   private needsFreshResponseStart = false;
   private isStreamingSessionRestarting = false;
   private isProviderRecovering = false;
+  private isAwaitingRecoveryInput = false;
+  private hasTaskMutationInTurn = false;
   private isAwaitingResumedInput = false;
   private didReportRecoveryInputLoss = false;
   private isDroppingRecoveryAudio = false;
@@ -416,6 +421,7 @@ export class LiveGatewaySession {
           onRecovered: (resumed) => this.finishProviderRecovery(resumed),
           onResumedInput: () => {
             this.isAwaitingResumedInput = false;
+            this.isAwaitingRecoveryInput = false;
             this.scheduleNotificationFlush();
           },
           onInitialResumption: (reason) => {
@@ -614,6 +620,7 @@ export class LiveGatewaySession {
     const original = this.contextReservation?.context;
     const activeResultOfferTaskIds = [...this.resultOffers.values()]
       .filter((offer) => offer.wasDelivered && offer.canRespond).map((offer) => offer.taskId);
+    this.rememberUnconfirmedTaskReceipt();
     this.closing = true;
     this.xiaozhi?.close();
     this.notifyRelayActivation?.();
@@ -910,6 +917,7 @@ export class LiveGatewaySession {
           "Unable to read the background task inbox.",
         );
         const tasks = taskWindow.slice(0, message.limit);
+        this.deps.unconfirmedTaskReceipts?.delete(this.ownerId);
         this.send({
           type: "task.snapshot",
           reason: "list",
@@ -938,6 +946,7 @@ export class LiveGatewaySession {
           throw new Error("Task follow-ups require Hermes Live protocol v4.");
         }
         validateText(message.message, this.deps.config.server.maxTextChars, "Task follow-up message");
+        if (this.hasUnsettledConversationStop()) throw new Error("Hermes did not confirm the previous conversational turn stopped.");
         const task = await this.runTaskOperation(
           () => this.deps.taskSupervisor.followUp!({
             ownerIdentity: this.sessionKey!,
@@ -945,6 +954,7 @@ export class LiveGatewaySession {
             sessionKey: this.sessionKey!,
             parentTaskId: message.taskId,
             input: message.message,
+            submissionId: message.id,
             ...(message.title ? { title: message.title } : {}),
             ...(this.conversation.sessionId ? { originConversationId: this.conversation.sessionId } : {}),
           }),
@@ -999,6 +1009,10 @@ export class LiveGatewaySession {
     selection: NonNullable<Extract<ClientMessage, { type: "session.start" }>["conversation"]>,
   ): Promise<PublicConversation> {
     if (selection.mode === "unbound") return { mode: "unbound" };
+    const config = this.deps.config.server;
+    if (this.profileId !== config.defaultProfileId || this.userLabel !== config.defaultUserLabel) {
+      throw new Error("Saved Hermes conversations are available only in the configured shared profile.");
+    }
 
     const assertSessionsSupported = this.deps.hermes.assertSessionsSupported;
     const createSession = this.deps.hermes.createSession;
@@ -1017,7 +1031,13 @@ export class LiveGatewaySession {
       return publicConversation("new", session);
     }
 
+    if (selection.sessionId!.startsWith("hermes-live:task:")) {
+      throw new Error("A background worker cannot be opened as an interactive conversation.");
+    }
     const history = await getSessionHistory.call(this.deps.hermes, selection.sessionId!, this.abort.signal);
+    if (history.sessionId.startsWith("hermes-live:task:")) {
+      throw new Error("A background worker cannot be opened as an interactive conversation.");
+    }
     const session = await getSession.call(this.deps.hermes, history.sessionId, this.abort.signal);
     return publicConversation("resume", session);
   }
@@ -1070,7 +1090,7 @@ export class LiveGatewaySession {
     this.voiceHistory?.markDelegatedReply?.();
     return this.serializeConversationOperation(async () => {
       signal.throwIfAborted();
-      if (this.isAgentTurnBlocked) {
+      if (this.isAgentTurnBlocked || this.hasUnsettledConversationStop()) {
         this.setAgentExecution(turn.status, "failed");
         return { ok: false, error: "Conversational delegation is unavailable: Hermes did not confirm the previous turn stopped." };
       }
@@ -1082,6 +1102,7 @@ export class LiveGatewaySession {
           : message;
         turn.status.originalInput = input;
         this.setAgentExecution(turn.status, "starting");
+        turn.status.hasDispatchAttempt = true;
         const result = await this.deps.hermes.streamChatSession!(sessionId, input, {
           signal,
           sessionKey: this.sessionKey!,
@@ -1113,6 +1134,7 @@ export class LiveGatewaySession {
         if (error instanceof HermesChatError && error.reason === "unconfirmed_stop") {
           this.setUnsettledAgentExecution(turn.status, "stop_unconfirmed");
           this.isAgentTurnBlocked = true;
+          this.trackConversationStop(turn.status.id);
           const message = "Hermes did not confirm the conversational turn stopped.";
           this.deps.logger.warn(message, { sessionId: this.id });
           if (signal.aborted) this.send({ type: "log", level: "warn", message });
@@ -1123,6 +1145,8 @@ export class LiveGatewaySession {
           return { ok: false, error: "Hermes required an approval. Interactive approvals are unavailable." };
         }
         throw error;
+      } finally {
+        if (turn.status.execution !== "stop_unconfirmed") this.finishConversationStop(turn.status.id);
       }
     });
   }
@@ -1170,7 +1194,12 @@ export class LiveGatewaySession {
     turn.record.cancelled = true;
     this.activeAgentTurn = undefined;
     if (turn.status.execution === "queued") this.setAgentExecution(turn.status, "cancelled");
-    else this.setUnsettledAgentExecution(turn.status, "stopping");
+    else {
+      if (turn.status.hasDispatchAttempt && ["starting", "running", "stopping"].includes(turn.status.execution)) {
+        this.trackConversationStop(turn.status.id);
+      }
+      this.setUnsettledAgentExecution(turn.status, "stopping");
+    }
     this.setAgentVoice(turn.status, "interrupted");
     turn.abort.abort();
     if (turn.speech) {
@@ -1274,6 +1303,8 @@ export class LiveGatewaySession {
     this.traceLifecycle("provider.reconnect_started", { interrupted });
     this.xiaozhi?.refresh();
     if (!interrupted) return;
+    this.isAwaitingRecoveryInput = true;
+    this.rememberUnconfirmedTaskReceipt();
     this.cancelAgentTurn(false, false);
     this.userSpeaking = false;
     this.hasStreamingVoiceActivity = false;
@@ -1281,7 +1312,7 @@ export class LiveGatewaySession {
     this.audioDucking?.failResponse();
     let message = this.isDroppingRecoveryAudio
       ? "Voice connection was interrupted. End microphone input or wake Sunny again before repeating the request."
-      : "Voice connection was interrupted. Repeat the unfinished request if needed.";
+      : "Voice connection was interrupted. Check the task inbox before repeating a Hermes request.";
     if (this.deps.directMusic?.hasUnconfirmedMutation()) {
       this.musicWarningRevision = this.musicInputRevision;
       message = "Voice connection was interrupted. A music command may have run; check the speaker before repeating it."
@@ -1509,8 +1540,34 @@ export class LiveGatewaySession {
   private isHermesMusicBlocked(name: string): boolean {
     // A provider can put the same music request into free-form Hermes input.
     // An unsettled write cannot safely be classified by inspecting that prose.
-    return (name === "start_background_task" || name === "continue_hermes_conversation" || name === "follow_up_background_task")
-      && this.deps.directMusic?.hasUnconfirmedMutation() === true;
+    return isHermesDelegation(name) && this.deps.directMusic?.hasUnconfirmedMutation() === true;
+  }
+
+  private hasUnsettledConversationStop(): boolean {
+    return !!this.ownerId && this.deps.unsettledConversationStops?.has(this.ownerId) === true;
+  }
+
+  private trackConversationStop(requestId: string): void {
+    const stops = this.deps.unsettledConversationStops;
+    if (!stops || !this.ownerId) return;
+    const requests = stops.get(this.ownerId) ?? new Set<string>();
+    requests.add(requestId);
+    stops.set(this.ownerId, requests);
+  }
+
+  private finishConversationStop(requestId: string): void {
+    if (!this.ownerId) return;
+    const stops = this.deps.unsettledConversationStops;
+    const requests = stops?.get(this.ownerId);
+    requests?.delete(requestId);
+    if (requests?.size === 0) stops?.delete(this.ownerId);
+  }
+
+  private rememberUnconfirmedTaskReceipt(): void {
+    if (this.hasTaskMutationInTurn && this.ownerId) {
+      this.deps.unconfirmedTaskReceipts?.add(this.ownerId);
+      this.hasTaskMutationInTurn = false;
+    }
   }
 
   private cancelPendingMusicTools(): void {
@@ -1523,6 +1580,9 @@ export class LiveGatewaySession {
 
   private executeToolCall(call: LiveToolCall, agentTurn?: AgentTurn): Promise<Record<string, unknown>> {
     if (!this.ownerId || !this.sessionKey) throw new Error("session.start has not completed.");
+    if (!agentTurn && isHermesDelegation(call.name) && this.hasUnsettledConversationStop()) {
+      return Promise.resolve({ ok: false, error: "Hermes did not confirm the previous conversational turn stopped." });
+    }
     switch (call.name) {
       case "continue_hermes_conversation": {
         const message = stringArg(call, "message");
@@ -1540,11 +1600,20 @@ export class LiveGatewaySession {
           return Promise.resolve({ ok: false, error: "This Hermes installation cannot continue saved conversations." });
         }
         return this.serializeConversationOperation(async () => {
-          const result = await chatSession.call(this.deps.hermes, this.conversation.sessionId!, message, {
-            signal: this.abort.signal,
-            sessionKey: this.sessionKey!,
-            instructions: VOICE_LIVE_TURN_NOTE,
-          });
+          const requestId = `legacy-chat:${this.id}:${call.id ?? randomUUID()}`;
+          if (this.hasUnsettledConversationStop()) return { ok: false, error: "Hermes did not confirm the previous conversational turn stopped." };
+          this.trackConversationStop(requestId);
+          let result;
+          try {
+            result = await chatSession.call(this.deps.hermes, this.conversation.sessionId!, message, {
+              signal: this.abort.signal,
+              sessionKey: this.sessionKey!,
+              instructions: VOICE_LIVE_TURN_NOTE,
+            });
+            this.finishConversationStop(requestId);
+          } catch {
+            return { ok: false, error: "Hermes did not confirm the previous conversational turn stopped." };
+          }
           this.conversation = {
             ...this.conversation,
             sessionId: result.sessionId,
@@ -1584,10 +1653,12 @@ export class LiveGatewaySession {
           : undefined;
         const input = recentContext ? `${message}\n\nRecent voice context:\n${recentContext}` : message;
         const voiceDelivery = this.readVoiceDelivery(call);
+        this.hasTaskMutationInTurn ||= this.hasBackgroundSpeech();
         return this.runTaskOperation(() => this.deps.taskSupervisor.submit({
           ownerIdentity: this.sessionKey!,
           sessionKey: this.sessionKey!,
           input,
+          submissionId: call.id ? `${this.id}:${call.id}` : undefined,
           ...(title ? { title } : {}),
           executionMode,
           ...(resourceKeys ? { resourceKeys } : {}),
@@ -1611,6 +1682,7 @@ export class LiveGatewaySession {
           () => this.loadTaskInbox(includeCompleted),
           "Unable to read the background task inbox.",
         ).then(({ records, truncated }) => {
+          this.deps.unconfirmedTaskReceipts?.delete(this.ownerId!);
           // Working tasks precede the queue and history in a bounded voice
           // response. Reconnect snapshots still hydrate the complete inbox.
           const selected = [...records].sort((left, right) => taskInboxPriority(left) - taskInboxPriority(right));
@@ -1664,12 +1736,14 @@ export class LiveGatewaySession {
           return Promise.resolve({ ok: false, error: "Task follow-ups require Hermes Live protocol v4." });
         }
         const voiceDelivery = this.readVoiceDelivery(call);
+        this.hasTaskMutationInTurn ||= this.hasBackgroundSpeech();
         return this.runTaskOperation(() => this.deps.taskSupervisor.followUp!({
           ownerIdentity: this.sessionKey!,
           ownerId: this.ownerId!,
           sessionKey: this.sessionKey!,
           parentTaskId: taskId,
           input: message,
+          submissionId: call.id ? `${this.id}:${call.id}` : undefined,
           ...(title ? { title } : {}),
           ...(voiceDelivery ? { voiceDelivery } : {}),
           ...(this.conversation.sessionId ? { originConversationId: this.conversation.sessionId } : {}),
@@ -1692,7 +1766,10 @@ export class LiveGatewaySession {
           () => this.deps.taskSupervisor.stop(this.ownerId!, taskId, optionalStringArg(call, "reason")),
           "Unable to stop that background task safely.",
         ).then((task) => ({
-          spoken_response: "I've asked Hermes to stop that task.",
+          spoken_response: task.status === "cancelled" ? "The task is cancelled."
+            : isTaskTerminal(task.status) ? "That task has already finished."
+            : !task.runId ? "I could not confirm an exact stop. Hermes may still be working."
+            : "Stop requested; Hermes has not confirmed the final outcome yet.",
           ok: true,
           task_id: task.taskId,
           status: projectTaskSnapshot(task).state,
@@ -1736,6 +1813,9 @@ export class LiveGatewaySession {
     if (request.backgroundTaskId) {
       return { ok: true, task_id: request.backgroundTaskId, message: "This Agent request was already submitted in the background. Read its task status." };
     }
+    if (request.hasDispatchAttempt) {
+      return { ok: false, error: "That request reached Hermes. Check its effects before giving a new assignment; it cannot safely be resumed automatically." };
+    }
     if (request.isBackgroundHandoffPending) return { ok: false, error: "A background handoff is already pending." };
     const voiceDelivery = this.readVoiceDelivery(call);
     request.isBackgroundHandoffPending = true;
@@ -1744,6 +1824,7 @@ export class LiveGatewaySession {
         ownerIdentity: this.sessionKey!,
         sessionKey: this.sessionKey!,
         input: request.originalInput ?? request.message,
+        submissionId: `agent-handoff:${request.id}`,
         executionMode: "exclusive",
         ...(voiceDelivery ? { voiceDelivery } : {}),
         ...(this.conversation.sessionId ? { originConversationId: this.conversation.sessionId } : {}),
@@ -1939,6 +2020,10 @@ export class LiveGatewaySession {
         try {
           if (isDirectMusicTool(call.name)) {
             response = await this.executeMusicTool(call.name, call, record, receivedAt, callEpoch);
+          } else if (isHermesDelegation(call.name) && (this.isAwaitingRecoveryInput ||
+            (this.ownerId && this.deps.unconfirmedTaskReceipts?.has(this.ownerId)))) {
+            response = { ok: false, code: "previous_task_unconfirmed", error: "Check the task inbox and get a new user request before retrying." };
+            if (agentTurn) this.setUnsettledAgentExecution(agentTurn.status, "failed");
           } else if (this.isHermesMusicBlocked(call.name)) {
             response = { ok: false, code: "previous_command_unconfirmed", error: "A music command may already have run. Check its status before delegating." };
             if (agentTurn) this.setUnsettledAgentExecution(agentTurn.status, "failed");
@@ -2241,6 +2326,7 @@ export class LiveGatewaySession {
       }
       this.voiceHistory?.accept(event);
       if ((event.speaker ?? "assistant") === "user") {
+        this.isAwaitingRecoveryInput = false;
         this.audioDucking?.observeInputTranscript(event.final === true);
         this.xiaozhi?.observeInput(event.final);
         if (speech?.isAcknowledged && !this.hasStreamingVoiceActivity && !this.userSpeaking) {
@@ -2282,6 +2368,7 @@ export class LiveGatewaySession {
     }
     if (event.type === "ducking_speech_activity") {
       if (event.activity === "ACTIVITY_START") {
+        this.isAwaitingRecoveryInput = false;
         this.musicInputRevision++;
         this.voiceToolTurn = undefined;
       }
@@ -2291,6 +2378,7 @@ export class LiveGatewaySession {
       return;
     }
     if (event.type === "conversation_input_started") {
+      this.isAwaitingRecoveryInput = false;
       if (this.isAgentStreaming()) this.hasStreamingVoiceActivity = true;
       this.voiceHistory?.accept(event);
       this.userSpeaking = true;
@@ -2353,6 +2441,8 @@ export class LiveGatewaySession {
     this.voiceHistory?.accept(event);
     if (event.status === "cancelled") this.cancelAgentTurn();
     if (this.hasBackgroundSpeech()) this.providerTurnResponseExpected = false;
+    if (event.status === "completed" && !event.isInteractionInProgress && !this.notificationResponsePending &&
+        event.scope !== "task_notification" && this.pendingProviderToolCalls === 0) this.hasTaskMutationInTurn = false;
     this.providerResponseActive = false;
     if (!event.isInteractionInProgress) this.voiceToolTurn = undefined;
     const wasNotification = this.notificationResponsePending;
@@ -2823,6 +2913,8 @@ export class LiveGatewaySession {
       if (sent === false) {
         if (beginsResponse) this.providerResponseActive = false;
         this.reportRecoveryInputLoss(requestId);
+      } else if (beginsResponse) {
+        this.isAwaitingRecoveryInput = false;
       }
     } catch (error) {
       if (beginsResponse) this.providerResponseActive = false;
@@ -3139,6 +3231,10 @@ function publicTaskOperationMessage(error: unknown, fallback: string): string {
 
 function projectTaskList(records: TaskRecord[]): PublicTaskSnapshot[] {
   return records.map((record) => projectTaskSnapshot(record));
+}
+
+function isHermesDelegation(name: string): boolean {
+  return name === "start_background_task" || name === "continue_hermes_conversation" || name === "follow_up_background_task";
 }
 
 function taskInboxPriority(record: TaskRecord): number {
