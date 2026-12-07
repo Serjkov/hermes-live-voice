@@ -133,7 +133,8 @@ describe("FileTaskStore", () => {
     expect(rejected).toMatchObject({ reason: expect.any(TaskStoreLockedError) });
     await first.close();
     await second.close();
-    await expect(stat(lockDirectory)).rejects.toMatchObject({ code: "ENOENT" });
+    if (platform() === "linux") expect((await stat(lockDirectory)).isFile()).toBe(true);
+    else await expect(stat(lockDirectory)).rejects.toMatchObject({ code: "ENOENT" });
   });
 
   it("refuses to clear a lock held by a live same-host gateway", async () => {
@@ -142,7 +143,7 @@ describe("FileTaskStore", () => {
     await store.list();
 
     await expect(clearAbandonedTaskStoreLock({ directory })).rejects.toThrow(
-      /Refusing to clear task state owned by live gateway PID/,
+      platform() === "linux" ? /already owned by another gateway/ : /Refusing to clear task state owned by live gateway PID/,
     );
     await store.close();
     await expect(clearAbandonedTaskStoreLock({ directory })).resolves.toEqual({ cleared: false });
@@ -613,7 +614,7 @@ describe("FileTaskStore", () => {
     expect(await readFile(path, "utf8")).toBe("{not-json");
   });
 
-  it("reports a dirty writer lock when initial-load cleanup can only partially release it", async () => {
+  it.skipIf(process.platform === "linux")("reports partial release of the legacy writer directory", async () => {
     const { directory } = await temporaryStoreDirectory();
     const path = join(directory, "tasks-v1.json");
     const lockDirectory = `${path}.lock`;

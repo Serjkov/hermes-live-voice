@@ -1,6 +1,7 @@
+import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { chmod, lstat, mkdir, open, rename, rmdir, unlink } from "node:fs/promises";
+import { chmod, lstat, mkdir, open, rename, rmdir, unlink, type FileHandle } from "node:fs/promises";
 import { hostname } from "node:os";
 import { basename, isAbsolute, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -33,6 +34,8 @@ const DEFAULT_RETENTION_MS = 7 * 24 * 60 * 60 * 1_000;
 const DEFAULT_MAX_STORE_BYTES = 64 * 1024 * 1024;
 const LOCK_OWNER_FILENAME = "owner.json";
 const MAX_LOCK_OWNER_BYTES = 4_096;
+const FLOCK_CONFLICT_EXIT_CODE = 75;
+const FLOCK_HELPER_TIMEOUT_MS = 5_000;
 // JSON can encode one allowed lone UTF-16 surrogate as six ASCII bytes. Two
 // MiB therefore covers the largest retained 200k-character output, terminal
 // event/usage metadata, and conservative serialization overhead.
@@ -147,6 +150,7 @@ export class FileTaskStore implements TaskStorePort {
   private operationTail: Promise<void> = Promise.resolve();
   private poisoned?: TaskStoreCorruptionError;
   private lockCleanupFailure?: TaskStoreCorruptionError;
+  private kernelLock?: FileHandle;
   private lockHeld = false;
   private closed = false;
   private closePromise?: Promise<void>;
@@ -407,7 +411,7 @@ export class FileTaskStore implements TaskStorePort {
     await this.acquireLock();
     let handle;
     try {
-      handle = await open(this.filePath, constants.O_RDONLY | constants.O_NOFOLLOW);
+      handle = await open(this.filePath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     } catch (error) {
       if (isNodeError(error, "ENOENT")) {
         this.records = new Map();
@@ -688,15 +692,16 @@ export class FileTaskStore implements TaskStorePort {
       await this.assertLockOwned();
       return;
     }
+    if (process.platform === "linux") {
+      this.kernelLock = await acquireKernelLock(this.lockDirectory, this.filePath);
+      this.lockHeld = true;
+      return;
+    }
     try {
       await mkdir(this.lockDirectory, { mode: 0o700 });
     } catch (error) {
       if (isNodeError(error, "EEXIST")) {
-        throw new TaskStoreLockedError(
-          `Task state is already owned by another gateway: ${this.filePath}. ` +
-          "Run one gateway per state file. After an unclean exit, inspect the process and use " +
-          "`hermes-live tasks unlock --confirm-no-gateway` only when no gateway is running.",
-        );
+        throw taskStateLockError(this.filePath, true);
       }
       throw error;
     }
@@ -739,6 +744,10 @@ export class FileTaskStore implements TaskStorePort {
     if (this.poisoned) throw this.poisoned;
     if (!this.lockHeld) throw new TaskStoreLockedError("Task store ownership has not been acquired.");
     try {
+      if (this.kernelLock) {
+        await assertKernelLockPath(this.kernelLock, this.lockDirectory);
+        return;
+      }
       const owner = await readLockOwner(this.lockOwnerPath);
       if (!owner || owner.token !== this.lockToken) {
         throw new TaskStoreLockedError("Task store ownership changed while this gateway was running.");
@@ -757,6 +766,14 @@ export class FileTaskStore implements TaskStorePort {
   private async releaseLock(): Promise<void> {
     if (!this.lockHeld) {
       if (this.lockCleanupFailure) throw this.lockCleanupFailure;
+      return;
+    }
+    if (this.kernelLock) {
+      // close() has already drained the serialized writer. This must also work
+      // if an ambiguous commit poisoned the store.
+      await this.kernelLock.close();
+      this.kernelLock = undefined;
+      this.lockHeld = false;
       return;
     }
     await this.assertLockOwned();
@@ -782,6 +799,59 @@ export class FileTaskStore implements TaskStorePort {
       }
       throw error;
     }
+  }
+}
+
+function taskStateLockError(filePath: string, legacy: boolean): TaskStoreLockedError {
+  const guidance = legacy
+    ? "A legacy lock directory exists. Stop all gateways before using `hermes-live tasks unlock --confirm-no-gateway`."
+    : "Stop the other gateway or operator command. The lock is released when its process exits.";
+  return new TaskStoreLockedError(`Task state is already owned by another gateway: ${filePath}. ${guidance}`);
+}
+
+async function acquireKernelLock(lockPath: string, filePath: string, create = true): Promise<FileHandle> {
+  let handle: FileHandle;
+  try {
+    handle = await open(lockPath, constants.O_RDWR | constants.O_NOFOLLOW | constants.O_NONBLOCK
+      | (create ? constants.O_CREAT : 0), 0o600);
+  } catch (error) {
+    if (isNodeError(error, "EISDIR")) throw taskStateLockError(filePath, true);
+    if (isNodeError(error, "ELOOP")) throw new TaskStoreCorruptionError("Task store lock must not be a symbolic link.");
+    throw error;
+  }
+  try {
+    await assertKernelLockPath(handle, lockPath);
+    await handle.chmod(0o600);
+    await new Promise<void>((resolve, reject) => {
+      // The helper inherits the same open file description, so exiting the
+      // helper leaves the lock held by Node's descriptor.
+      const child = spawn("flock", ["-x", "-n", "-E", String(FLOCK_CONFLICT_EXIT_CODE), "3"], {
+        stdio: ["ignore", "ignore", "ignore", handle.fd],
+      });
+      const timeout = setTimeout(() => child.kill("SIGKILL"), FLOCK_HELPER_TIMEOUT_MS);
+      child.once("error", (error) => {
+        reject(new Error("Cannot acquire the task-state lock: util-linux flock is required on Linux.", { cause: error }));
+      });
+      child.once("close", (code) => {
+        clearTimeout(timeout);
+        if (code === 0) resolve();
+        else if (code === FLOCK_CONFLICT_EXIT_CODE) reject(taskStateLockError(filePath, false));
+        else reject(new Error("The flock helper could not acquire the task-state lock."));
+      });
+    });
+    await assertKernelLockPath(handle, lockPath);
+    return handle;
+  } catch (error) {
+    await handle.close();
+    throw error;
+  }
+}
+
+async function assertKernelLockPath(handle: FileHandle, path: string): Promise<void> {
+  const [opened, current] = await Promise.all([handle.stat({ bigint: true }), lstat(path, { bigint: true })]);
+  if (!opened.isFile() || opened.nlink !== 1n || opened.uid !== BigInt(process.getuid!()) ||
+      opened.dev !== current.dev || opened.ino !== current.ino) {
+    throw new TaskStoreCorruptionError("Task-store lock must be a stable regular file owned by the gateway user.");
   }
 }
 
@@ -819,6 +889,11 @@ export async function clearAbandonedTaskStoreLock(
   } catch (error) {
     if (isNodeError(error, "ENOENT")) return { cleared: false };
     throw error;
+  }
+  if (process.platform === "linux" && lockStat.isFile()) {
+    const handle = await acquireKernelLock(lockDirectory, filePath, false);
+    await handle.close();
+    return { cleared: false };
   }
   if (lockStat.isSymbolicLink() || !lockStat.isDirectory()) {
     throw new TaskStoreCorruptionError("Task store lock path is not a regular directory.");
@@ -965,7 +1040,7 @@ async function readLockOwner(
 ): Promise<TaskStoreLockOwner | undefined> {
   let handle;
   try {
-    handle = await open(ownerPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+    handle = await open(ownerPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   } catch (error) {
     if (options.allowMissing && isNodeError(error, "ENOENT")) return undefined;
     if (isNodeError(error, "ELOOP")) {

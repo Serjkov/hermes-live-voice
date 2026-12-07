@@ -40,6 +40,7 @@ const DIRECT_RESPONSE_SETTLE_MS = 100;
 const MIN_TEXT_CLIENT_SERVER_MESSAGE_BYTES = 2_000_000;
 const MAX_TEXT_CLIENT_OUTPUT_CHARS = 200_000;
 const MAX_TEXT_CLIENT_ID_CHARS = 256;
+const GATEWAY_SHUTDOWN_TIMEOUT_MS = 30_000;
 
 async function main(): Promise<void> {
   const command = process.argv[2] ?? "serve";
@@ -117,9 +118,14 @@ async function main(): Promise<void> {
     const startupAbort = new AbortController();
     let server: Awaited<ReturnType<typeof startServer>> | undefined;
     let shuttingDown = false;
+    let shutdownDeadline: ReturnType<typeof setTimeout> | undefined;
     const shutdown = (signal: NodeJS.Signals) => {
       if (shuttingDown) return;
       shuttingDown = true;
+      shutdownDeadline = setTimeout(() => {
+        logger.error("hermes-live shutdown timed out; exiting with task-state recovery required", { signal });
+        process.exit(1);
+      }, GATEWAY_SHUTDOWN_TIMEOUT_MS);
       if (!server) {
         startupAbort.abort(new Error(`Hermes Live startup interrupted by ${signal}.`));
         return;
@@ -142,6 +148,7 @@ async function main(): Promise<void> {
     try {
       server = await startServer({ config, logger, signal: startupAbort.signal });
     } catch (error) {
+      clearTimeout(shutdownDeadline);
       process.off("SIGINT", onSigint);
       process.off("SIGTERM", onSigterm);
       if (
@@ -155,7 +162,11 @@ async function main(): Promise<void> {
       throw error;
     }
     if (shuttingDown) {
-      await server.close();
+      try {
+        await server.close();
+      } finally {
+        clearTimeout(shutdownDeadline);
+      }
       process.off("SIGINT", onSigint);
       process.off("SIGTERM", onSigterm);
       process.exitCode = 0;

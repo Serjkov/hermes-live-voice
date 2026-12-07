@@ -137,7 +137,8 @@ describe("offline task containment", () => {
     );
     await expect(
       runOfflineTaskCommand(["unlock", "--confirm-no-gateway"], config, () => undefined),
-    ).rejects.toThrow(/Refusing to clear task state owned by live gateway PID/);
+    ).rejects.toThrow(process.platform === "linux"
+      ? /already owned by another gateway/ : /Refusing to clear task state owned by live gateway PID/);
     await gatewayStore.close();
   });
 

@@ -42,6 +42,8 @@ const SERVER_SESSION_CLOSE_TIMEOUT_MS = 6_000;
 const SERVER_WEBSOCKET_CLOSE_GRACE_MS = 250;
 const SERVER_WEBSOCKET_FORCE_WAIT_MS = 1_000;
 const SERVER_HTTP_CLOSE_TIMEOUT_MS = 2_000;
+const SERVER_EXTERNAL_CLOSE_TIMEOUT_MS = 4_000;
+const SERVER_TASK_CLOSE_TIMEOUT_MS = 8_000;
 const MAX_PARKED_GEMINI_CONTEXTS = 64;
 
 export interface StartServerOptions {
@@ -305,12 +307,14 @@ export async function startServer({
           shutdownFailures.push(error);
         }
         try {
-          await audioDucking?.close();
+          if (audioDucking) await withServerDeadline(audioDucking.close(), SERVER_EXTERNAL_CLOSE_TIMEOUT_MS,
+            "Audio ducking cleanup timed out.");
         } catch {
           shutdownFailures.push(new Error("Audio ducking cleanup failed."));
         }
         try {
-          await music?.close();
+          if (music) await withServerDeadline(music.close(), SERVER_EXTERNAL_CLOSE_TIMEOUT_MS,
+            "Direct MCP client cleanup timed out.");
         } catch {
           shutdownFailures.push(new Error("Direct MCP client cleanup failed."));
         }
@@ -343,7 +347,10 @@ export async function startServer({
         // Task-state ownership must be released even when transport teardown
         // reports an error; otherwise a normal shutdown can look like a crash.
         try {
-          await taskSupervisor.close();
+          // A timeout does not close the store from outside the writer. The
+          // CLI exits on failure; an embedding keeps ownership until drained.
+          await withServerDeadline(taskSupervisor.close(), SERVER_TASK_CLOSE_TIMEOUT_MS,
+            "Task-state shutdown timed out before the writer closed.");
         } catch (error) {
           shutdownFailures.push(error);
         }
