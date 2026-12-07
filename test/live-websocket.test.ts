@@ -1615,7 +1615,7 @@ describe("live gateway WebSocket", () => {
     expect(hermes.hiddenCalls).toEqual([]);
   });
 
-  it("keeps a pending exact conversation stop visible to a replacement voice connection", async () => {
+  it("blocks background duplicates during an exact conversation stop in both voice connections", async () => {
     const config = testConfig();
     config.realtime.provider = "gemini";
     config.sunny = { promptMode: "original", agentTurn: "hidden" };
@@ -1625,12 +1625,18 @@ describe("live gateway WebSocket", () => {
     const first = await readyClient(server.url, { protocolVersion: 6 });
     const stopping = deferred<HermesSessionChatResult>();
     hermes.agentBehavior = () => stopping.promise;
-    provider.emit({ type: "tool_call", call: conversationCall("stopping_request", "Fixture conversation") });
+    const message = "Fixture conversation";
+    provider.emit({ type: "tool_call", call: conversationCall("stopping_request", message) });
     await waitUntil(() => hermes.agentCalls.length === 1);
+    provider.emit({ type: "conversation_input_started" });
+    expect(hermes.agentCalls[0]?.options.signal.aborted).toBe(true);
+    expect(await callVoiceTool(provider, "duplicate_same_connection", "start_background_task", { message }))
+      .toMatchObject({ ok: false, error: expect.stringContaining("did not confirm") });
+    expect(await callVoiceTool(provider, "status_same_connection", "list_background_tasks"))
+      .toMatchObject({ ok: true, agent_turn: { execution_status: "stopping" } });
     first.socket.terminate();
-    await waitUntil(() => hermes.agentCalls[0]?.options.signal.aborted === true);
     await readyClient(server.url, { protocolVersion: 6 });
-    expect(await callVoiceTool(provider, "during_stop", "start_background_task", { message: "Another assignment" }))
+    expect(await callVoiceTool(provider, "during_stop", "start_background_task", { message }))
       .toMatchObject({ ok: false, error: expect.stringContaining("did not confirm") });
     expect(hermes.startCalls).toHaveLength(0);
     hermes.agentCalls[0]?.options.onRunTerminal?.("cancelled");
