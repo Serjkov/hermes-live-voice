@@ -21,7 +21,7 @@ import {
   isHermesLiveProtocolVersion,
   type HermesLiveProtocolVersion,
 } from "../../domain/protocol/version.js";
-import { TaskVoiceDeliverySchema, type TaskExecutionMode, type TaskRecord, type TaskVoiceDelivery } from "../../domain/tasks/index.js";
+import { isTaskTerminal, TaskVoiceDeliverySchema, type TaskExecutionMode, type TaskRecord, type TaskVoiceDelivery } from "../../domain/tasks/index.js";
 import { realtimeClientCapabilities } from "./client-capabilities.js";
 import { AgentSpeechBuffer } from "./agent-speech-buffer.js";
 import type { AudioDuckingController } from "./audio-ducking-controller.js";
@@ -110,6 +110,8 @@ interface ProviderToolCallRecord {
   response?: Record<string, unknown>;
   responseBytes?: number;
   musicAbort?: AbortController;
+  musicInputRevision?: number;
+  acknowledgeMusic?: () => void;
   voiceTurn?: VoiceToolTurn;
 }
 
@@ -187,6 +189,8 @@ export class LiveGatewaySession {
   private pendingRelayActivation?: VoiceLifecycleMessage;
   private xiaozhi?: XiaozhiListening;
   private voiceToolTurn?: VoiceToolTurn;
+  private musicInputRevision = 0;
+  private musicWarningRevision?: number;
   private xiaozhiResponseGeneration?: number;
   private xiaozhiResponseId?: string;
   private notifyRelayActivation?: () => void;
@@ -348,7 +352,7 @@ export class LiveGatewaySession {
         ...(this.voiceHistory ? { captureAudioTranscripts: true } : {}),
         ...(this.isAgentTurnEnabled ? { conversationalDelegation: true } : {}),
         ...(this.isAgentStreaming() ? { streamingConversation: true } : {}),
-        ...(this.audioDucking || this.xiaozhi ? { observeDuckingSpeech: true } : {}),
+        ...(this.audioDucking || this.xiaozhi || this.deps.directMusic ? { observeDuckingSpeech: true } : {}),
         ...(this.contextReservation ? { enableDeviceResumption: true } : {}),
         ...(this.contextReservation?.context ? { resumePoint: this.contextReservation.context.resumePoint } : {}),
         ...(this.deps.directMusic && this.deps.config.directMusic?.silentSuccess ? { silentMusicSuccess: true } : {}),
@@ -662,6 +666,8 @@ export class LiveGatewaySession {
     }
     this.audioDucking?.accept(message);
     if (message.event.kind === "activated" && message.interaction > this.relayAudioInteraction) {
+      const playerId = this.deps.config.audioDucking?.players[message.event.deviceId];
+      if (playerId) this.deps.directMusic?.setDevicePlayer(playerId);
       this.relayAudioInteraction = message.interaction;
       this.isDroppingRecoveryAudio = false;
     }
@@ -866,6 +872,7 @@ export class LiveGatewaySession {
         return;
       case "text.input":
         validateText(message.text, this.deps.config.server.maxTextChars, "Text input");
+        this.musicInputRevision++;
         this.voiceToolTurn = undefined;
         this.xiaozhi?.observeInput(true, true);
         this.audioDucking?.observeInput(true, "text");
@@ -1268,9 +1275,14 @@ export class LiveGatewaySession {
     this.hasStreamingVoiceActivity = false;
     this.clearStreamingPlayback();
     this.audioDucking?.failResponse();
-    const message = this.isDroppingRecoveryAudio
+    let message = this.isDroppingRecoveryAudio
       ? "Voice connection was interrupted. End microphone input or wake Sunny again before repeating the request."
       : "Voice connection was interrupted. Repeat the unfinished request if needed.";
+    if (this.deps.directMusic?.hasUnconfirmedMutation()) {
+      this.musicWarningRevision = this.musicInputRevision;
+      message = "Voice connection was interrupted. A music command may have run; check the speaker before repeating it."
+        + (this.isDroppingRecoveryAudio ? " End microphone input or wake Sunny again first." : "");
+    }
     this.fail("realtime_provider_turn_interrupted", new Error(message), true);
   }
 
@@ -1428,25 +1440,46 @@ export class LiveGatewaySession {
     if (!record.musicAbort || !this.deps.directMusic) {
       return { ok: false, code: "unsupported", error: "Direct music control is not available." };
     }
+    if (!this.deps.directMusic.hasUnconfirmedMutation()) this.musicWarningRevision = undefined;
+    if ((call.args.confirm_retry === true || call.args.resolve_pending === true)
+        && (this.musicWarningRevision === undefined || (record.musicInputRevision ?? 0) <= this.musicWarningRevision)) {
+      return { ok: false, code: "confirmation_required", error: "Wait for a new explicit user confirmation after the warning." };
+    }
     const startedAt = performance.now();
     const signal = AbortSignal.any([this.abort.signal, record.musicAbort.signal]);
-    const result = await this.deps.directMusic.execute(tool, call.args, signal);
+    const result = await this.deps.directMusic.execute(tool, call.args, signal, true);
+    record.acknowledgeMusic = result.acknowledge;
+    if (signal.aborted && !this.closing && callEpoch === this.streamingSessionEpoch
+        && (result.response.code === "outcome_unknown" || result.acknowledge)) {
+      this.musicWarningRevision = this.musicInputRevision;
+      this.fail("music_outcome_unconfirmed", new Error("A music command may have run. Check the speaker before repeating it."), true);
+    }
     let response = result.response;
     let fallback = "none";
     const fallbackStartedAt = performance.now();
     if (result.fallbackRequest && this.deps.config.directMusic?.fallbackToHermes
       && !signal.aborted && callEpoch === this.streamingSessionEpoch) {
       try {
-        await this.executeToolCall({
+        const receipt = await this.executeToolCall({
           name: "start_background_task",
           args: { message: result.fallbackRequest, title: "Music Assistant", voice_delivery: "confirmation" },
         });
+        if (result.releaseFallback && typeof receipt.task_id === "string" && this.ownerId) {
+          this.watchMusicFallback(this.ownerId, receipt.task_id, result.releaseFallback);
+        } else {
+          result.releaseFallback?.("unconfirmed");
+        }
         fallback = "accepted";
-        response = { ok: true, delegated: true, message: "Music request handed off; playback is not confirmed yet." };
+        response = { ok: true, confirmed: false, delegated: true, message: "Music request handed off; playback is not confirmed yet." };
       } catch {
+        result.releaseFallback?.("unconfirmed");
         fallback = "failed";
         response = { ok: false, code: "fallback_unconfirmed", error: "I could not confirm the handoff. Do not retry automatically." };
       }
+    } else result.releaseFallback?.();
+    if (response.code === "outcome_unknown" || response.code === "previous_command_unconfirmed"
+        || response.code === "fallback_unconfirmed" || response.previous_command_unconfirmed === true) {
+      this.musicWarningRevision = this.musicInputRevision;
     }
     this.deps.logger.debug("Direct music finished", {
       sessionId: this.id, tool, toolSequence: record.toolSequence, ...result.metrics,
@@ -1454,6 +1487,26 @@ export class LiveGatewaySession {
       totalMs: performance.now() - receivedAt, fallback, code: result.response.code,
     });
     return response;
+  }
+
+  private watchMusicFallback(ownerId: string, taskId: string, release: NonNullable<Awaited<ReturnType<DirectMusicSession["execute"]>>["releaseFallback"]>): void {
+    const settle = (task: TaskRecord) => {
+      if (task.taskId !== taskId || !isTaskTerminal(task.status)) return;
+      unsubscribe();
+      release(task.status === "completed" ? undefined : "unconfirmed");
+    };
+    const unsubscribe = this.deps.taskSupervisor.subscribe(ownerId, settle);
+    // The task may have reached a terminal state before we subscribed.
+    void this.deps.taskSupervisor.get(ownerId, taskId).then((task) => {
+      if (task) settle(task);
+    }).catch(() => this.deps.logger.warn("Music handoff status could not be read"));
+  }
+
+  private isHermesMusicBlocked(name: string): boolean {
+    // A provider can put the same music request into free-form Hermes input.
+    // An unsettled write cannot safely be classified by inspecting that prose.
+    return (name === "start_background_task" || name === "continue_hermes_conversation" || name === "follow_up_background_task")
+      && this.deps.directMusic?.hasUnconfirmedMutation() === true;
   }
 
   private cancelPendingMusicTools(): void {
@@ -1833,6 +1886,7 @@ export class LiveGatewaySession {
     this.providerToolCalls.set(id, record);
     this.pendingProviderToolCalls += 1;
     const agentTurn: AgentTurn | undefined = this.isAgentTurnEnabled && call.name === "continue_hermes_conversation"
+      && !this.isHermesMusicBlocked(call.name)
       ? {
           call, record, abort: new AbortController(),
           status: {
@@ -1866,6 +1920,7 @@ export class LiveGatewaySession {
     const { tool, toolSequence } = record;
     if (tool && isDirectMusicTool(tool)) {
       record.musicAbort = new AbortController();
+      record.musicInputRevision = this.musicInputRevision;
       this.deps.logger.debug("Direct music received", { sessionId: this.id, tool, toolSequence });
     }
     if (tool) this.traceLifecycle("tool.received", { tool, toolSequence });
@@ -1878,9 +1933,14 @@ export class LiveGatewaySession {
         }
         let response: Record<string, unknown>;
         try {
-          response = isDirectMusicTool(call.name)
-            ? await this.executeMusicTool(call.name, call, record, receivedAt, callEpoch)
-            : await this.executeToolCall(call, agentTurn);
+          if (isDirectMusicTool(call.name)) {
+            response = await this.executeMusicTool(call.name, call, record, receivedAt, callEpoch);
+          } else if (this.isHermesMusicBlocked(call.name)) {
+            response = { ok: false, code: "previous_command_unconfirmed", error: "A music command may already have run. Check its status before delegating." };
+            if (agentTurn) this.setUnsettledAgentExecution(agentTurn.status, "failed");
+          } else {
+            response = await this.executeToolCall(call, agentTurn);
+          }
         } catch (error) {
           const publicMessage = error instanceof PublicTaskOperationError
             ? error.message
@@ -2023,7 +2083,11 @@ export class LiveGatewaySession {
         if (record.musicAbort) this.deps.logger.debug("Direct music response sent", {
           sessionId: this.id, tool: record.tool, toolSequence: record.toolSequence, responseBytes: safeJsonByteLength(response),
         });
-        if (!record.cancelled && epoch === this.streamingSessionEpoch) record.responseDelivery = "sent";
+        if (!record.cancelled && epoch === this.streamingSessionEpoch) {
+          record.responseDelivery = "sent";
+          record.acknowledgeMusic?.();
+          record.acknowledgeMusic = undefined;
+        }
       }
     } catch (error) {
       this.traceToolDelivery(record, "failed", undefined, silent);
@@ -2213,7 +2277,10 @@ export class LiveGatewaySession {
       return;
     }
     if (event.type === "ducking_speech_activity") {
-      if (event.activity === "ACTIVITY_START") this.voiceToolTurn = undefined;
+      if (event.activity === "ACTIVITY_START") {
+        this.musicInputRevision++;
+        this.voiceToolTurn = undefined;
+      }
       this.audioDucking?.observeSpeechActivity(event.activity, event.audioOffsetMs);
       this.xiaozhi?.observeSpeech(event.activity);
       if (event.activity === "ACTIVITY_END") this.scheduleNotificationFlush();

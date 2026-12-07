@@ -395,7 +395,8 @@ export class GeminiLiveSession implements LiveModelSession {
     if (this.conversationalDelegation && call.name === "continue_hermes_conversation") {
       scheduling = options?.silent ? FunctionResponseScheduling.SILENT : FunctionResponseScheduling.WHEN_IDLE;
     } else if (this.scheduledMusicTools.includes(call.name)) {
-      const isUnrequestedSuccess = response.ok === true && response.delegated !== true && call.args.report_result !== true;
+      const isUnrequestedSuccess = response.ok === true && response.confirmed === true
+        && response.delegated !== true && call.args.report_result !== true;
       scheduling = isUnrequestedSuccess ? FunctionResponseScheduling.SILENT : FunctionResponseScheduling.WHEN_IDLE;
     }
     await this.session.sendToolResponse(buildGeminiToolResponse(call, response, scheduling, options?.willContinue));

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Verify Direct Music effects before silent success. Clarify ambiguous recordings, keep Yandex personal playback scoped to the selected account, and support replace, add, play next, and queue status across the two Music Assistant MCP adapters.
+- Route voice music to the explicitly selected or device-mapped speaker, recheck group membership, and keep uncertain writes guarded across Gemini reconnects and Hermes handoffs. Distinguish user, temporary, and unconfirmed restore volume in status.
 - Journal Sunny's temporary volume targets before sending them to Music Assistant. Reconcile delayed feedback, outages and gateway restarts without compounding ducking or guessing a relative volume. Recheck speakers that start playing during a turn and bound missing relay drains independently of the listening window.
 - Require a fresh Gemini checkpoint for Sunny recovery, discard interrupted microphone input and unsolicited resumed output, and preserve eligible device checkpoints and delivered Hermes result offers across wakes. Confirm Gemini notice delivery from completed audio and relay playback when available.
 - Bound stalled Sunny voice turns separately from listening inactivity, keep valid barge-ins and delayed playback drains, and recover cleanly from interrupted Gemini setup, renewed wake, and silent replies.

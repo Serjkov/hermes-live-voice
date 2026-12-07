@@ -197,7 +197,8 @@ Assistant without a Hermes Agent turn. It adds `music_play`, `music_control`,
 `music_volume`, and `music_status` alongside the existing Hermes tools, also
 in unbound voice sessions. The Music Assistant catalog, player IDs, media URIs
 and raw results stay in the gateway. The connection is lazy and reused across
-voice sessions; each session remembers only its own last selected speaker.
+voice sessions; each session remembers only its own last explicitly selected
+speaker for playback or volume. Status queries do not change that selection.
 
 | Setting | Default | Purpose |
 | --- | --- | --- |
@@ -206,8 +207,8 @@ voice sessions; each session remembers only its own last selected speaker.
 | `DIRECT_MCP_MUSIC_SILENT_SUCCESS` | `false` | Skip spoken confirmation for successful direct playback, control and volume commands unless the user asks to hear the result. |
 | `MUSIC_ASSISTANT_MCP_URL` | unset | Full Streamable HTTP endpoint. [FastMCP](https://www.music-assistant.io/plugins/fastmcp-server/) defaults to `/mcp/v1`; the built-in MCP server uses `/mcp`. A missing or malformed URL leaves the feature disabled. |
 | `MUSIC_ASSISTANT_MCP_TOKEN` | unset | Bearer token for the selected endpoint. Use HTTPS if sending a token outside an isolated network. |
-| `MUSIC_ASSISTANT_DEFAULT_PLAYER` | unset | Exact Music Assistant player name or ID, used after an explicitly named, last selected, or uniquely playing speaker. If selection is still ambiguous, Sunny asks which speaker to use. |
-| `MUSIC_ASSISTANT_YANDEX_PROVIDER` | unset | Optional exact Yandex Music provider instance ID (for example `yandex_music--Ab12Cd34`). FastMCP uses it to look up and verify the virtual My Wave and My Favorites playlists even when they are not searchable in the library. |
+| `MUSIC_ASSISTANT_DEFAULT_PLAYER` | unset | Exact Music Assistant player name or ID. Selection order: explicitly named speaker, last explicit choice for control in this voice session, the Sunny device's existing player mapping, this default, then clarification. |
+| `MUSIC_ASSISTANT_YANDEX_PROVIDER` | unset | Optional exact Yandex Music account instance ID (for example `yandex_music--Ab12Cd34`). An explicitly supplied account takes priority. A library alias that does not prove the account is insufficient for a personal request. |
 | `DIRECT_MCP_FALLBACK_TO_HERMES` | `true` | Submit an eligible pre-write failure to the existing Hermes background task route once, if the request has enough speaker context. Complex, memory-based requests continue to use normal Hermes delegation. |
 | `DIRECT_MCP_TIMEOUT_MS` | `5000` | Direct-operation deadline in milliseconds, including time queued inside the adapter. Range `100`–`30000`; invalid values use the default. |
 
@@ -401,16 +402,19 @@ Hermes because it does not see the temporary-volume policy. Volume commands
 issued independently in Hermes still operate on Music Assistant's current level.
 The gateway attempts restoration before closing MCP on graceful shutdown.
 
-The adapter still serializes operations across players: a search or a command
-for another player can delay ducking. The two supported MCP dialects do not
+Direct music state changes and automatic volume transactions are ordered for
+the same player. Catalog searches and status reads can proceed independently,
+and unrelated players can perform changes in parallel. The two supported MCP dialects do not
 provide a common stable physical-volume identity; FastMCP `PlayerBrief`
 reports group relationships but no protocol-to-volume-owner mapping. Music
 Assistant itself manages [protocol linking and Universal Players](https://github.com/music-assistant/server/blob/2.10.14/music_assistant/controllers/players/README.md#protocol-linking).
 
-Automatic ducking skips groups and ambiguous volume readings. A group's reported
+Automatic ducking skips groups, known group members and ambiguous volume readings. A group's reported
 level alone cannot reveal changes to individual members or guarantee restoration
 of their original levels. Explicit `music_volume` level commands can still control
 a group recognized through FastMCP when it exposes `volume_group_volume_set`.
+Status distinguishes the user volume and temporary level when both are known,
+and reports when the temporary level is still present after an unconfirmed restore.
 
 **Listening modes and duration.** The ducking follow-up window controls the
 speaker level only. The separate [Xiaozhi listening
@@ -539,7 +543,8 @@ in the third.
 On `gemini-3.8-live` via the Gemini Developer API (`v1beta`, the SDK default),
 only the three music action declarations opt into `NON_BLOCKING` for this
 feature. Confirmed successes use `FunctionResponse.scheduling=SILENT`;
-other action results use `WHEN_IDLE`. Other model/API combinations, including
+acceptance without an observed effect, errors and handoffs use `WHEN_IDLE`.
+Other model/API combinations, including
 Gemini 3.1 Flash Live Preview and Gemini 3.8 Live Extended Thinking, rely on
 the system instruction and may occasionally speak despite it. The gateway
 does not filter audio or change the execution mode of other tools. See
@@ -548,30 +553,39 @@ Set the flag back to `false` to restore normal success confirmations.
 
 #### What the endpoint can do
 
-- Both supported contracts can search tracks, artists and albums; play named
-  playlists and radio stations exposed through their catalog; alter playback,
-  shuffle, repeat, seek, set or adjust volume, mute/unmute, and report
-  speakers and current playback. An unspecified request resumes an existing
-  paused queue, keeps an already playing queue, or tries My Wave and favorites
-  on an idle speaker. With no suitable source it reports the limitation.
-- FastMCP 2.10.14 exposes queue transfer when permitted. Its MCP surface
-  lists saved playlists and radio stations but does not offer a global search
-  for those media types or a generic favorite-track list. It can play a
-  visible favorites playlist. The built-in contract can instead queue up to
-  five favorite tracks when no matching playlist is found, and does not
-  expose queue transfer. Genre browsing or seed discovery is not available
-  through the supported tool contracts; a configured Hermes route may handle it.
-- Search uses the returned title, artist, source URI and any visible edition
-  markers. Unrequested karaoke, live recordings, remixes and covers are filtered
-  when identifiable. Track versions not exposed by the MCP server cannot
-  be identified reliably. A source must be identifiable from the results;
-  a library row may hide its underlying provider. The FastMCP compact player and
-  queue results can omit the album and do not always contain the artist.
-  The gateway omits missing metadata rather than guessing it.
-- The gateway does not repeat a sent playback command after timeout or loss
-  of connection. If the result is uncertain, ask for player status before
-  issuing a new command. A fallback receipt confirms that Hermes accepted
-  the request, not that playback has started.
+- Both interfaces support playback controls, volume, queue status, and
+  explicit replace, add, and play-next modes when the corresponding tools and
+  permissions are present. FastMCP uses `queue_add_to_queue`, whose replace
+  mode also needs queue deletion permission. It additionally supports queue
+  transfer. Name the group to operate on its queue; targeting an individual
+  member does not authorize changing the group. Music Assistant does not
+  offer an atomic topology check and write over MCP.
+- Search uses title, artist, album and visible edition markers. When results
+  still differ materially, Sunny asks for clarification before changing the
+  queue. FastMCP searches saved playlists and stations page by page within
+  the operation deadline; the built-in adapter can search by name when a
+  saved-playlist listing is capped. Metadata such as a track version or its
+  underlying provider is not always available from the endpoint.
+- An unspecified request keeps or resumes an existing queue, or tries the
+  selected account's My Wave or appropriate library favorites when idle.
+  FastMCP can resolve Yandex virtual playlist URIs directly. The built-in
+  endpoint needs account-specific catalog evidence or it reports that it
+  cannot verify the account. MA library favorites and Yandex favorites are
+  separate; the built-in endpoint can queue up to five MA favorite tracks.
+- The gateway confirms effects with bounded state checks where the endpoint
+  exposes the needed evidence. Neither compact queue contract reports
+  elapsed position: seek and a previous-track command that only restarts
+  the current item may be accepted but cannot be confirmed. MCP cannot
+  confirm physical sound from a speaker.
+- The gateway does not repeat a sent write or delegate it after timeout or
+  loss of its confirmation. Uncertainty survives Gemini reconnects within
+  the current voice session. Check the speaker; if the effect is still
+  unknown, explicitly confirm a retry or ask to move on. New free-form
+  Hermes voice work is held while a write is uncertain, since it could
+  repeat the same action. Already submitted background tasks continue.
+  An eligible pre-write fallback holds the target while Hermes handles it;
+  its receipt means the task was accepted. A locally busy command does
+  not bypass the speaker's queue through Hermes.
 
 #### Measure real latency and token use
 

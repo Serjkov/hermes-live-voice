@@ -254,10 +254,10 @@ describe("Gemini Live session resumption", () => {
       { id: "second", name: "music_control", args: { action: "pause" } },
     ] } });
     const [first, second] = callbacks.onEvent.mock.calls.map(([event]) => event.call);
-    expect(await session.sendToolResponse(first, { ok: true })).toBe(mixed ? undefined : "silent");
+    expect(await session.sendToolResponse(first, { ok: true, confirmed: true })).toBe(mixed ? undefined : "silent");
     initial.message({ sessionResumptionUpdate: { resumable: true, newHandle: "still-pending" } });
     expect(session.getResumePoint?.()).toBeUndefined();
-    expect(await session.sendToolResponse(second, { ok: true })).toBe("silent");
+    expect(await session.sendToolResponse(second, { ok: true, confirmed: true })).toBe("silent");
     initial.message({ sessionResumptionUpdate: { resumable: true, newHandle: "after-tool" } });
     if (mixed) expect(session.getResumePoint?.()).toBeUndefined();
     else expect(session.getResumePoint?.()).toMatchObject({ handle: "after-tool" });

@@ -159,10 +159,11 @@ describe("Gemini Live adapter helpers", () => {
       parametersJsonSchema: { properties: { report_result: { type: "boolean" } } },
     });
     for (const [index, [name, args, response, scheduling]] of ([
-      ["music_play", {}, { ok: true }, "SILENT"],
-      ["music_control", {}, { ok: true }, "SILENT"],
-      ["music_volume", { report_result: false }, { ok: true }, "SILENT"],
-      ["music_play", { report_result: true }, { ok: true }, "WHEN_IDLE"],
+      ["music_play", {}, { ok: true, confirmed: true }, "SILENT"],
+      ["music_control", {}, { ok: true, confirmed: true }, "SILENT"],
+      ["music_volume", { report_result: false }, { ok: true, confirmed: true }, "SILENT"],
+      ["music_play", { report_result: true }, { ok: true, confirmed: true }, "WHEN_IDLE"],
+      ["music_play", {}, { ok: true, accepted: true, confirmed: false }, "WHEN_IDLE"],
       ["music_play", {}, { ok: true, delegated: true }, "WHEN_IDLE"],
       ["music_control", {}, { ok: false, code: "choose_player" }, "WHEN_IDLE"],
       ["music_control", {}, { ok: false, code: "outcome_unknown" }, "WHEN_IDLE"],

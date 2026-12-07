@@ -488,7 +488,7 @@ describe("live gateway WebSocket", () => {
       const config = testConfig();
       config.realtime.provider = "gemini";
       config.audioDucking = duckingConfig(music.url);
-      config.directMusic = { ...config.audioDucking.music, fallbackToHermes: true, silentSuccess: true };
+      config.directMusic = { ...config.audioDucking.music, defaultPlayer: "speaker_b", fallbackToHermes: true, silentSuccess: true };
       const provider = new RecordingLiveAdapter();
       const hermes = new HermesHarness();
       const server = await startTestServer({ config, hermes, provider });
@@ -507,6 +507,7 @@ describe("live gateway WebSocket", () => {
       provider.emit({ type: "tool_call", call: { id: "volume_up", name: "music_volume", args: { action: "up", level: 20 } } });
       expect((await provider.latest.toolResponses.wait()).response).toMatchObject({ ok: true, volume: 60 });
       expect(speaker.volume_level).toBe(15);
+      expect(music.catalog.players[1]?.volume_level).toBe(75);
       await server.close();
       expect(speaker.volume_level).toBe(60);
       expect(music.methods.filter((method) => method === "initialize")).toHaveLength(1);
@@ -794,7 +795,7 @@ describe("live gateway WebSocket", () => {
       expect(names).not.toContain("unrelated_tool");
       expect(music.methods).toEqual([]);
       const toolCall: Partial<LiveServerMessage> = {
-        toolCall: { functionCalls: [{ id: "music_fixture", name: "music_play", args: { query: "Californication" } }] },
+        toolCall: { functionCalls: [{ id: "music_fixture", name: "music_play", args: { query: "Californication", artist: "Red Hot Chili Peppers" } }] },
       };
       params.callbacks.onmessage(toolCall as LiveServerMessage);
       await vi.waitFor(() => expect(sendToolResponse).toHaveBeenCalledTimes(1));
@@ -805,7 +806,8 @@ describe("live gateway WebSocket", () => {
       params.callbacks.onmessage(toolCall as LiveServerMessage);
       await vi.waitFor(() => expect(sendToolResponse).toHaveBeenCalledTimes(2));
       expect(sendToolResponse.mock.calls[1][0].functionResponses[0]).toEqual(receipt);
-      expect(music.calls.filter((call) => call.name === "playback_play_media")).toHaveLength(1);
+      expect(music.calls.filter((call) => call.name === "queue_add_to_queue")).toHaveLength(1);
+      expect(music.queues.get("speaker_a")?.items[0]?.uri).toBe("library://track/original");
       expect(hermes.startCalls).toHaveLength(0);
       // Gemini can answer the other half of a compound request after the receipt.
       params.callbacks.onmessage({
@@ -874,8 +876,78 @@ describe("live gateway WebSocket", () => {
       await vi.waitFor(() => expect(music.calls.some((item) => item.name === "library_search_tracks")).toBe(true));
       provider.emit({ type: "tool_call_cancelled", callIds: ["cancel_music"] });
       expect(await callVoiceTool(provider, "status_after_cancel", "music_status")).toMatchObject({ ok: true });
-      expect(music.calls.some((item) => item.name === "playback_play_media")).toBe(false);
+      expect(music.calls.some((item) => item.name === "queue_add_to_queue")).toBe(false);
       expect(hermes.startCalls).toHaveLength(0);
+      client.socket.terminate();
+      await server.close();
+    } finally {
+      await music.close();
+    }
+  });
+
+  it.each([false, true])("fences an uncertain write across a fresh Gemini socket and resumes after checking it (built-in: %s)", async (builtin) => {
+    const music = await startMusicMcpFixture({ builtin });
+    try {
+      const config = testConfig();
+      config.realtime.provider = "gemini";
+      config.gemini.apiKey = "fixture";
+      config.gemini.sessionResumption = true;
+      config.directMusic = { url: music.url, defaultPlayer: "speaker_a", fallbackToHermes: true, timeoutMs: 2000 };
+      const provider = new GeminiLiveAdapter(config.gemini);
+      const transports: LiveConnectParameters[] = [];
+      const sendToolResponse = vi.fn();
+      vi.spyOn(provider as any, "createClient").mockReturnValue({ live: { connect: async (params: LiveConnectParameters) => {
+        transports.push(params);
+        params.callbacks.onopen?.();
+        return { sendToolResponse, close: () => params.callbacks.onclose?.({} as CloseEvent) };
+      } } });
+      const hermes = new HermesHarness();
+      const server = await startTestServer({ config, hermes, provider });
+      const client = await readyClient(server.url, { protocolVersion: 6 });
+      const write = builtin ? "set_volume" : "volume_volume_set";
+      const mutation = { action: "up", player: "Кухня" };
+      const emitTool = (transport: number, id: string, name: string, args: Record<string, unknown>) => {
+        transports[transport]!.callbacks.onmessage({ toolCall: { functionCalls: [{ id, name, args }] } } as LiveServerMessage);
+      };
+      const responseFor = (id: string) => vi.waitFor(() => {
+        const reply = sendToolResponse.mock.calls.flatMap(([value]) => value.functionResponses).find((item) => item.id === id);
+        expect(reply).toBeDefined();
+        return reply.response;
+      });
+
+      music.switches.hangTool = write;
+      emitTool(0, "direct", "music_volume", mutation);
+      await vi.waitFor(() => expect(music.catalog.players[1]?.volume_level).toBe(85));
+      transports[0]!.callbacks.onclose?.({ code: 1006, reason: "" } as CloseEvent);
+      await vi.waitFor(() => expect(transports[1]?.config?.sessionResumption).toEqual({}));
+      const interrupted = await client.messages.wait("session.error");
+      expect(interrupted.message).toMatch(/A music command may have run; check the speaker/);
+      expect(sendToolResponse).not.toHaveBeenCalled();
+      music.switches.hangTool = "";
+
+      emitTool(1, "retry", "music_volume", mutation);
+      expect(await responseFor("retry")).toMatchObject({ ok: false, code: "previous_command_unconfirmed" });
+      emitTool(1, "unchecked-confirmation", "music_volume", { ...mutation, confirm_retry: true });
+      expect(await responseFor("unchecked-confirmation")).toMatchObject({ ok: false, code: "confirmation_required" });
+      emitTool(1, "delegate", "start_background_task", { message: "Raise kitchen volume by ten" });
+      expect(await responseFor("delegate")).toMatchObject({ ok: false, code: "previous_command_unconfirmed" });
+      expect(hermes.startCalls).toHaveLength(0);
+      expect(music.calls.filter(({ name }) => name === write)).toHaveLength(1);
+
+      emitTool(1, "status", "music_status", { player: "Кухня" });
+      expect(await responseFor("status")).toMatchObject({ ok: true, volume: 85, previous_command_confirmed: true });
+      emitTool(1, "new-request", "music_volume", mutation);
+      expect(await responseFor("new-request")).toMatchObject({ ok: true, confirmed: true, volume: 95 });
+      expect(music.catalog.players[1]?.volume_level).toBe(95);
+
+      music.switches.noOpTool = write;
+      emitTool(1, "noop", "music_volume", mutation);
+      expect(await responseFor("noop")).toMatchObject({ ok: false, accepted: true, code: "outcome_unknown" });
+      music.switches.noOpTool = "";
+      transports[1]!.callbacks.onmessage({ voiceActivity: { type: "ACTIVITY_START" } } as unknown as LiveServerMessage);
+      emitTool(1, "confirmed-retry", "music_volume", { ...mutation, confirm_retry: true });
+      expect(await responseFor("confirmed-retry")).toMatchObject({ ok: true, confirmed: true, volume: 100 });
+      expect(music.catalog.players[1]?.volume_level).toBe(100);
       client.socket.terminate();
       await server.close();
     } finally {
