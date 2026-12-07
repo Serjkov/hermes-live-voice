@@ -2,7 +2,7 @@
 
 Hermes Live protocol v6 separates the real-time conversation from Hermes work. A voice turn can delegate a task, receive a stable receipt immediately, and continue while the gateway supervises the Hermes run independently.
 
-The task receipt, state, inbox, notifications, and retained result are durable. The underlying Hermes run is not restart-durable. If Hermes Agent restarts during a run, the gateway reports an `unknown` outcome instead of guessing.
+The task receipt, state, inbox, notifications, and retained result are durable. A Hermes Agent restart does not guarantee continuation of a run. The gateway reconciles the upstream status instead of repeating work or guessing the outcome.
 
 ```txt
 voice or text turn
@@ -24,6 +24,8 @@ The realtime provider has five narrow task tools:
 - `get_background_task`: fetch one exact state or retained result;
 - `follow_up_background_task`: start a new worker from one terminal task's retained result;
 - `stop_background_task`: request cooperative cancellation of one exact task.
+
+Gemini uses the existing `get_background_task` tool to echo the exact voice notice ID before speaking, read an offered result, decline it, or defer it.
 
 Clients do not send a `task.start` protocol message. They send speech or `text.input`; the realtime model decides when to delegate through `start_background_task`. Direct client controls are `task.list`, `task.get`, `task.follow_up`, `task.stop`, and `task.notification.ack`.
 
@@ -76,7 +78,7 @@ The default state file is:
 ~/.hermes/hermes-live/tasks-v1.json
 ```
 
-The store writes a complete bounded document through a private temporary file, `fsync`, atomic rename, and directory `fsync`. Its directory is forced to mode `0700` and the file to `0600` on supported Unix systems. A lifetime lock allows one writer. Invalid JSON, schema corruption, symlinks, wrong directory ownership, oversized state, or an unconfirmed post-rename commit stop the gateway instead of silently resetting history.
+The store writes a complete bounded document through a private temporary file, `fsync`, atomic rename, and directory `fsync`. Its directory is forced to mode `0700` and the file to `0600` on supported Unix systems. On Linux, util-linux `flock` locks a permanent `.lock` file on a local filesystem, shared by the gateway and offline commands. The kernel releases ownership when the writer exits, including after a crash. Other supported systems keep the lock-directory protocol. Invalid JSON, schema corruption, symlinks, wrong directory ownership, oversized state, or an unconfirmed post-rename commit stop the gateway instead of silently resetting history. See the [Sunny gateway upgrade procedure](sunny-gateway-task-state-upgrade.md).
 
 Current releases read state created by the v0.5 beta. A beta file that already filled the old byte ceiling can use bounded migration headroom while its accepted work drains; with the default limit, the absolute read/write ceiling is 96 MiB plus 64 KiB. New tasks still have to fit the normal 64 MiB budget, and migration never deletes queued or active work. The store returns to the normal ceiling as soon as the document and its reserves fit.
 
@@ -88,8 +90,8 @@ Recovery depends on what restarted:
 | --- | --- |
 | Client, tab, terminal, or realtime-provider disconnect | Tasks continue. Reconnect with the same owner scope to receive a snapshot and unread notifications. |
 | Gateway restart while the same Hermes Agent process remains alive | Tasks with a persisted upstream run id are reconciled through Hermes status and event APIs. Queued tasks wait until their owner reconnects and re-registers its server-side session key. |
-| Hermes Agent restart | In-progress upstream run state is not durable in current Hermes releases. A later confirmed `404` becomes public `unknown` and releases scheduler capacity. |
-| Gateway restart during an unconfirmed run-creation request | The task becomes `dispatch_unknown`. It is not retried automatically because Hermes does not provide an idempotency key for `POST /v1/runs`. |
+| Hermes Agent restart | A confirmed missing run (`404`) or `interrupted` becomes public `unknown` and releases local scheduler capacity. Session Authority `unknown` still fences admission. |
+| Gateway restart during an unconfirmed run-creation request | The task becomes `dispatch_unknown` and is not automatically replayed across a gateway restart. While the gateway is live, a single exact replay is permitted only with advertised durable idempotency and within its retention window. |
 
 Gateway persistence does not undo side effects already performed by Hermes. A task that becomes `unknown` may have completed some or all of its work.
 
@@ -106,7 +108,7 @@ Recovery is explicit and offline:
 
 Never change an unknown task back to queued or retry it without checking external effects.
 
-An unclean process exit can leave the store lock behind. Confirm that no gateway process is using the state file, then run `hermes-live tasks unlock --confirm-no-gateway`. The store never steals a lock on a timer because two writers are worse than a manual recovery step.
+An unclean exit can leave a **legacy lock directory** behind. Confirm that no gateway process is using the state file before running `hermes-live tasks unlock --confirm-no-gateway`. A Linux `.lock` regular file is permanent and must not be deleted or replaced.
 
 ## Completion Notifications
 
@@ -116,13 +118,13 @@ Spoken delivery happens only while the user and provider response are idle:
 
 - OpenAI Realtime uses a response-scoped, audio-only request with `conversation: "none"`, no tools, and no conversation input. This is a true out-of-band announcement.
 - Hugging Face local voice uses the same isolated response scope through its realtime-compatible server.
-- Gemini Live has no equivalent response-scoped channel. The gateway sends an authenticated marker through realtime text input, so speech is best-effort and not a durable or deterministically ordered provider turn.
+- Gemini Live has no equivalent response-scoped channel. The gateway requires the exact notice ID back through the tool before counting its audio. For Xiaozhi relay sessions, delivery requires a matching playback drain; an elapsed estimate is not a confirmation. This remains best-effort. Requesting the result and completing its speech are distinct; declining or deferring keeps the report in the inbox without automatically offering it again.
 
 The durable source of truth is the task inbox, not whether a provider spoke. Announcements are intentionally generic; the provider fetches an exact retained result only when the user asks.
 
 ## Approval Boundary
 
-Protocol v6 has no interactive approval messages, buttons, or terminal commands. If Hermes enters `waiting_for_approval`, the supervisor attempts `deny` with `resolve_all`, then stops that exact upstream run. Clients see a non-actionable stopping/progress state.
+Protocol v6 has no interactive approval messages, buttons, or terminal commands. If Hermes enters `waiting_for_approval`, the supervisor attempts `deny` for the precise Session Authority request and generation, or uses legacy `resolve_all`, then requests stop for the exact run. The stop receipt does not prove that the run ended; the supervisor checks its subsequent status.
 
 This is fail-closed. Do not advertise that approvals can be completed in another Hermes Live surface. A future approval workflow requires a proven upstream identity contract that targets exactly one request.
 

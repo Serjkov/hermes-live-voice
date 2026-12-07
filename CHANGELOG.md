@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Recover Linux task-state ownership after process death without operator unlock, while excluding other gateways and offline writers. Bound shutdown waits and keep legacy lock migration explicit.
+- Reconcile Hermes idempotent admission and uncertain run status, fence unsafe repeats after voice recovery, and retain Direct MCP handoff guards across gateway restarts.
+- Bind task notification acknowledgement and speech to the exact notice. Keep interrupted results available, distinguish declining from deferring, and require matching relay playback confirmation for Sunny.
 - Verify Direct Music effects before silent success. Clarify ambiguous recordings, keep Yandex personal playback scoped to the selected account, and support replace, add, play next, and queue status across the two Music Assistant MCP adapters.
 - Route voice music to the explicitly selected or device-mapped speaker, recheck group membership, and keep uncertain writes guarded across Gemini reconnects and Hermes handoffs. Distinguish user, temporary, and unconfirmed restore volume in status.
 - Journal Sunny's temporary volume targets before sending them to Music Assistant. Reconcile delayed feedback, outages and gateway restarts without compounding ducking or guessing a relative volume. Recheck speakers that start playing during a turn and bound missing relay drains independently of the listening window.

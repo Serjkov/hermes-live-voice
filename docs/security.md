@@ -59,7 +59,7 @@ The store:
 - refuses to reset invalid JSON or schema-corrupt state;
 - freezes further mutation if durability after rename cannot be confirmed.
 
-Back up the state file as sensitive data. Stop the gateway before copying or moving it. Do not edit task status, owner, run id, or revision fields by hand. If an unclean exit leaves a lock, confirm that no gateway is running before using `hermes-live tasks unlock --confirm-no-gateway`; locks are never reclaimed by age. In Docker, persist `/var/lib/hermes-live` on a private volume, or gateway restart recovery and the task inbox are lost.
+Back up the state file as sensitive data. Stop the gateway before copying or moving it. Do not edit task status, owner, run id, or revision fields by hand. On Linux, keep the permanent `.lock` file on a private local filesystem; the kernel releases lock ownership when the process exits. Only use `hermes-live tasks unlock --confirm-no-gateway` for a legacy directory after confirming there are no writers. In Docker, persist `/var/lib/hermes-live` on a private volume, or gateway restart recovery and the task inbox are lost.
 
 ## Provider Data Boundary
 
@@ -98,7 +98,7 @@ An ambiguous stop also becomes `unknown`. The gateway never treats “stop reque
 
 Protocol v6 has no interactive approval request, response, button, or terminal command. The realtime provider has no approval tool.
 
-When Hermes reports `waiting_for_approval`, the supervisor attempts `deny` with `resolve_all: true` and requests stop for that exact upstream run. The public projection is non-actionable. Hermes exposes a run-scoped response endpoint, but not enough per-request identity for safe concurrent approval from Hermes Live, so there is no human approval path.
+When Hermes reports `waiting_for_approval`, the supervisor only sends denials: targeted for the exact request and generation in Session Authority, or `resolve_all: true` on the legacy route. It requests stop for the exact upstream run and checks the outcome separately. The public projection remains non-actionable.
 
 Do not work around this boundary by constructing a local approval card from raw Hermes events or calling the Hermes approval endpoint from browser code.
 
