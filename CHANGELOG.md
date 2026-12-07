@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Keep music status fallback in the current conversation when a safe interactive Hermes route is enabled; never enqueue a background status check automatically.
 - Keep Gemini's injected task notices read-only until new user input, including when notice playback ends or is interrupted.
 - Treat fresh tool calls on resumed Gemini connections normally, while keeping inherited calls fenced against replay.
 - Block new Hermes delegation while a prior interactive stop is unconfirmed in either the current or a replacement voice connection.

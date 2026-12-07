@@ -1370,6 +1370,76 @@ describe("live gateway WebSocket", () => {
     }
   });
 
+  it.each(["interactive", "no_agent", "source_failed", "fallback_disabled"] as const)(
+    "keeps a failed music queue read out of the background (%s)",
+    async (mode) => {
+      const config = testConfig();
+      config.realtime.provider = "gemini";
+      if (mode !== "no_agent") config.sunny = { promptMode: "original", agentTurn: "hidden", agentTurnDelivery: "streaming" };
+      const music = await startMusicMcpFixture();
+      try {
+        config.directMusic = { url: music.url, defaultPlayer: "speaker_a", fallbackToHermes: mode !== "fallback_disabled", timeoutMs: 1_000 };
+        music.toolSchemas.delete("queue_get_active_queue");
+        const hermes = new PilotHermesHarness();
+        const content = "Очередь на кухне пуста.";
+        hermes.agentBehavior = async () => {
+          if (mode === "source_failed") throw new HermesChatError("failed");
+          return { sessionId: "session_1", content };
+        };
+        const provider = new RecordingLiveAdapter();
+        const server = await startTestServer({ config, hermes, provider });
+        await readyClient(server.url, { protocolVersion: 6 });
+        const result = await callVoiceTool(provider, "queue_status", "music_status", { player: "Кухня", queue: true });
+
+        if (mode === "interactive") expect(result).toEqual({ ok: true, delegated: true, message: content });
+        else expect(result).toMatchObject({ ok: false, code: "unsupported" });
+        const canAskHermes = mode === "interactive" || mode === "source_failed";
+        expect(hermes.agentCalls).toHaveLength(canAskHermes ? 1 : 0);
+        if (canAskHermes) {
+          const request = hermes.agentCalls[0]!.message;
+          expect(request).toContain("Use only read-only Music Assistant operations.");
+          expect(JSON.parse(request.slice(request.indexOf("{")))).toEqual({
+            tool: "music_status", player: "speaker_b", player_is_id: true, queue: true,
+          });
+        }
+        expect(provider.latest.toolResponses.items).toHaveLength(1);
+        expect(hermes.startCalls).toHaveLength(0);
+      } finally {
+        await music.close();
+      }
+    },
+  );
+
+  it("cancels a music read delegated to Hermes on barge-in without talking over the next turn", async () => {
+    const config = testConfig();
+    config.realtime.provider = "gemini";
+    config.sunny = { promptMode: "original", agentTurn: "hidden" };
+    const music = await startMusicMcpFixture();
+    const result = deferred<HermesSessionChatResult>();
+    try {
+      config.directMusic = { url: music.url, defaultPlayer: "speaker_a", fallbackToHermes: true, timeoutMs: 1_000 };
+      music.toolSchemas.delete("queue_get_active_queue");
+      const hermes = new PilotHermesHarness();
+      hermes.agentBehavior = () => result.promise;
+      const provider = new RecordingLiveAdapter();
+      const server = await startTestServer({ config, hermes, provider });
+      await readyClient(server.url, { protocolVersion: 6 });
+      provider.emit({ type: "tool_call", call: { id: "interrupted_status", name: "music_status", args: { queue: true } } });
+      await waitUntil(() => hermes.agentCalls.length === 1);
+      emitGeminiUserTurn(provider);
+      expect(hermes.agentCalls[0]?.options.signal.aborted).toBe(true);
+      expect(provider.latest.streamingRestarts).toEqual([true]);
+      hermes.agentCalls[0]?.options.onRunTerminal?.("cancelled");
+      result.resolve({ sessionId: "session_1", content: "Old response" });
+      expect(await callVoiceTool(provider, "new_status", "list_background_tasks")).toMatchObject({ ok: true });
+      expect(hermes.startCalls).toHaveLength(0);
+      expect(provider.latest.toolResponses.items.map(({ call }) => call.id)).toEqual(["new_status"]);
+    } finally {
+      result.resolve({ sessionId: "session_1", content: "Fixture cleanup" });
+      await music.close();
+    }
+  });
+
   it.each([true, false])("uses Hermes only for a safe pre-write failure with fallback %s", async (fallbackToHermes) => {
     const music = await startMusicMcpFixture();
     try {
@@ -3522,7 +3592,7 @@ describe("realtime provider lifecycle boundaries", () => {
     function createSocket(params: LiveConnectParameters) {
       let setupComplete!: (session: object) => void;
       const ready = new Promise<object>((resolve) => { setupComplete = resolve; });
-      const message = (event: Partial<LiveServerMessage>) => params.callbacks.onmessage(event as LiveServerMessage);
+      const message = (event: unknown) => params.callbacks.onmessage(event as LiveServerMessage);
       const close = (code: number) => params.callbacks.onclose?.({ code, reason: "" } as CloseEvent);
       const session = { sendRealtimeInput: vi.fn(), sendToolResponse: vi.fn(), close: () => close(1000) };
       return { params, ready, message, close, session, setup: () => setupComplete(session) };

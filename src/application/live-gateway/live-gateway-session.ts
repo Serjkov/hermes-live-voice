@@ -34,7 +34,7 @@ import { CLIENT_PLAYBACK_MARGIN_MS } from "./relay-playback.js";
 import { watchMusicHandoff } from "./music-handoff.js";
 import { VOICE_LIVE_STREAMING_TURN_NOTE, VOICE_LIVE_TURN_NOTE } from "./hermes-voice-instructions.js";
 import type { ClientConnectionPort, ClientInboundFrame } from "./ports/client-connection.port.js";
-import { DIRECT_MUSIC_TOOLS, isDirectMusicTool, type DirectMusicSession, type DirectMusicTool } from "./ports/direct-music.port.js";
+import { DIRECT_MUSIC_TOOLS, isDirectMusicTool, type DirectMusicResult, type DirectMusicSession, type DirectMusicTool } from "./ports/direct-music.port.js";
 import { HermesChatError, type HermesRunsPort, type HermesSessionSummary } from "./ports/hermes-runs.port.js";
 import type { TaskSupervisorPort } from "./ports/task-supervisor.port.js";
 import {
@@ -1182,7 +1182,8 @@ export class LiveGatewaySession {
   private async delegateConversation(turn: AgentTurn, message: string): Promise<Record<string, unknown>> {
     const signal = turn.abort.signal;
     const speech = turn.speech;
-    const context = this.voiceHistory?.prepareDelegation?.(message);
+    const context = turn.call.name === "continue_hermes_conversation"
+      ? this.voiceHistory?.prepareDelegation?.(message) : undefined;
     this.voiceHistory?.markDelegatedReply?.();
     return this.serializeConversationOperation(async () => {
       signal.throwIfAborted();
@@ -1284,6 +1285,36 @@ export class LiveGatewaySession {
     } : null;
   }
 
+  private beginAgentTurn(call: LiveToolCall, record: ProviderToolCallRecord, message: string, streaming: boolean): AgentTurn {
+    const turn: AgentTurn = {
+      call, record, abort: new AbortController(),
+      status: {
+        id: `agent_${randomUUID().replaceAll("-", "")}`,
+        message, createdAt: new Date().toISOString(), execution: "queued", voice: "pending",
+        speakerContext: record.speakerContext,
+      },
+      ...(streaming ? { speech: new AgentTurnSpeech() } : {}),
+    };
+    if (this.agentRequests.size === MAX_RECENT_AGENT_REQUESTS) {
+      this.agentRequests.delete(this.agentRequests.keys().next().value!);
+    }
+    this.agentRequests.set(turn.status.id, turn.status);
+    this.traceLifecycle("agent.execution", { agentRequestId: turn.status.id, state: "queued" });
+    this.activeAgentTurn = turn;
+    if (turn.speech) this.startAgentSpeech(turn, turn.speech);
+    return turn;
+  }
+
+  private noteFinalAgentResponse(turn: AgentTurn, response: Record<string, unknown>): void {
+    if (response.ok === true) {
+      this.voiceHistory?.markDelegatedReply?.();
+      this.finalAgentVoice = { request: turn.status, hasAudio: false };
+    } else {
+      this.setAgentVoice(turn.status, "failed");
+    }
+    this.providerTurnResponseExpected = true;
+  }
+
   private cancelAgentTurn(replayRecentAudio = false, restartProvider = true): boolean {
     if (this.finalAgentVoice) {
       this.setAgentVoice(this.finalAgentVoice.request, "interrupted");
@@ -1368,8 +1399,10 @@ export class LiveGatewaySession {
 
   private interruptGeminiVoice(replayRecentAudio: boolean, hasAmbiguousTerminal = false): void {
     const wasGenerating = this.providerResponseActive;
+    // music_status is blocking and cannot close with a silent function response.
     const hasPendingFinal = !!this.finalAgentVoice ||
-      (!!this.activeAgentTurn && !this.activeAgentTurn.speech && this.activeAgentTurn.record.responseDelivery !== "not_started");
+      (!!this.activeAgentTurn && !this.activeAgentTurn.speech
+        && (this.activeAgentTurn.record.responseDelivery !== "not_started" || !!this.activeAgentTurn.record.musicAbort));
     const epoch = this.streamingSessionEpoch;
     const cancelledAgent = this.cancelAgentTurn(replayRecentAudio);
     if (epoch !== this.streamingSessionEpoch) return;
@@ -1695,31 +1728,20 @@ export class LiveGatewaySession {
     const fallbackStartedAt = performance.now();
     if (result.fallbackRequest && this.deps.config.directMusic?.fallbackToHermes
       && !signal.aborted && callEpoch === this.streamingSessionEpoch) {
-      try {
-        if (this.hasUnsettledConversationStop() || this.isAwaitingRecoveryInput ||
-            (this.ownerId && this.deps.unconfirmedTaskReceipts?.has(this.ownerId))) {
-          result.releaseFallback?.();
-          return { ok: false, code: "fallback_deferred", error: "Check the previous Hermes request before a new handoff." };
+      if (this.hasUnsettledConversationStop() || this.isAwaitingRecoveryInput ||
+          (this.ownerId && this.deps.unconfirmedTaskReceipts?.has(this.ownerId))) {
+        result.releaseFallback?.();
+        return { ok: false, code: "fallback_deferred", error: "Check the previous Hermes request before a new handoff." };
+      }
+      if (tool === "music_status") {
+        const reply = await this.readMusicThroughHermes(call, record, result.fallbackRequest);
+        if (reply) {
+          response = reply;
+          fallback = reply.ok === true ? "interactive" : "failed";
         }
-        record.musicFallbackTargets = result.fallbackTargets;
-        const receipt = await this.executeToolCall({
-          id: `music-handoff:${call.id}`,
-          name: "start_background_task",
-          args: { message: result.fallbackRequest, title: "Music Assistant", voice_delivery: "confirmation" },
-        }, undefined, record);
-        if (receipt.ok !== true) throw new Error("The gateway did not accept the handoff.");
-        if (result.releaseFallback && typeof receipt.task_id === "string" && this.ownerId) {
-          watchMusicHandoff(this.deps.taskSupervisor, this.ownerId, receipt.task_id, result.releaseFallback,
-            () => this.deps.logger.warn("Music handoff status could not be read"));
-        } else {
-          result.releaseFallback?.("unconfirmed");
-        }
-        fallback = "accepted";
-        response = { ok: true, confirmed: false, delegated: true, message: "Music request handed off; playback is not confirmed yet." };
-      } catch {
-        result.releaseFallback?.("unconfirmed");
-        fallback = "failed";
-        response = { ok: false, code: "fallback_unconfirmed", error: "I could not confirm the handoff. Do not retry automatically." };
+      } else {
+        response = await this.handoffMusicWrite(call, record, result.fallbackRequest, result);
+        fallback = response.ok === true ? "accepted" : "failed";
       }
     } else result.releaseFallback?.();
     if (response.code === "outcome_unknown" || response.code === "previous_command_unconfirmed"
@@ -1732,6 +1754,56 @@ export class LiveGatewaySession {
       totalMs: performance.now() - receivedAt, fallback, code: result.response.code,
     });
     return response;
+  }
+
+  private async readMusicThroughHermes(
+    call: LiveToolCall, record: ProviderToolCallRecord, message: string,
+  ): Promise<Record<string, unknown> | undefined> {
+    if (!this.isAgentTurnEnabled || this.isAgentTurnBlocked || this.activeAgentTurn
+        || this.isObsoleteToolCall(record) || this.isHermesMusicBlocked("continue_hermes_conversation")
+        || message.length > this.deps.config.server.maxTextChars) return;
+    // Keep this read in the current request without streaming partial answers
+    // through the blocking music_status declaration.
+    const turn = this.beginAgentTurn(call, record, message, false);
+    try {
+      const reply = await this.delegateConversation(turn, message);
+      if (record.cancelled || this.isObsoleteToolCall(record)) {
+        record.cancelled = true;
+        this.setAgentVoice(turn.status, "interrupted");
+        return;
+      }
+      this.noteFinalAgentResponse(turn, reply);
+      return reply.ok === true ? { ...reply, delegated: true } : reply;
+    } catch {
+      if (!record.cancelled) this.setAgentVoice(turn.status, "failed");
+      return undefined; // Keep the original Direct MCP error if the alternative source fails.
+    } finally {
+      if (this.activeAgentTurn === turn) this.activeAgentTurn = undefined;
+    }
+  }
+
+  private async handoffMusicWrite(
+    call: LiveToolCall, record: ProviderToolCallRecord, message: string, result: DirectMusicResult,
+  ): Promise<Record<string, unknown>> {
+    try {
+      record.musicFallbackTargets = result.fallbackTargets;
+      const receipt = await this.executeToolCall({
+        id: `music-handoff:${call.id}`,
+        name: "start_background_task",
+        args: { message, title: "Music Assistant", voice_delivery: "confirmation" },
+      }, undefined, record);
+      if (receipt.ok !== true) throw new Error("The gateway did not accept the handoff.");
+      if (result.releaseFallback && typeof receipt.task_id === "string" && this.ownerId) {
+        watchMusicHandoff(this.deps.taskSupervisor, this.ownerId, receipt.task_id, result.releaseFallback,
+          () => this.deps.logger.warn("Music handoff status could not be read"));
+      } else {
+        result.releaseFallback?.("unconfirmed");
+      }
+      return { ok: true, confirmed: false, delegated: true, message: "Music request handed off; playback is not confirmed yet." };
+    } catch {
+      result.releaseFallback?.("unconfirmed");
+      return { ok: false, code: "fallback_unconfirmed", error: "I could not confirm the handoff. Do not retry automatically." };
+    }
   }
 
   private isHermesMusicBlocked(name: string): boolean {
@@ -1774,6 +1846,7 @@ export class LiveGatewaySession {
   }
 
   private cancelPendingMusicTools(): void {
+    if (this.activeAgentTurn?.record.musicAbort) this.cancelAgentTurn(false, false);
     for (const record of this.providerToolCalls.values()) {
       if (!record.musicAbort || (record.state !== "pending" && record.responseDelivery !== "sending")) continue;
       record.cancelled = true;
@@ -2238,24 +2311,13 @@ export class LiveGatewaySession {
     if (!isBlockedNoticeTool) this.audioDucking?.observeToolCall();
     this.providerToolCalls.set(id, record);
     this.pendingProviderToolCalls += 1;
-    const agentTurn: AgentTurn | undefined = !isBlockedNoticeTool && this.isAgentTurnEnabled && call.name === "continue_hermes_conversation"
-      && !this.isHermesMusicBlocked(call.name)
-      ? {
-          call, record, abort: new AbortController(),
-          status: {
-            id: `agent_${randomUUID().replaceAll("-", "")}`,
-            message: typeof call.args.message === "string" && call.args.message.length <= this.deps.config.server.maxTextChars
-              ? call.args.message : "",
-            createdAt: new Date().toISOString(), execution: "queued", voice: "pending",
-            speakerContext: record.speakerContext,
-          },
-          ...(this.isAgentStreaming() ? { speech: new AgentTurnSpeech() } : {}),
-        }
-      : undefined;
-    if (agentTurn) {
+    let agentTurn: AgentTurn | undefined;
+    if (!isBlockedNoticeTool && this.isAgentTurnEnabled && call.name === "continue_hermes_conversation"
+        && !this.isHermesMusicBlocked(call.name)) {
       const epoch = this.streamingSessionEpoch;
-      this.cancelAgentTurn(this.isAgentStreaming());
-      if (agentTurn.speech && epoch !== this.streamingSessionEpoch) {
+      const streaming = this.isAgentStreaming();
+      this.cancelAgentTurn(streaming);
+      if (streaming && epoch !== this.streamingSessionEpoch) {
         // This call belongs to the retired socket; replayed input can issue it
         // again on the replacement connection with a fresh correlation scope.
         record.state = "done";
@@ -2263,13 +2325,9 @@ export class LiveGatewaySession {
         this.pendingProviderToolCalls -= 1;
         return;
       }
-      if (this.agentRequests.size === MAX_RECENT_AGENT_REQUESTS) {
-        this.agentRequests.delete(this.agentRequests.keys().next().value!);
-      }
-      this.agentRequests.set(agentTurn.status.id, agentTurn.status);
-      this.traceLifecycle("agent.execution", { agentRequestId: agentTurn.status.id, state: "queued" });
-      this.activeAgentTurn = agentTurn;
-      if (agentTurn.speech) this.startAgentSpeech(agentTurn, agentTurn.speech);
+      const message = typeof call.args.message === "string" && call.args.message.length <= this.deps.config.server.maxTextChars
+        ? call.args.message : "";
+      agentTurn = this.beginAgentTurn(call, record, message, streaming);
     }
     const { tool, toolSequence } = record;
     if (tool && isDirectMusicTool(tool)) {
@@ -2335,15 +2393,7 @@ export class LiveGatewaySession {
             record.responseBytes = bytes;
             this.cachedProviderToolResponseBytes += bytes;
           }
-          if (agentTurn) {
-            if (response.ok === true) {
-              this.voiceHistory?.markDelegatedReply?.();
-              this.finalAgentVoice = { request: agentTurn.status, hasAudio: false };
-            } else {
-              this.setAgentVoice(agentTurn.status, "failed");
-            }
-            this.providerTurnResponseExpected = true;
-          }
+          if (agentTurn) this.noteFinalAgentResponse(agentTurn, response);
           await this.deliverProviderToolResponse(call, response, record);
         } else {
           this.traceToolDelivery(record, "skipped", "cancelled");

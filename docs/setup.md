@@ -597,14 +597,20 @@ Set the flag back to `false` to restore normal success confirmations.
   the current item may be accepted but cannot be confirmed. MCP cannot
   confirm physical sound from a speaker.
 - The gateway does not repeat a sent write or delegate it after timeout or
-  loss of its confirmation. Uncertainty survives Gemini reconnects within
-  the current voice session. Check the speaker; if the effect is still
+  loss of its confirmation. Uncertainty survives Gemini reconnects and
+  separate voice connections while the gateway process lives. Check the speaker; if the effect is still
   unknown, explicitly confirm a retry or ask to move on. New free-form
   Hermes voice work is held while a write is uncertain, since it could
   repeat the same action. Already submitted background tasks continue.
   An eligible pre-write fallback holds the target while Hermes handles it;
   its receipt means the task was accepted. A locally busy command does
   not bypass the speaker's queue through Hermes.
+- A failed status or queue read never creates a background task automatically.
+  When fallback and the cancellable Hermes Agent turn are available, Sunny
+  can ask Hermes to read the exact player or queue in the current turn.
+  The gateway does not detect Hermes' Music Assistant tool availability or
+  permissions; the fallback request requires a read-only source and calls for
+  an unavailable result if Hermes cannot verify the status.
 
 #### Measure real latency and token use
 
@@ -695,6 +701,9 @@ Accepting, dismissing, or fetching that exact result removes the repeat.
 A voice disconnect drops the pending repeat; the
 retained result remains in the inbox. A Gemini turn boundary does not confirm
 that Xiaozhi played the audio.
+An injected Gemini notification can acknowledge itself and read its exact
+automatic result. Other tools require a new provider-confirmed speech boundary
+or a new submitted text message, even if the notification has finished speaking.
 
 #### Pilot interactive Hermes turns
 
