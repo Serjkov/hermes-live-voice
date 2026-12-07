@@ -1,0 +1,269 @@
+diff --git a/app.js b/app.js
+index 6443737..9c7ca07 100644
+--- a/app.js
++++ b/app.js
+@@ -685,7 +685,7 @@ wssXiaozhi.on('connection', (ws, req) => {
+   }
+ 
+   const decoder = new prism.opus.Decoder({ frameSize: 960, channels: 1, rate: 16000 });
+-  const encoder = new prism.opus.Encoder({ frameSize: 1440, channels: 1, rate: 24000 });
++  let encoder = createOutputEncoder();
+ 
+   decoder.on('data', (pcmChunk) => {
+     if (provider) {
+@@ -697,12 +697,33 @@ wssXiaozhi.on('connection', (ws, req) => {
+ 
+   decoder.on('error', (err) => logger.error(`[${sessionId}] Decoder error:`, err));
+ 
+-  encoder.on('data', (opusChunk) => {
+-    audioOutputQueue.push(opusChunk);
+-    scheduleAudioSend();
+-  });
++  function createOutputEncoder() {
++    const output = new prism.opus.Encoder({ frameSize: 1440, channels: 1, rate: 24000 });
++    output.on('data', (opusChunk) => {
++      if (output !== encoder) return;
++      audioOutputQueue.push(opusChunk);
++      scheduleAudioSend();
++    });
++    output.on('error', (err) => {
++      if (output === encoder) logger.error(`[${sessionId}] Encoder error:`, err);
++    });
++    return output;
++  }
+ 
+-  encoder.on('error', (err) => logger.error(`[${sessionId}] Encoder error:`, err));
++  function discardOutput(isHermes) {
++    duckingDrain = null;
++    audioOutputQueue = [];
++    ttsTextQueue = [];
++    modelDone = false;
++    if (!isHermes) return;
++    outputTranscriptionBuffer = '';
++    lastTtsTime = currentTtsDelay = 0;
++    clearInterval(audioSendInterval);
++    audioSendInterval = null;
++    const discardedEncoder = encoder;
++    encoder = createOutputEncoder();
++    discardedEncoder.destroy();
++  }
+ 
+   function scheduleAudioSend() {
+     if (!audioSendInterval) {
+@@ -933,8 +954,7 @@ wssXiaozhi.on('connection', (ws, req) => {
+       });
+ 
+       newProvider.on('interrupted', () => {
+-          duckingDrain = null;
+-          if (activeBackend === 'hermes_live') outputTranscriptionBuffer = '';
++          discardOutput(activeBackend === 'hermes_live');
+           if (ws.readyState === WebSocket.OPEN) {
+               ws.send(JSON.stringify({ type: 'abort', session_id: sessionId, reason: 'interrupted' }));
+               if (isSpeaking) {
+@@ -942,9 +962,6 @@ wssXiaozhi.on('connection', (ws, req) => {
+               }
+           }
+           isSpeaking = false;
+-          modelDone = false;
+-          audioOutputQueue = [];
+-          ttsTextQueue = [];
+       });
+ 
+       newProvider.on('tool_call', (callId, name, args) => {
+@@ -1182,8 +1199,7 @@ wssXiaozhi.on('connection', (ws, req) => {
+           if (data.reason === 'wake_word_detected' && isHermesVoiceConnection()) {
+             activateDucking('wake_word_detected');
+           }
+-          duckingDrain = null;
+-          if (provider instanceof HermesLiveProvider) outputTranscriptionBuffer = '';
++          discardOutput(isHermesVoiceConnection());
+           logger.info(`[${sessionId}] Received abort from device. Clearing queues.`);
+           if (provider && typeof provider.interrupt === 'function') {
+             provider.interrupt();
+@@ -1194,9 +1210,6 @@ wssXiaozhi.on('connection', (ws, req) => {
+               ws.send(JSON.stringify({ type: 'tts', state: 'stop', session_id: sessionId }));
+             }
+           }
+-          modelDone = false;
+-          audioOutputQueue = [];
+-          ttsTextQueue = [];
+         }
+       } catch (e) {}
+     }
+diff --git a/providers/hermes-live.js b/providers/hermes-live.js
+index cbdb0b8..f19471e 100644
+--- a/providers/hermes-live.js
++++ b/providers/hermes-live.js
+@@ -5,6 +5,7 @@ const INPUT = 'audio/pcm;rate=16000';
+ const OUTPUT = 'audio/pcm;rate=24000';
+ const FRAME = 2880; // 60ms, mono PCM16 at 24kHz
+ const VOICE_LIFECYCLE_HEADER = 'x-hermes-live-voice-lifecycle';
++const RESPONSE_FENCING_HEADER = 'x-hermes-live-response-fencing';
+ const VOICE_LIFECYCLE_VERSION = '1';
+ 
+ class HermesLiveProvider extends LLMProvider {
+@@ -21,6 +22,11 @@ class HermesLiveProvider extends LLMProvider {
+         this.closeTimer = null;
+         this.deviceId = deviceId;
+         this.voiceLifecycle = false;
++        this.responseFencing = false;
++        this.latestGeneration = 0;
++        this.activeGeneration = 0;
++        this.pendingAbortId = null;
++        this.isResponseComplete = false;
+         this.interaction = 0;
+         this.pendingActivation = null;
+         this.playbackBoundary = null;
+@@ -45,11 +51,13 @@ class HermesLiveProvider extends LLMProvider {
+             maxPayload: 4 * 1024 * 1024,
+             headers: {
+                 [VOICE_LIFECYCLE_HEADER]: VOICE_LIFECYCLE_VERSION,
++                [RESPONSE_FENCING_HEADER]: VOICE_LIFECYCLE_VERSION,
+                 ...(token ? { Authorization: `Bearer ${token}` } : {})
+             }
+         });
+         this.ws.on('upgrade', ({headers}) => {
+             this.voiceLifecycle = headers[VOICE_LIFECYCLE_HEADER] === VOICE_LIFECYCLE_VERSION;
++            this.responseFencing = this.voiceLifecycle && headers[RESPONSE_FENCING_HEADER] === VOICE_LIFECYCLE_VERSION;
+         });
+         this.timer = setTimeout(() => this.fail(new Error('Hermes Live session.ready timeout')), 30000);
+         this.ws.on('open', () => {
+@@ -88,14 +96,21 @@ class HermesLiveProvider extends LLMProvider {
+                 break;
+             }
+             case 'response.started':
++                if (this.responseFencing) {
++                    if (!this.isNewGeneration(msg) || (msg.playbackInteraction ?? 0) !== this.interaction) break;
++                    this.latestGeneration = msg.playbackGeneration;
++                    if (this.pendingAbortId) break;
++                    this.activeGeneration = msg.playbackGeneration;
++                }
+                 this.responding = true;
+                 this.discard = false;
++                this.isResponseComplete = false;
+                 this.tail = Buffer.alloc(0);
+                 this.playbackBoundary = this.getPlaybackBoundary(msg.playbackGeneration);
+                 if (this.voiceLifecycle) this.emit('ducking_response_started');
+                 break;
+             case 'audio.output': {
+-                if (!this.ready || this.discard) break;
++                if (!this.ready || !this.acceptsOutput(msg)) break;
+                 if (msg.mimeType && msg.mimeType !== OUTPUT) throw new Error('Unexpected Hermes output format');
+                 if (typeof msg.data !== 'string') throw new Error('Missing Hermes audio data');
+                 this.responding = true;
+@@ -109,29 +124,22 @@ class HermesLiveProvider extends LLMProvider {
+             case 'transcript.delta':
+                 if (typeof msg.text !== 'string') break;
+                 if (msg.speaker === 'user' && this.config.input_transcription) this.emit('input_transcription', msg.text);
+-                if (msg.speaker === 'assistant' && !this.discard && this.config.output_transcription) this.emit('output_transcription', msg.text);
+-                break;
+-            case 'response.completed': {
+-                const boundary = this.playbackBoundary
+-                    ? this.playbackBoundary.generation === msg.playbackGeneration ? this.playbackBoundary : null
+-                    : this.getPlaybackBoundary(msg.playbackGeneration);
+-                this.playbackBoundary = null;
+-                if (!this.discard && this.tail.length) {
+-                    const last = Buffer.alloc(FRAME);
+-                    this.tail.copy(last);
+-                    this.emit('audio_output', last);
++                if (msg.speaker === 'assistant' && this.acceptsOutput(msg) && this.config.output_transcription) {
++                    this.emit('output_transcription', msg.text);
+                 }
+-                this.tail = Buffer.alloc(0);
+-                this.responding = false;
+-                this.discard = false;
+-                this.emit('turn_complete', boundary);
+                 break;
+-            }
++            case 'response.completed':
++                this.completeResponse(msg);
++                break;
+             case 'input.speech_started':
+                 if (this.responding) this.clearResponse(true);
+                 break;
+             case 'response.cancelled':
+-                this.clearResponse(true);
++                if (this.pendingAbortId && msg.requestId === this.pendingAbortId) {
++                    this.pendingAbortId = null;
++                } else if (this.acceptsTerminal(msg)) {
++                    this.clearResponse(true);
++                }
+                 break;
+             case 'input.pause_requested':
+                 this.paused = true;
+@@ -143,6 +151,7 @@ class HermesLiveProvider extends LLMProvider {
+                 } else this.fail(new Error(`Hermes Live: ${msg.code || 'session error'}`));
+                 break;
+             case 'response.failed':
++                if (!this.acceptsTerminal(msg)) break;
+                 this.clearResponse(true);
+                 this.emit('error', new Error('Hermes Live response failed'));
+                 break;
+@@ -150,10 +159,49 @@ class HermesLiveProvider extends LLMProvider {
+             // Do not acknowledge unseen notifications or execute local MCP calls.
+         }
+     }
++    isNewGeneration({playbackGeneration}) {
++        return Number.isSafeInteger(playbackGeneration) && playbackGeneration > this.latestGeneration;
++    }
++    acceptsOutput({playbackGeneration}) {
++        return !this.discard && (!this.responseFencing ||
++            (this.responding && !this.isResponseComplete && playbackGeneration === this.activeGeneration));
++    }
++    acceptsTerminal({playbackGeneration}) {
++        return !this.responseFencing || (!this.discard && playbackGeneration === this.activeGeneration);
++    }
++    completeResponse(msg) {
++        const boundary = this.playbackBoundary;
++        if (this.responseFencing) {
++            if (this.pendingAbortId) return;
++            if (!this.responding) {
++                // Only a new, explicitly scoped audio-less completion can
++                // omit response.started. It cannot reopen the audio gate.
++                if (!this.isNewGeneration(msg) || (msg.playbackInteraction ?? 0) !== this.interaction) return;
++                this.latestGeneration = msg.playbackGeneration;
++                this.emit('turn_complete', this.getPlaybackBoundary(msg.playbackGeneration));
++                return;
++            }
++            if (this.discard || this.isResponseComplete || msg.playbackGeneration !== this.activeGeneration ||
++                (msg.playbackInteraction ?? 0) !== (boundary?.interaction ?? 0)) return;
++        } else if (this.discard || (boundary && boundary.generation !== msg.playbackGeneration)) {
++            return;
++        }
++        this.playbackBoundary = null;
++        if (this.tail.length) {
++            const last = Buffer.alloc(FRAME);
++            this.tail.copy(last);
++            this.emit('audio_output', last);
++        }
++        this.tail = Buffer.alloc(0);
++        this.responding = false;
++        this.isResponseComplete = true;
++        this.emit('turn_complete', boundary ?? this.getPlaybackBoundary(msg.playbackGeneration));
++    }
+     clearResponse(notify) {
+         this.playbackBoundary = null;
+         this.tail = Buffer.alloc(0);
+         this.responding = false;
++        this.isResponseComplete = false;
+         this.discard = true;
+         if (notify) this.emit('interrupted');
+     }
+@@ -193,9 +241,14 @@ class HermesLiveProvider extends LLMProvider {
+     }
+     resumeAudio() { this.paused = false; }
+     interrupt() {
+-        if (!this.ready || this.closing) return;
+-        this.clearResponse(false); // Xiaozhi clears its own playback queue for device abort.
+-        this.send({ type: 'response.cancel', id: randomUUID(), reason: 'device interruption' });
++        if (!this.ready || this.closing || this.pendingAbortId || (this.responseFencing && this.discard)) return;
++        const playbackGeneration = this.responseFencing && !this.discard &&
++            (this.responding || this.isResponseComplete) ? this.activeGeneration : undefined;
++        const id = randomUUID();
++        if (this.responseFencing && !playbackGeneration) this.pendingAbortId = id;
++        this.clearResponse(false);
++        this.send({ type: 'response.cancel', id, reason: 'device interruption',
++            ...(playbackGeneration ? { playbackGeneration } : {}) });
+     }
+     sendToolResponse() { /* Hermes tools execute at the gateway. */ }
+     fail(err) {

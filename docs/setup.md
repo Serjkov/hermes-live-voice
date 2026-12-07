@@ -310,19 +310,36 @@ gateway permission to read players and set the target player's volume.
    [`xiaozhi-audio-ducking-lifecycle.patch`](../xiaozhi-audio-ducking-lifecycle.patch)
    the same way. It waits for the device WebSocket's send buffer and handles a
    new response starting while the previous queue is still draining.
-3. Optionally check and apply
+3. Check and apply
    [`xiaozhi-audio-ducking-drain-timeout.patch`](../xiaozhi-audio-ducking-drain-timeout.patch)
    after both patches. It gives the encoder and transport five seconds to drain
    once the relay's paced audio queue is empty, then releases the gate on
-   `tts:stop` without reporting a drain it could not confirm.
-4. Verify on a separate gateway/relay first; then restart your services manually
+   `tts:stop` without reporting a drain it could not confirm. This patch is
+   optional only if you are not installing the Barge-in patch.
+4. With all three applied, check and apply
+   [`xiaozhi-barge-in.patch`](../xiaozhi-barge-in.patch). It retires the output
+   Opus encoder on abort, drops old output while preserving microphone input,
+   and checks response generations with a compatible Gemini gateway.
+5. Verify on a separate gateway/relay first; then restart your services manually
    when ready. Make sure a reverse proxy passes the optional
    [relay lifecycle headers](client-protocol.md#optional-relay-voice-lifecycle).
    Avoid separate gateway instances managing the same speaker concurrently.
-5. To disable, stop the gateway gracefully and set `AUDIO_DUCKING_ENABLED=false`
-   for its next start. The patched relay can stay in place, or reverse the patch
-   files in reverse order with `git apply -R` once the feature is disabled.
-   Neither action changes the Direct MCP Music switches.
+6. To roll back Barge-in, check `git apply -R --check /path/to/xiaozhi-barge-in.patch`
+   and then reverse that patch. To remove the relay changes entirely, reverse
+   the other patches in reverse order too. To disable only ducking, stop the
+   gateway gracefully and set `AUDIO_DUCKING_ENABLED=false` for its next start.
+   The patched relay can stay in place. Neither action changes Direct MCP Music
+   settings.
+
+The Barge-in patch also runs against older gateways without response fencing;
+those connections cannot correlate every late response. With stock clients the
+relay cannot clear Opus or PCM that is already queued on the device, or retract
+samples handed to its audio driver. The ordinary `tts:stop` remains the
+end-of-stream signal. A minimal client extension would accept a generation-scoped
+abort, discard queued Opus and PCM for that answer without pausing microphone
+capture, and optionally acknowledge when the playback queue has been flushed.
+`auto` and `manual` clients that mute capture during playback still need their
+existing wake word or control to start a new recording.
 
 **Check on Xiaozhi Desktop and ESP32**
 
