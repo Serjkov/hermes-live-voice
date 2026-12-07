@@ -15,6 +15,7 @@ import { selectHermesLiveToolDeclarations } from "../../../application/live-gate
 import {
   DIRECT_MUSIC_INSTRUCTION, SILENT_MUSIC_SUCCESS_INSTRUCTION, describeMusicTool, isMusicAction, musicDeclarations,
 } from "../../../application/live-gateway/music-tools.js";
+import { isDirectMusicTool } from "../../../application/live-gateway/ports/direct-music.port.js";
 import type { Logger } from "../../../logger.js";
 import { describeGeminiVoiceGrammar } from "./gemini-voice-instruction.js";
 import { GeminiRecoveringSession, type GeminiConnectionCallbacks } from "./gemini-recovering-session.js";
@@ -91,7 +92,24 @@ export class GeminiLiveAdapter implements LiveModelAdapter {
         open, callbacks, params.setupTimeoutMs, setupFingerprint, compatible ? previous : undefined, startupSignal,
       );
     };
-    return GeminiStreamingSession.connect(openLogicalSession, params.callbacks);
+    const session = await GeminiStreamingSession.connect(openLogicalSession, params.callbacks);
+    if (this.logger) {
+      const declarations = config.tools?.[0]?.functionDeclarations ?? [];
+      const declarationsJson = JSON.stringify(declarations);
+      this.logger.debug("Gemini Live instruction setup", {
+        sessionId: params.sessionId,
+        promptMode: this.sunny?.promptMode ?? "original",
+        agentTurn: params.conversationalDelegation ? (params.streamingConversation ? "streaming" : "final") : "off",
+        directMusic: declarations.some((tool) => isDirectMusicTool(tool.name)),
+        speakerId: declarations.some((tool) => tool.name === "get_current_speaker"),
+        systemInstructionChars: [...config.systemInstruction].length,
+        systemInstructionBytes: Buffer.byteLength(config.systemInstruction),
+        declarationCount: declarations.length,
+        declarationChars: [...declarationsJson].length,
+        declarationBytes: Buffer.byteLength(declarationsJson),
+      });
+    }
+    return session;
   }
 
   private async openSession(
@@ -254,7 +272,7 @@ function assertSafeGeminiEndpointConfig(config: AppConfig["gemini"]): void {
 
 function buildGeminiSystemInstruction(gateway: string, custom: string): string {
   if (!custom) return gateway;
-  return `${custom}\n\nFollow the gateway routing, speech, and safety rules below if they conflict with the instructions above.\n${gateway}`;
+  return `${custom}\n\nFollow the gateway rules below in case of conflict. Preserve the user's explicit language preference as described below.\n${gateway}`;
 }
 
 export function createGeminiLiveEventForwarder(
@@ -342,7 +360,7 @@ export function buildGeminiLiveConnectConfig(
       : tool);
   const speaker = availableTools?.includes("get_current_speaker") ? [{
     name: "get_current_speaker",
-    description: "Read the gateway's local voice attribution for the current spoken turn. Call before using a name; never use a previous result or infer authorization.",
+    description: "Return local voice attribution for this spoken turn: identified with a display name and ID, or unknown.",
     parametersJsonSchema: { type: "object", properties: {}, additionalProperties: false },
   }] : [];
   const functionDeclarations = [...hermes, ...music, ...speaker];

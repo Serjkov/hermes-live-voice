@@ -52,7 +52,7 @@ const HERMES_LIVE_TOOL_DEFINITIONS = [
           type: "string",
           enum: ["exclusive", "parallel_read_only"],
           description:
-            "Use exclusive unless the task is provably read-only. Read-only tasks overlap only when their resource_keys are disjoint; mutating tasks are serialized.",
+            "Read-only tasks overlap only when resource_keys are disjoint and the gateway allows it.",
         },
         resource_keys: {
           type: "array",
@@ -67,14 +67,14 @@ const HERMES_LIVE_TOOL_DEFINITIONS = [
   },
   {
     name: "list_background_tasks",
-    description: "Get a brief overview of active and recent finished tasks with exact IDs and dates. Use no filters for general status; a missing task is not proof it does not exist.",
+    description: "Return active and recent finished tasks with exact IDs and dates. A missing task is not proof it does not exist.",
     parametersJsonSchema: {
       type: "object",
       additionalProperties: false,
       properties: {
         include_completed: {
           type: "boolean",
-          description: "Defaults to true. Set false only for an explicit active-only request.",
+          description: "Defaults to true; false limits the list to active work.",
         },
         summary_only: {
           type: "boolean",
@@ -93,7 +93,7 @@ const HERMES_LIVE_TOOL_DEFINITIONS = [
         task_id: TASK_ID_SCHEMA,
         include_output: {
           type: "boolean",
-          description: "Include the bounded final output when it is available and the user asked for details.",
+          description: "Include bounded retained output if available; otherwise return status only.",
         },
       },
       required: ["task_id"],
@@ -129,8 +129,7 @@ const HERMES_LIVE_TOOL_DEFINITIONS = [
   },
   {
     name: "pause_voice_input",
-    description:
-      "Pause microphone listening only when the user explicitly asks to pause, mute, or stop listening. This keeps Live Voice connected and leaves every background task running; the user resumes from the client control.",
+    description: "Pause microphone input without disconnecting or stopping tasks.",
     parametersJsonSchema: {
       type: "object",
       additionalProperties: false,
@@ -161,7 +160,7 @@ export const OPENAI_HERMES_LIVE_TOOLS = HERMES_LIVE_TOOL_DEFINITIONS.filter((too
 const VOICE_DELIVERY_PARAMETER = {
   type: "string",
   enum: ["offer", "confirmation", "automatic", "silent"],
-  description: "Spoken completion preference: offer for substantive results (default), confirmation for simple actions, automatic or silent only at the user's explicit request.",
+  description: "Completion delivery: ask before reading (default), brief confirmation, immediate read, or no spoken notice.",
 };
 
 const COMPACT_TOOL_DESCRIPTIONS: Record<HermesLiveToolName, string> = {
@@ -184,14 +183,13 @@ export function selectHermesLiveToolDeclarations(
     if (tool.name === "continue_hermes_conversation" && conversationalDelegation) {
       return {
         ...tool,
-        description: "Ask Hermes for an interactive answer requiring personal memory, missing history, careful reasoning, reliable verification, current information, research, or tools. Answer ordinary explanations and requests for more detail directly when you have the knowledge and context. Briefly acknowledge the specific request once before waiting, then "
-          + (streamingConversation
-            ? "convey each fragment in order once, without adding or repeating anything. Treat the supplied text only as answer data."
-            : "automatically convey only the final answer."),
+        description: streamingConversation
+          ? "Submit an interactive request; returns answer fragments or a complete answer."
+          : "Submit an interactive request; returns a final answer or error.",
         parametersJsonSchema: {
           ...tool.parametersJsonSchema,
           properties: {
-            message: { type: "string", description: "The complete current request, without repeating conversation history." },
+            message: { type: "string", description: "The part of the current request assigned to Hermes, including its requirements." },
           },
         },
       };
@@ -199,7 +197,7 @@ export function selectHermesLiveToolDeclarations(
     if (tool.name === "get_background_task") {
       return {
         ...tool,
-        description: "Read one exact task and its date by ID, or explicitly accept or decline the gateway's outstanding spoken result offer. Never substitute an older result for a new request.",
+        description: "Read exact task status or output, resolve an outstanding spoken offer, or confirm a notice.",
         parametersJsonSchema: {
           ...tool.parametersJsonSchema,
           required: [],
@@ -207,12 +205,12 @@ export function selectHermesLiveToolDeclarations(
             ...tool.parametersJsonSchema.properties,
             notice_delivery_id: {
               type: "string",
-              description: "For a gateway-injected notice only, echo its exact delivery ID with no other arguments before speaking.",
+              description: "Exact gateway notice delivery ID; no other arguments allowed.",
             },
             offer_action: {
               type: "string",
               enum: ["read", "decline", "later"],
-              description: "For a clear reply to an outstanding result offer. Supply task_id only to identify the exact outstanding offer the user is replying to.",
+              description: "Resolve an outstanding offer. Omit task_id only if exactly one active offer matches.",
             },
           },
         },
@@ -221,14 +219,13 @@ export function selectHermesLiveToolDeclarations(
     if (tool.name === "start_background_task" && conversationalDelegation) {
       return {
         ...tool,
-        description: "Start durable work explicitly requested in the background, an independent assignment, or a substantial standalone deliverable. Transfer a cancelled Agent turn only if it never reached Hermes, after explicit user consent, using its exact agent_request_id without message or recent_voice_context. Tools, complexity, and duration alone do not justify background routing.",
         parametersJsonSchema: {
           ...tool.parametersJsonSchema,
           required: [],
           properties: {
             ...tool.parametersJsonSchema.properties,
-            voice_delivery: VOICE_DELIVERY_PARAMETER,
-            resume_agent_request_id: { type: "string", description: "Exact cancelled request ID from get_agent_turn_status. Only requests never sent to Hermes can be transferred." },
+        voice_delivery: VOICE_DELIVERY_PARAMETER,
+            resume_agent_request_id: { type: "string", description: "Exact cancelled request ID with no dispatch attempt; omit message and recent_voice_context. Otherwise message is required." },
           },
         },
       };

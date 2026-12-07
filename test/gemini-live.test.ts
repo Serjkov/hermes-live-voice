@@ -56,6 +56,7 @@ describe("Gemini Live adapter helpers", () => {
       vi.spyOn(inline as any, "createClient").mockReturnValue({ live: { connect } });
       await inline.connect(testConnectParams());
       expect(connect.mock.calls[2][0].config.systemInstruction).toMatch(/^Speak Russian\.[\s\S]+test\nVoice grammar: Prefer natural, gender-neutral/u);
+      expect(connect.mock.calls[2][0].config.systemInstruction).toContain("Preserve the user's explicit language preference");
       expect(buildGeminiLiveConnectConfig("test")).not.toHaveProperty("speechConfig");
     } finally {
       await rm(directory, { recursive: true, force: true });
@@ -136,6 +137,67 @@ describe("Gemini Live adapter helpers", () => {
     expect(buildGeminiLiveConnectConfig("test instruction", [])).not.toHaveProperty("tools");
   });
 
+  it("reports actual Gemini instruction sizes and modes without exposing setup content", async () => {
+    const debug = vi.fn();
+    const connect = vi.fn().mockResolvedValue({});
+    const privateText = "Текст для проверки.";
+    const marker = "0123456789abcdef0123456789abcdef";
+    const adapter = new GeminiLiveAdapter(testGeminiConfig(), undefined, {
+      promptMode: "custom", promptText: privateText,
+    }, { debug, info: vi.fn(), warn: vi.fn(), error: vi.fn() });
+    vi.spyOn(adapter as any, "createClient").mockReturnValue({ live: { connect } });
+    await adapter.connect({
+      ...testConnectParams(),
+      systemInstruction: `[HERMES_LIVE_TASK_EVENT_V1:${marker}]`,
+      availableTools: ["continue_hermes_conversation", "music_status", "get_current_speaker"],
+      conversationalDelegation: true, streamingConversation: true,
+    });
+    const config = connect.mock.calls[0][0].config;
+    const declarationsJson = JSON.stringify(config.tools[0].functionDeclarations);
+    expect(debug).toHaveBeenCalledExactlyOnceWith("Gemini Live instruction setup", expect.objectContaining({
+      promptMode: "custom", agentTurn: "streaming", directMusic: true, speakerId: true,
+      systemInstructionChars: [...config.systemInstruction].length,
+      systemInstructionBytes: Buffer.byteLength(config.systemInstruction),
+      declarationCount: 3, declarationChars: [...declarationsJson].length, declarationBytes: Buffer.byteLength(declarationsJson),
+    }));
+    expect(JSON.stringify(debug.mock.calls)).not.toContain(privateText);
+    expect(JSON.stringify(debug.mock.calls)).not.toContain(marker);
+  });
+
+  it.each(["spoken", "instruction", "scheduled"] as const)("describes music constraints without duplicating speech rules (%s)", (delivery) => {
+    const config = buildGeminiLiveConnectConfig("test", DIRECT_MUSIC_TOOLS, undefined, false, false, delivery);
+    const declarations = config.tools![0]!.functionDeclarations;
+    expect(declarations.map(({ name }) => name)).toEqual(DIRECT_MUSIC_TOOLS);
+    const encoded = JSON.stringify(declarations);
+    expect(encoded).toContain("for an unnamed album set media_type=album");
+    expect(encoded).toContain("Track searches only");
+    expect(encoded).toContain("Untitled default playback only supports replace");
+    expect(encoded).toContain("Destination speaker; required for transfer");
+    expect(encoded).toContain("Nonnegative seconds; required for seek");
+    expect(encoded).toContain("Required for shuffle");
+    expect(encoded).toContain("Required for repeat");
+    expect(encoded).toContain("Incompatible with queue=true or resolve_pending=true");
+    expect(encoded).toContain("Seek acceptance does not verify the actual position");
+    expect(encoded).not.toMatch(/spoken preamble|announce success/u);
+    expect(config.systemInstruction).toMatch(/delegate only the lookup.*play the exact match once/u);
+    expect(config.systemInstruction).toMatch(/may fall back to an interactive read.*safe pre-write failure in the background/u);
+    expect(config.systemInstruction).toContain("confirmed effects, accepted handoffs, errors, and unknown outcomes");
+    expect(config.systemInstruction.match(/without a spoken preamble/gu)).toHaveLength(1);
+    expect(encoded.includes("report_result")).toBe(delivery !== "spoken");
+    expect(config.systemInstruction.includes("say nothing about a confirmed success")).toBe(delivery !== "spoken");
+  });
+
+  it.each([false, true])("declares the Agent result contract without restating routing or speech (streaming=%s)", (streaming) => {
+    const config = buildGeminiLiveConnectConfig(
+      "test", ["continue_hermes_conversation", "start_background_task", "get_background_task"], undefined, true, streaming,
+    );
+    const [agent, startTask, getTask] = config.tools![0]!.functionDeclarations;
+    expect(agent!.description).toContain(streaming ? "answer fragments or a complete answer" : "final answer or error");
+    expect(JSON.stringify(agent)).not.toMatch(/acknowledge|whenever|current information/u);
+    expect(JSON.stringify(startTask)).toContain("with no dispatch attempt; omit message and recent_voice_context");
+    expect(JSON.stringify(getTask)).toContain("Include bounded retained output");
+  });
+
   it("schedules only confirmed unrequested music actions silently on Gemini 3.8 Live", async () => {
     const sendToolResponse = vi.fn();
     const connect = vi.fn().mockResolvedValue({ sendToolResponse });
@@ -151,14 +213,14 @@ describe("Gemini Live adapter helpers", () => {
     });
     const config = connect.mock.calls[0][0].config;
     expect(config.systemInstruction).toContain("without a spoken preamble");
-    expect(config.systemInstruction).toContain("Still answer other parts of a combined request normally.");
+    expect(config.systemInstruction).toContain("handoffs, and other parts of a combined request");
     const declarations = config.tools[0].functionDeclarations;
     expect(declarations.filter((tool: { behavior?: string }) => tool.behavior === "NON_BLOCKING")
       .map((tool: { name: string }) => tool.name)).toEqual([
       "continue_hermes_conversation", "music_play", "music_control", "music_volume",
     ]);
     expect(declarations.find((tool: { name: string }) => tool.name === "music_play")).toMatchObject({
-      description: expect.stringContaining("Do not announce success unless requested"),
+      description: "Find and play music.",
       parametersJsonSchema: { properties: { report_result: { type: "boolean" } } },
     });
     for (const [index, [name, args, response, scheduling]] of ([
@@ -227,14 +289,14 @@ describe("Gemini Live adapter helpers", () => {
     expect(declarations[0]).toMatchObject({
       name: "continue_hermes_conversation",
       behavior: "NON_BLOCKING",
-      description: expect.stringMatching(/interactive answer requiring personal memory.*reliable verification.*current information.*requests for more detail directly/u),
+      description: expect.stringContaining("returns a final answer or error"),
       parametersJsonSchema: {
-        properties: { message: { description: expect.stringContaining("without repeating conversation history") } },
+        properties: { message: { description: expect.stringContaining("part of the current request assigned to Hermes") } },
       },
     });
     expect(declarations[1]).toMatchObject({
       name: "start_background_task",
-      description: expect.stringMatching(/explicitly requested in the background.*independent assignment.*standalone deliverable.*complexity, and duration alone/u),
+      description: expect.stringContaining("durable background task"),
       parametersJsonSchema: {
         properties: { voice_delivery: { enum: ["offer", "confirmation", "automatic", "silent"] } },
       },
@@ -322,7 +384,7 @@ describe("Gemini Live adapter helpers", () => {
       availableTools: ["continue_hermes_conversation"],
     });
     expect(connect.mock.calls[0][0].config.tools[0].functionDeclarations[0]).toMatchObject({
-      behavior: "NON_BLOCKING", description: expect.stringContaining("convey each fragment in order once"),
+      behavior: "NON_BLOCKING", description: expect.stringContaining("returns answer fragments or a complete answer"),
     });
     connect.mock.calls[0][0].callbacks.onmessage({
       toolCall: { functionCalls: [{ id: "live_call", name: "continue_hermes_conversation", args: {} }] },

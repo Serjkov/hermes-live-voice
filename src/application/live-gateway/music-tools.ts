@@ -34,50 +34,49 @@ const player = string("Speaker name; omit if unspecified.");
 const confirm = { ...boolean, description: "Only after the user explicitly confirms a retry despite possible prior execution." };
 
 export const musicDeclarations = [
-  declareMusic("music_play", "Find and play music. Omit query for music without a title; use wave for Yandex My Wave.", {
-    query: string("Title without artist or version qualifiers."), artist: string("Artist name; for an unnamed album, supply only the artist."),
-    album: string("Album containing the requested track."), media_type: choice(mediaTypes),
-    version: choice(trackVersions), mode: { ...choice(queueModes), description: "Replace (default), append, or insert next." },
+  declareMusic("music_play", "Find and play music.", {
+    query: string("Title without artist or version qualifiers. Omit only for default playback, wave, favorites, or artist/album selection by artist."),
+    artist: string("Artist name; for an unnamed album set media_type=album and omit query."),
+    album: string("Album containing the requested track; track searches only."), media_type: choice(mediaTypes),
+    version: { ...choice(trackVersions), description: "Track searches only." },
+    mode: { ...choice(queueModes), description: "Replace (default), append, or insert next. Untitled default playback only supports replace." },
     player, provider: string("Explicit source or account ID."), personal: { ...boolean, description: "User's own playlist." }, confirm_retry: confirm,
   }),
-  declareMusic("music_control", "Control playback. For transfer, name the destination.", {
-    action: choice(controlActions), player, target_player: player, position: number("Seek position in seconds."),
-    enabled: boolean, repeat: choice(repeatModes), confirm_retry: confirm,
+  declareMusic("music_control", "Control playback. Seek acceptance does not verify the actual position.", {
+    action: choice(controlActions), player, target_player: string("Destination speaker; required for transfer."),
+    position: number("Nonnegative seconds; required for seek."),
+    enabled: { ...boolean, description: "Required for shuffle." },
+    repeat: { ...choice(repeatModes), description: "Required for repeat." }, confirm_retry: confirm,
   }, ["action"]),
   declareMusic("music_volume", "Adjust speaker volume or mute. Set needs level; up/down use level as step.", {
     action: choice(volumeActions), player, level: number("Volume or step in percentage points."), confirm_retry: confirm,
   }, ["action"]),
   declareMusic("music_status", "Read current music or speaker status. Set list_players only to list speakers.", {
-    player, list_players: boolean, queue: { ...boolean, description: "Read the queue and upcoming items." },
+    player, list_players: { ...boolean, description: "Incompatible with queue=true or resolve_pending=true." },
+    queue: { ...boolean, description: "Read the queue and upcoming items." },
     resolve_pending: { ...boolean, description: "Only if the user explicitly accepts the uncertainty and asks to move on without replaying it." },
   }),
 ];
 
 export const DIRECT_MUSIC_INSTRUCTION =
-  "Use music_* for simple music requests. Delegate complex sequences or memory-based selection normally. "
+  "Use music_* for supported music steps. If selection needs memory, delegate only the lookup, then play the exact match once. "
   + "Call music actions without a spoken preamble. Keep any feedback short in the user's language. "
-  + "Never retry or delegate a failed music call yourself; "
-  + "the gateway handles safe fallback. If a command may already have run, explain and check music_status. "
-  + "Set confirm_retry only if the user explicitly confirms repeating the same command after hearing the risk. "
-  + "Use resolve_pending only if the user explicitly accepts the uncertainty and wants to move on without retrying.";
+  + "The gateway may fall back to an interactive read or hand off a safe pre-write failure in the background. Never retry or reroute a failed call yourself. "
+  + "Distinguish confirmed effects, accepted handoffs, errors, and unknown outcomes. If a command may have run, explain the uncertainty and check music_status before repeating it.";
 
 export const SILENT_MUSIC_SUCCESS_INSTRUCTION =
   "For music_play, music_control and music_volume, say nothing about a confirmed success (confirmed=true) "
   + "unless the user explicitly asks to hear the result; then set report_result=true and briefly say the result after it arrives. "
-  + "Always answer music_status and speak up about errors, ambiguities, clarification, unknown outcomes or a Hermes handoff. "
-  + "Still answer other parts of a combined request normally.";
+  + "Still answer reads, errors, ambiguities, unknown outcomes, handoffs, and other parts of a combined request.";
 
 export function isMusicAction(name: string): boolean {
   return isDirectMusicTool(name) && name !== "music_status";
 }
 
 export function describeMusicTool(tool: typeof musicDeclarations[number], silentSuccess: boolean) {
-  if (!isMusicAction(tool.name)) return tool;
-  const description = `${tool.description} Call without a spoken preamble.`;
-  if (!silentSuccess) return { ...tool, description };
+  if (!isMusicAction(tool.name) || !silentSuccess) return tool;
   return {
     ...tool,
-    description: `${description} Do not announce success unless requested.`,
     parametersJsonSchema: {
       ...tool.parametersJsonSchema,
       properties: {
