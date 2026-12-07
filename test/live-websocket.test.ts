@@ -843,6 +843,12 @@ describe("live gateway WebSocket", () => {
         expect(result).toMatchObject({ ok: true, delegated: true });
         await vi.waitFor(() => expect(hermes.startCalls).toHaveLength(1));
         expect(JSON.stringify(hermes.startCalls[0])).toContain('speaker_a');
+        music.switches.offline = false;
+        const busy = await callVoiceTool(provider, "while_handoff_runs", "music_control", request);
+        expect(busy).toMatchObject({ ok: false, code: "music_busy" });
+        expect(music.calls.filter((call) => call.name === "playback_next_track")).toHaveLength(0);
+        hermes.complete(hermes.runIdForInput(hermes.startCalls[0]!.input), "Fixture handoff finished");
+        await client.messages.wait("task.completed");
       } else {
         expect(result).toMatchObject({ ok: false, code: "unavailable" });
       }

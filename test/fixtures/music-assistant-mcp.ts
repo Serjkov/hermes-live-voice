@@ -261,7 +261,8 @@ export async function startMusicMcpFixture(options: { builtin?: boolean; builtin
     const id = String(target.synced_to ?? target.active_group ?? target.player_id);
     const state = getQueue(id);
     if (options.builtin) return {
-      player: target.name, state: target.state, current_item: compactItem(currentItem(state)),
+      player: target.name, queue: catalog.players.find(({ player_id }) => player_id === id)?.name,
+      state: target.state, current_item: compactItem(currentItem(state)),
       next_items: state.items.slice(state.index === undefined ? 0 : state.index + 1, (state.index ?? -1) + 1 + Number(args.limit)).map(compactItem),
       shuffle: state.shuffle, repeat: state.repeat,
     };

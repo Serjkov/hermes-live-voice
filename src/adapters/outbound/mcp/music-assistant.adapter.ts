@@ -58,6 +58,7 @@ interface PendingMutation {
 
 interface MusicContext {
   selectedPlayerId?: string;
+  selectionRevision: number;
   devicePlayer?: string;
   pending: Map<string, PendingMutation>;
   handoffs: Set<string>;
@@ -129,7 +130,7 @@ export class MusicAssistantAdapter implements PlayerVolumePort {
   }
 
   createSession(volumePolicy?: VoiceVolumePolicy): DirectMusicSession {
-    const context: MusicContext = { pending: new Map(), handoffs: new Set() };
+    const context: MusicContext = { selectionRevision: 0, pending: new Map(), handoffs: new Set() };
     return {
       execute: (tool, args, signal, requireDelivery) => this.execute(tool, args, context, signal, volumePolicy, requireDelivery),
       setDevicePlayer: (playerId) => { context.devicePlayer = playerId; },
@@ -246,7 +247,11 @@ export class MusicAssistantAdapter implements PlayerVolumePort {
       const players = await operation.time("playerMs", () => this.getPlayers(operation));
       const player = this.resolvePlayer(players, request.args.player, context);
       operation.fallbackPlayer = player.id;
-      if (request.args.player) context.selectedPlayerId = player.id;
+      if (request.args.player) {
+        context.selectedPlayerId = player.id;
+        context.selectionRevision++;
+      }
+      const selectionRevision = context.selectionRevision;
       this.checkGroupMembership(request, player);
       const target = request.tool === "music_control" && request.args.action === "transfer"
         ? this.resolveTransfer(players, player, request.args.target_player) : undefined;
@@ -265,7 +270,12 @@ export class MusicAssistantAdapter implements PlayerVolumePort {
           const current = fresh.find(({ id }) => id === player.id);
           const destination = target && this.resolveTransfer(fresh, player, target.id);
           if (!current) throw new MusicError("player_not_found", "The chosen speaker is no longer available.");
-          return await this.performMutation(request, operation, context, current, destination, items);
+          const result = await this.performMutation(request, operation, context, current, destination, items);
+          if (destination && context.selectionRevision === selectionRevision) {
+            context.selectedPlayerId = destination.id;
+            context.selectionRevision++;
+          }
+          return result;
         } catch (error) {
           if (requireDelivery && !(error instanceof MusicError && !error.canFallback)
               && this.canDelegateMutation(request, operation, context, player.id)) {
@@ -700,7 +710,9 @@ export class MusicAssistantAdapter implements PlayerVolumePort {
   }
 
   private checkQueueTarget(player: MusicPlayer, queue: MusicQueue | undefined): void {
-    if (queue?.id && queue.id !== player.id) {
+    const hasOtherOwner = queue?.id ? queue.id !== player.id
+      : queue?.ownerName && normalizeMusicName(queue.ownerName) !== normalizeMusicName(player.name);
+    if (hasOtherOwner) {
       throw new MusicError("choose_group", "The active queue belongs to another player. Please name its owner.");
     }
   }

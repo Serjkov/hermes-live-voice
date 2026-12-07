@@ -1235,6 +1235,10 @@ export class LiveGatewaySession {
     this.isStreamingSessionRestarting = true;
     const epoch = ++this.streamingSessionEpoch;
     this.cancelPendingMusicTools();
+    if (this.deps.directMusic?.hasUnconfirmedMutation()) {
+      this.musicWarningRevision = this.musicInputRevision;
+      this.fail("music_outcome_unconfirmed", new Error("A music command may have run. Check the speaker before repeating it."), true);
+    }
     this.traceLifecycle("provider.recovery_started", { providerEpoch: epoch, replayRecentAudio });
     this.hasStreamingVoiceActivity = false;
     const restart = this.liveSession?.restartStreamingSession?.(replayRecentAudio);

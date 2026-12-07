@@ -228,6 +228,8 @@ describe("Music Assistant over Streamable HTTP", () => {
     expect(fixture.calls).toContainEqual({ name: "queue_transfer_queue", args: { source_queue_id: "speaker_a", target_queue_id: "speaker_b" } });
     expect(fixture.catalog.players[1]?.state).toBe("playing");
     expect(fixture.queues.get("speaker_a")?.items).toEqual([]);
+    expect((await call("music_control", { action: "pause" })).response).toMatchObject({ player: "Кухня", confirmed: true });
+    expect(fixture.catalog.players[1]?.state).toBe("paused");
   });
 
   it("plays named artists, a named or unspecified album by an artist, and visible playlists and radio", async () => {
@@ -381,6 +383,14 @@ describe("Music Assistant over Streamable HTTP", () => {
     expect((await call("music_play", track)).response.code).toBe("choose_group");
     expect(fixture.catalog.players.map(({ state }) => state)).toEqual(["idle", "idle"]);
     expect(fixture.calls.some(({ name }) => name === "play" || name === "queue_add_to_queue")).toBe(false);
+  });
+
+  it("uses the built-in active queue name as a second check when the roster does not expose membership", async () => {
+    const { call, fixture } = await setup({ builtin: true, defaultPlayer: "speaker_b" });
+    Object.assign(fixture.catalog.players[1], { state: "playing", synced_to: "speaker_a" });
+    expect((await call("music_control", { action: "stop" })).response.code).toBe("choose_group");
+    expect(fixture.catalog.players[1]?.state).toBe("playing");
+    expect(fixture.calls.some(({ name }) => name === "control_player")).toBe(false);
   });
 
   it.each([false, true])("finds saved playlists and stations beyond the old window (built-in: %s)", async (builtin) => {

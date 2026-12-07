@@ -10,6 +10,7 @@ interface QueueItem {
 
 export interface MusicQueue {
   id?: string;
+  ownerName?: string;
   index?: number;
   count?: number;
   shuffle?: boolean;
@@ -25,6 +26,7 @@ export function readMusicQueue(value: unknown, isBuiltin: boolean): MusicQueue |
   const items = rows(queue, "items").map(readQueueItem);
   return {
     id: typeof queue.queue_id === "string" ? queue.queue_id : undefined,
+    ownerName: isBuiltin && typeof queue.queue === "string" ? queue.queue : undefined,
     index,
     count: readInteger(queue.item_count),
     shuffle: typeof queue.shuffle === "boolean" ? queue.shuffle : undefined,
