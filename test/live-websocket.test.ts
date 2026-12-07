@@ -1208,6 +1208,31 @@ describe("live gateway WebSocket", () => {
     expect(hermes.hiddenCalls).toEqual([]);
   });
 
+  it("keeps a pending exact conversation stop visible to a replacement voice connection", async () => {
+    const config = testConfig();
+    config.realtime.provider = "gemini";
+    config.sunny = { promptMode: "original", agentTurn: "hidden" };
+    const hermes = new PilotHermesHarness();
+    const provider = new RecordingLiveAdapter();
+    const server = await startTestServer({ config, hermes, provider });
+    const first = await readyClient(server.url, { protocolVersion: 6 });
+    const stopping = deferred<HermesSessionChatResult>();
+    hermes.agentBehavior = () => stopping.promise;
+    provider.emit({ type: "tool_call", call: conversationCall("stopping_request", "Fixture conversation") });
+    await waitUntil(() => hermes.agentCalls.length === 1);
+    first.socket.terminate();
+    await waitUntil(() => hermes.agentCalls[0]?.options.signal.aborted === true);
+    await readyClient(server.url, { protocolVersion: 6 });
+    expect(await callVoiceTool(provider, "during_stop", "start_background_task", { message: "Another assignment" }))
+      .toMatchObject({ ok: false, error: expect.stringContaining("did not confirm") });
+    expect(hermes.startCalls).toHaveLength(0);
+    hermes.agentCalls[0]?.options.onRunTerminal?.("cancelled");
+    stopping.resolve({ sessionId: "session_1", content: "Stopped fixture" });
+    await waitUntil(() => provider.connection(0).closeCalls === 1);
+    expect(await callVoiceTool(provider, "after_stop", "start_background_task", { message: "Independent assignment" }))
+      .toMatchObject({ ok: true });
+  });
+
   it("streams one Hermes block at a time and defers background speech through the playback estimate", async () => {
     const { hermes, provider, client } = await startStreamingAgentTest();
     expect(provider.latest.params.streamingConversation).toBe(true);

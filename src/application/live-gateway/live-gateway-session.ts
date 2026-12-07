@@ -230,6 +230,7 @@ export class LiveGatewaySession {
   private voiceHistory?: VoiceHistoryCapture | VoiceTranscript;
   private isAgentTurnEnabled = false;
   private isAgentTurnBlocked = false;
+  private readonly pendingConversationStops = new Set<string>();
   private activeAgentTurn?: AgentTurn;
   private readonly agentRequests = new Map<string, AgentRequest>();
   private finalAgentVoice?: { request: AgentRequest; hasAudio: boolean };
@@ -1114,7 +1115,10 @@ export class LiveGatewaySession {
           onRunStarted: () => {
             if (turn.status.execution === "starting") this.setAgentExecution(turn.status, "running");
           },
-          onRunTerminal: (status) => this.setAgentExecution(turn.status, status),
+          onRunTerminal: (status) => {
+            this.setAgentExecution(turn.status, status);
+            this.finishConversationStop(turn.status.id);
+          },
           ...(speech ? {
             onAssistantDelta: (delta: string) => {
               if (this.activeAgentTurn !== turn) return;
@@ -1138,6 +1142,7 @@ export class LiveGatewaySession {
         if (error instanceof HermesChatError && error.reason === "unconfirmed_stop") {
           this.setUnsettledAgentExecution(turn.status, "stop_unconfirmed");
           this.isAgentTurnBlocked = true;
+          this.pendingConversationStops.delete(turn.status.id);
           this.trackConversationStop(turn.status.id);
           const message = "Hermes did not confirm the conversational turn stopped.";
           this.deps.logger.warn(message, { sessionId: this.id });
@@ -1198,7 +1203,13 @@ export class LiveGatewaySession {
     turn.record.cancelled = true;
     this.activeAgentTurn = undefined;
     if (turn.status.execution === "queued") this.setAgentExecution(turn.status, "cancelled");
-    else this.setUnsettledAgentExecution(turn.status, "stopping");
+    else {
+      if (turn.status.hasDispatchAttempt && ["starting", "running", "stopping"].includes(turn.status.execution)) {
+        this.pendingConversationStops.add(turn.status.id);
+        this.trackConversationStop(turn.status.id);
+      }
+      this.setUnsettledAgentExecution(turn.status, "stopping");
+    }
     this.setAgentVoice(turn.status, "interrupted");
     turn.abort.abort();
     if (turn.speech) {
@@ -1495,7 +1506,7 @@ export class LiveGatewaySession {
     if (result.fallbackRequest && this.deps.config.directMusic?.fallbackToHermes
       && !signal.aborted && callEpoch === this.streamingSessionEpoch) {
       try {
-        if (this.hasUnsettledConversationStop() || this.isAwaitingRecoveryInput ||
+        if (this.hasUnsettledConversationStop(false) || this.isAwaitingRecoveryInput ||
             (this.ownerId && this.deps.unconfirmedTaskReceipts?.has(this.ownerId))) {
           result.releaseFallback?.();
           return { ok: false, code: "fallback_deferred", error: "Check the previous Hermes request before a new handoff." };
@@ -1539,8 +1550,13 @@ export class LiveGatewaySession {
     return isHermesDelegation(name) && this.deps.directMusic?.hasUnconfirmedMutation() === true;
   }
 
-  private hasUnsettledConversationStop(): boolean {
-    return !!this.ownerId && this.deps.unsettledConversationStops?.has(this.ownerId) === true;
+  private hasUnsettledConversationStop(includeOwnPending = true): boolean {
+    const requests = this.ownerId ? this.deps.unsettledConversationStops?.get(this.ownerId) : undefined;
+    if (!requests) return false;
+    for (const id of requests) {
+      if (includeOwnPending || !this.pendingConversationStops.has(id)) return true;
+    }
+    return false;
   }
 
   private trackConversationStop(requestId: string): void {
@@ -1552,6 +1568,7 @@ export class LiveGatewaySession {
   }
 
   private finishConversationStop(requestId: string): void {
+    this.pendingConversationStops.delete(requestId);
     if (!this.ownerId) return;
     const stops = this.deps.unsettledConversationStops;
     const requests = stops?.get(this.ownerId);
@@ -1576,7 +1593,7 @@ export class LiveGatewaySession {
 
   private executeToolCall(call: LiveToolCall, agentTurn?: AgentTurn, toolRecord?: ProviderToolCallRecord): Promise<Record<string, unknown>> {
     if (!this.ownerId || !this.sessionKey) throw new Error("session.start has not completed.");
-    if (!agentTurn && isHermesDelegation(call.name) && this.hasUnsettledConversationStop()) {
+    if (!agentTurn && isHermesDelegation(call.name) && this.hasUnsettledConversationStop(call.name === "continue_hermes_conversation")) {
       return Promise.resolve({ ok: false, error: "Hermes did not confirm the previous conversational turn stopped." });
     }
     switch (call.name) {
