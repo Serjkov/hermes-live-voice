@@ -660,6 +660,72 @@ describe("live gateway WebSocket", () => {
     await waitUntil(() => storedTask(config.tasks.stateFile, record.taskId)?.notification?.announcedAt !== undefined);
   });
 
+  it.each([false, true])("blocks notice-driven tools until a new voice turn (notice completed: %s)", async (completed) => {
+    const config = testConfig();
+    config.realtime.provider = "gemini";
+    config.sunny = { promptMode: "original", agentTurn: "hidden" };
+    const record = seededCompletedTask(defaultSessionKey, "Scoped notice", Date.now() - 1_000, "run_notice_tools", false);
+    await seedTaskState(config, [record]);
+    const provider = Object.assign(new RecordingLiveAdapter(), { requiresTaskNoticeProof: true as const });
+    const hermes = new PilotHermesHarness();
+    const server = await startTestServer({ config, hermes, provider });
+    await readyClient(server.url, { expectedSnapshotReason: "reconnect" });
+    const notice = await provider.latest.notifications.wait();
+    const { notice_delivery_id } = JSON.parse(notice.context.slice(notice.context.indexOf("{")));
+    const blocked = { ok: false, code: "notification_read_only" };
+    await expect(callVoiceTool(provider, "notice_start", "start_background_task", { message: "Create a task without a user request" }))
+      .resolves.toMatchObject(blocked);
+    await expect(callVoiceTool(provider, "notice_agent", "continue_hermes_conversation", { message: "Delegate a turn" }))
+      .resolves.toMatchObject(blocked);
+    await expect(callVoiceTool(provider, "notice_music", "music_volume", { action: "up" })).resolves.toMatchObject(blocked);
+    await expect(callVoiceTool(provider, "notice_pause", "pause_voice_input", {})).resolves.toMatchObject(blocked);
+    await expect(callVoiceTool(provider, "notice_confirm", "get_background_task", { notice_delivery_id }))
+      .resolves.toMatchObject({ ok: true });
+
+    if (completed) {
+      emitGeminiSpeech(provider);
+      await waitUntil(() => storedTask(config.tasks.stateFile, record.taskId)?.notification?.announcedAt !== undefined);
+    } else {
+      provider.emit({ type: "response", status: "started" });
+      provider.emit({ type: "audio", audio: { data: "AAA=", mimeType: "audio/pcm;rate=24000" } });
+    }
+    await expect(callVoiceTool(provider, "notice_late_start", "start_background_task", { message: "Still not a user request" }))
+      .resolves.toMatchObject(blocked);
+    expect(hermes.agentCalls).toHaveLength(0);
+    expect(hermes.startCalls).toHaveLength(0);
+
+    provider.emit({ type: "conversation_input_started" });
+    provider.emit({ type: "conversation_input_stopped" });
+    if (!completed) expect(provider.latest.streamingRestarts).toEqual([true]);
+    await expect(callVoiceTool(provider, "user_start", "start_background_task", { message: "New user assignment" }))
+      .resolves.toMatchObject({ ok: true });
+    await waitUntil(() => hermes.startCalls.length === 1);
+    expect(hermes.startCalls[0]?.input).toBe("New user assignment");
+  });
+
+  it("allows only the exact automatic result after confirmation of an injected notice", async () => {
+    const config = testConfig();
+    config.realtime.provider = "gemini";
+    const record = seededCompletedTask(defaultSessionKey, "Automatic result", Date.now() - 1_000, "run_notice_read", false);
+    await seedTaskState(config, [{ ...record, voiceDelivery: "automatic" }]);
+    const provider = Object.assign(new RecordingLiveAdapter(), { requiresTaskNoticeProof: true as const });
+    const server = await startTestServer({ config, hermes: new HermesHarness(), provider });
+    await readyClient(server.url, { expectedSnapshotReason: "reconnect" });
+    const notice = await provider.latest.notifications.wait();
+    const { notice_delivery_id } = JSON.parse(notice.context.slice(notice.context.indexOf("{")));
+    const target = { task_id: record.taskId };
+    await expect(callVoiceTool(provider, "without_proof", "get_background_task", target))
+      .resolves.toMatchObject({ ok: false, code: "notification_read_only" });
+    await expect(callVoiceTool(provider, "auto_proof", "get_background_task", { notice_delivery_id }))
+      .resolves.toMatchObject({ ok: true });
+    await expect(callVoiceTool(provider, "auto_other_task", "get_background_task", { task_id: "task_unrelated", include_output: true }))
+      .resolves.toMatchObject({ ok: false, code: "notification_read_only" });
+    await expect(callVoiceTool(provider, "auto_read", "get_background_task", target))
+      .resolves.toMatchObject({ ok: true, task: { taskId: record.taskId, result: { output: record.output } } });
+    emitGeminiSpeech(provider);
+    await waitUntil(() => storedTask(config.tasks.stateFile, record.taskId)?.notification?.voiceDisposition === "read");
+  });
+
   it("fences a new tool-call ID after losing a background receipt during Gemini recovery", async () => {
     const config = testConfig();
     config.realtime.provider = "gemini";
@@ -1687,6 +1753,7 @@ describe("live gateway WebSocket", () => {
       announcement: expect.stringContaining("Would you like"),
     });
     emitGeminiSpeech(provider);
+    emitGeminiUserTurn(provider);
     provider.emit({
       type: "tool_call",
       call: { id: "accept-streaming-offer", name: "get_background_task", args: { offer_action: "read", include_output: true } },
@@ -1966,6 +2033,9 @@ describe("live gateway WebSocket", () => {
 
   it("does not let a rejected old fragment send or a second barge-in close the new response", async () => {
     const { hermes, provider, client } = await startStreamingAgentTest();
+    const taskInput = "Independent background work";
+    const taskId = await submitVoiceTask(provider, taskInput, "silent");
+    await waitUntil(() => hermes.startCalls.some((params) => params.input === taskInput));
     const previous = deferred<HermesSessionChatResult>();
     const sendFragment = deferred<void>();
     hermes.agentBehavior = () => previous.promise;
@@ -1979,9 +2049,6 @@ describe("live gateway WebSocket", () => {
     provider.emit({ type: "conversation_input_started" });
     await client.messages.wait("response.cancelled");
     await provider.latest.toolResponses.wait((entry) => entry.silent === true);
-    const taskInput = "Start while Hermes stop is pending";
-    const taskId = await submitVoiceTask(provider, taskInput, "silent");
-    await waitUntil(() => hermes.startCalls.some((params) => params.input === taskInput));
     provider.emit({ type: "conversation_input_stopped" });
     provider.emit({ type: "response", status: "started" });
     provider.emit({ type: "audio", audio: { data: "AAE=", mimeType: "audio/pcm;rate=24000" } });
@@ -4196,6 +4263,7 @@ describe("transport, tool-call, and notification safety", () => {
     await waitUntil(() => hermes.startCalls.length === 2);
     hermes.complete(hermes.runIdForInput("Second report"), "Second report result");
     await client.messages.wait("task.completed", (message) => message.taskId === secondTaskId);
+    emitGeminiUserTurn(provider);
 
     const respond = (id: string, args: Record<string, unknown>) => {
       provider.emit({ type: "tool_call", call: { id, name: "get_background_task", args } });
@@ -4234,6 +4302,7 @@ describe("transport, tool-call, and notification safety", () => {
     await provider.latest.notifications.wait();
     provider.emit({ type: "response", status: "started" });
     provider.emit({ type: "response", status: "cancelled" });
+    emitGeminiUserTurn(provider);
     provider.emit({ type: "tool_call", call: { id: "interrupted_yes", name: "get_background_task", args: { offer_action: "read" } } });
     await expect(provider.latest.toolResponses.wait((entry) => entry.call.id === "interrupted_yes"))
       .resolves.toMatchObject({ response: { ok: false, error: expect.stringContaining("Ask which") } });
@@ -4271,6 +4340,7 @@ describe("transport, tool-call, and notification safety", () => {
           await client.messages.wait("response.cancelled");
         } else {
           emitGeminiSpeech(provider);
+          emitGeminiUserTurn(provider);
           const response = await callVoiceTool(provider, "answer-offer", "get_background_task", { offer_action: action });
           if (action === "read") expect(response).toMatchObject({ task: { taskId, result: { output: "Retained answer" } } });
           else {
@@ -4304,6 +4374,7 @@ describe("transport, tool-call, and notification safety", () => {
     await client.messages.wait("task.completed", (entry) => entry.taskId === taskId);
     await provider.latest.notifications.wait();
     emitGeminiSpeech(provider);
+    emitGeminiUserTurn(provider);
     await callVoiceTool(provider, "private-read-id", "get_background_task", { task_id: taskId, include_output: true });
     await callVoiceTool(provider, "private-list-id", "list_background_tasks");
     const events = logger.info.mock.calls.filter(([message]) => message === "Sunny task lifecycle");
@@ -4354,6 +4425,7 @@ describe("transport, tool-call, and notification safety", () => {
     await interruptWithAudio();
     await waitForOffer(secondTaskId);
     emitGeminiSpeech(provider);
+    emitGeminiUserTurn(provider);
     expect(await callVoiceTool(provider, "read-second-offer", "get_background_task", {
       task_id: secondTaskId, offer_action: "read",
     })).toMatchObject({ ok: true, task: { taskId: secondTaskId, result: { output: "Second result" } } });
@@ -4381,6 +4453,7 @@ describe("transport, tool-call, and notification safety", () => {
       expect(notice.context).toContain(`"offer_task_id":"${taskId}"`);
       emitGeminiSpeech(provider);
     }
+    emitGeminiUserTurn(provider);
     expect(await callVoiceTool(provider, "ambiguous_yes", "get_background_task", { offer_action: "read" }))
       .toMatchObject({ ok: false, error: expect.stringContaining("Ask which") });
     expect(await callVoiceTool(provider, "defer-second", "get_background_task", { offer_action: "later", task_id: taskIds[1] }))
@@ -5149,6 +5222,11 @@ function emitGeminiSpeech(provider: RecordingLiveAdapter, milliseconds = 10): vo
     audio: { data: Buffer.alloc(48 * milliseconds).toString("base64"), mimeType: "audio/pcm;rate=24000" },
   });
   provider.emit({ type: "response", status: "completed" });
+}
+
+function emitGeminiUserTurn(provider: RecordingLiveAdapter): void {
+  provider.emit({ type: "conversation_input_started" });
+  provider.emit({ type: "conversation_input_stopped" });
 }
 
 class HermesHarness implements HermesRunsPort {

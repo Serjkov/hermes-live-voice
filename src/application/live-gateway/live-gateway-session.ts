@@ -129,6 +129,7 @@ interface ProviderToolCallRecord {
   acknowledgeMusic?: () => void;
   voiceTurn?: VoiceToolTurn;
   resultRead?: TaskRecord;
+  noticeOrigin?: NotificationSpeech;
   noticeProof?: NotificationSpeech;
   musicFallbackTargets?: readonly string[];
   hasTaskSubmission?: boolean;
@@ -282,6 +283,7 @@ export class LiveGatewaySession {
   private notificationFlushRunning = false;
   private notificationRetryTimer?: ReturnType<typeof setTimeout>;
   private notificationSpeech?: NotificationSpeech;
+  private isAwaitingNoticeUserInput = false;
   private readonly resultOffers = new Map<string, ResultOffer>();
   private notificationQuietUntil = 0;
   private notificationResponseTimer?: ReturnType<typeof setTimeout>;
@@ -2066,7 +2068,7 @@ export class LiveGatewaySession {
       return { ok: true };
     }
     let taskId = stringArg(call, "task_id");
-    let includeOutput = booleanArg(call, "include_output", false);
+    let includeOutput = booleanArg(call, "include_output", toolRecord?.noticeOrigin?.kind === "automatic");
     const action = call.args.offer_action;
     let offer: ResultOffer | undefined;
     if (action !== undefined) {
@@ -2088,6 +2090,10 @@ export class LiveGatewaySession {
       () => this.deps.taskSupervisor.get(this.ownerId!, taskId),
       "Unable to read that background task.",
     );
+    if (toolRecord?.noticeOrigin && (toolRecord.noticeOrigin !== this.notificationSpeech
+        || toolRecord.noticeOrigin.resultRead || this.isObsoleteToolCall(toolRecord))) {
+      return { ok: false, error: "The background notice was interrupted." };
+    }
     if (offer) {
       if (task?.status !== "completed" || !task.notification.unread || task.notification.voiceDisposition ||
           notificationIdForTask(task) !== offer.notificationId || this.resultOffers.get(taskId) !== offer) {
@@ -2127,6 +2133,16 @@ export class LiveGatewaySession {
     this.traceLifecycle("notification.result_resolved", { taskId, reason });
   }
 
+  private isAllowedNoticeTool(call: LiveToolCall, notice?: NotificationSpeech): boolean {
+    if (call.name !== "get_background_task" || !notice) return false;
+    if (call.args.notice_delivery_id !== undefined) {
+      return Object.keys(call.args).length === 1 && call.args.notice_delivery_id === notice.proofId;
+    }
+    return notice.kind === "automatic" && (!notice.proofId || notice.hasProof === true) && !notice.resultRead
+      && call.args.task_id === notice.taskIds[0] && call.args.include_output !== false
+      && Object.keys(call.args).every((key) => key === "task_id" || key === "include_output");
+  }
+
   private enqueueProviderToolCall(call: LiveToolCall, inherited = false): void {
     const receivedAt = performance.now();
     let id: string;
@@ -2148,6 +2164,7 @@ export class LiveGatewaySession {
         return;
       }
       if (existing.cancelled || existing.state !== "done") return;
+      if (this.isAwaitingNoticeUserInput) return;
       if (inherited) return; // Never resend a receipt from a previous transport.
       if (this.isAgentTurnEnabled && call.name === "continue_hermes_conversation") return;
       if (this.hasBackgroundSpeech() && call.name === "get_background_task" &&
@@ -2194,6 +2211,9 @@ export class LiveGatewaySession {
       this.providerToolCallTombstones.set(providerToolCallIdDigest(oldestDone[0]), oldestDone[1].fingerprint);
     }
 
+    const isNoticeTurn = this.isAwaitingNoticeUserInput;
+    const notice = this.notificationSpeech;
+    const isBlockedNoticeTool = isNoticeTurn && !this.isAllowedNoticeTool(call, notice);
     const record: ProviderToolCallRecord = {
       fingerprint,
       tool: this.availableProviderTools().find((name) => name === call.name),
@@ -2204,6 +2224,7 @@ export class LiveGatewaySession {
       providerEpoch: this.streamingSessionEpoch,
       relayInteraction: this.relayAudioInteraction,
       inputRevision: this.providerInputRevision,
+      ...(isNoticeTurn && notice ? { noticeOrigin: notice } : {}),
       ...(this.speaker && (isHermesDelegation(call.name) || call.name === "get_current_speaker" || isDirectMusicTool(call.name))
         ? {
           speakerContext: this.notificationSpeech
@@ -2211,13 +2232,13 @@ export class LiveGatewaySession {
             ? UNKNOWN_SPEAKER : this.speaker.snapshot(),
           speakerGeneration: this.speaker.generation,
         } : {}),
-      voiceTurn: call.name === "get_current_speaker" || (call.name === "get_background_task" && call.args.notice_delivery_id !== undefined)
-        ? undefined : this.getVoiceToolTurn(),
+      voiceTurn: isNoticeTurn || call.name === "get_current_speaker"
+        || (call.name === "get_background_task" && call.args.notice_delivery_id !== undefined) ? undefined : this.getVoiceToolTurn(),
     };
-    this.audioDucking?.observeToolCall();
+    if (!isBlockedNoticeTool) this.audioDucking?.observeToolCall();
     this.providerToolCalls.set(id, record);
     this.pendingProviderToolCalls += 1;
-    const agentTurn: AgentTurn | undefined = this.isAgentTurnEnabled && call.name === "continue_hermes_conversation"
+    const agentTurn: AgentTurn | undefined = !isBlockedNoticeTool && this.isAgentTurnEnabled && call.name === "continue_hermes_conversation"
       && !this.isHermesMusicBlocked(call.name)
       ? {
           call, record, abort: new AbortController(),
@@ -2266,7 +2287,10 @@ export class LiveGatewaySession {
         }
         let response: Record<string, unknown>;
         try {
-          if (isDirectMusicTool(call.name)) {
+          if (isBlockedNoticeTool || (isNoticeTurn &&
+              (this.isObsoleteToolCall(record) || this.notificationSpeech !== notice || !this.isAllowedNoticeTool(call, notice)))) {
+            response = { ok: false, code: "notification_read_only", error: "Wait for new user input before using other tools." };
+          } else if (isDirectMusicTool(call.name)) {
             response = await this.executeMusicTool(call.name, call, record, receivedAt, callEpoch);
           } else if (this.isHermesMusicBlocked(call.name)) {
             response = { ok: false, code: "previous_command_unconfirmed", error: "A music command may already have run. Check its status before delegating." };
@@ -2572,6 +2596,7 @@ export class LiveGatewaySession {
     if (this.deviceAbortTimer && event.type !== "ducking_speech_activity") {
       if (event.type !== "conversation_input_started") return;
       this.providerInputRevision++;
+      this.isAwaitingNoticeUserInput = false;
       this.userSpeaking = true;
       this.voiceHistory?.accept(event);
       this.finishDeviceAbort(true);
@@ -2680,6 +2705,7 @@ export class LiveGatewaySession {
     }
     if (event.type === "conversation_input_started") {
       this.providerInputRevision++;
+      this.isAwaitingNoticeUserInput = false;
       this.isAwaitingRecoveryInput = false;
       if (this.isAgentStreaming()) this.hasStreamingVoiceActivity = true;
       this.voiceHistory?.accept(event);
@@ -3177,6 +3203,8 @@ export class LiveGatewaySession {
     };
     if (this.deps.config.realtime.provider === "gemini") {
       speech.delivered = new Promise((resolve) => { speech.confirmDelivery = resolve; });
+      // The gate outlives speech completion and late tool calls until new input.
+      this.isAwaitingNoticeUserInput = true;
     }
     this.notificationSpeech = speech;
     this.audioDucking?.prepareNotification();
@@ -3316,6 +3344,7 @@ export class LiveGatewaySession {
         this.reportRecoveryInputLoss(requestId);
       } else if (beginsResponse) {
         this.isAwaitingRecoveryInput = false;
+        this.isAwaitingNoticeUserInput = false;
       }
     } catch (error) {
       if (beginsResponse) this.providerResponseActive = false;

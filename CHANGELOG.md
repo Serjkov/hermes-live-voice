@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Keep Gemini's injected task notices read-only until new user input, including when notice playback ends or is interrupted.
 - Treat fresh tool calls on resumed Gemini connections normally, while keeping inherited calls fenced against replay.
 - Block new Hermes delegation while a prior interactive stop is unconfirmed in either the current or a replacement voice connection.
 - Guard unconfirmed Direct Music writes across separate voice connections until their outcome is checked or the user confirms a retry.
