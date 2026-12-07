@@ -80,7 +80,9 @@ describe("realtime supervisor instruction", () => {
   it.each([false, true])("separates agent acknowledgement and result-offer policies in compact=%s", (compact) => {
     const options = { bound: true, backgroundSpeech: true, agentTurn: true };
     const prompt = buildSystemInstruction(notificationToken, false, options, compact);
-    expect(prompt).toContain("say one short phrase specific to the request, then wait quietly");
+    expect(prompt).toContain("give one brief acknowledgement after calling, end that turn and wait quietly");
+    expect(prompt).toContain("Barge-in stops speech; Hermes keeps working");
+    expect(prompt).toContain("action=cancel with the exact active agent_request_id");
     expect(prompt).toContain("Convey the final answer automatically, once");
     expect(prompt).not.toContain("Convey new fragments");
     expect(prompt).toContain("offer_action=read");

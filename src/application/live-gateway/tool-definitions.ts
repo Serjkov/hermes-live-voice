@@ -25,12 +25,14 @@ const HERMES_LIVE_TOOL_DEFINITIONS = [
   },
   {
     name: "get_agent_turn_status",
-    description: "Read the current or most recent interactive Hermes request, or look up an exact recent request ID. Does not start, stop, or resume work. Reports execution and voice delivery separately.",
+    description: "Check interactive Hermes execution and voice delivery, read a retained result, or request cancellation of an exact active request on clear user intent.",
     parametersJsonSchema: {
       type: "object",
       additionalProperties: false,
       properties: {
         agent_request_id: { type: "string", description: "Exact Agent request ID previously returned by the gateway. Omit for the current or latest request." },
+        include_output: { type: "boolean", description: "Return the retained answer or error when the user asks for the result." },
+        action: { type: "string", enum: ["cancel"], description: "Request cancellation only on clear user intent. Requires the exact active agent_request_id; stopping is not confirmation." },
       },
     },
   },

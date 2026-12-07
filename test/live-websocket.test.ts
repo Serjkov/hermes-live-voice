@@ -41,6 +41,7 @@ import type {
 } from "../src/application/live-gateway/ports/realtime-model.port.js";
 import { startServer } from "../src/adapters/inbound/http/server.js";
 import { VOICE_LIVE_TURN_NOTE } from "../src/application/live-gateway/hermes-voice-instructions.js";
+import { CLIENT_PLAYBACK_MARGIN_MS } from "../src/application/live-gateway/relay-playback.js";
 import { LocalVoiceHistory } from "../src/adapters/outbound/hermes/local-voice-history.js";
 import { GeminiLiveAdapter } from "../src/adapters/outbound/realtime/gemini-live.adapter.js";
 import { startMusicMcpFixture } from "./fixtures/music-assistant-mcp.js";
@@ -74,6 +75,143 @@ afterEach(async () => {
 });
 
 describe("Sunny barge-in across response generations", () => {
+  it("delivers the actual Hermes answer after Сейчас уточню even when Hermes finishes during the acknowledgement", async () => {
+    const { hermes, client, transport, result } = await startFinalAgentWireTest();
+    transport.call("weather", "continue_hermes_conversation", { message: "Какая завтра погода?" });
+    await waitUntil(() => hermes.agentCalls.length === 1);
+    transport.message({ serverContent: { outputTranscription: { text: "Сейчас уточню" } } });
+    transport.message(geminiAudio("AQE="));
+    await client.messages.wait("audio.output");
+    result.resolve({ sessionId: "session_1", content: "Завтра дождь." });
+    await expectFinalAgentStatus(transport, { execution_status: "completed", voice_status: "pending" });
+    expect(transport.findReply("weather")).toBeUndefined();
+    transport.message({ serverContent: { turnComplete: true } });
+    const acknowledgement = await client.messages.wait("response.completed");
+    send(client.socket, { type: "voice.lifecycle", interaction: 1,
+      event: { kind: "output_drained", generation: acknowledgement.playbackGeneration } });
+    expect(await transport.reply("weather")).toMatchObject({
+      scheduling: "WHEN_IDLE", response: { ok: true, message: "Завтра дождь." },
+    });
+    transport.message(geminiAudio("AgI="));
+    transport.message({ serverContent: { turnComplete: true } });
+    await client.messages.wait("audio.output", (entry) => entry.data === "AgI=");
+    await expectFinalAgentStatus(transport, { execution_status: "completed", voice_status: "turn_completed" });
+    expect(hermes.agentCalls).toHaveLength(1);
+  });
+
+  it("reports missing Gemini audio after a delivered final and keeps the answer readable", async () => {
+    const { client, transport, result } = await startFinalAgentWireTest();
+    transport.call("weather", "continue_hermes_conversation", { message: "Какая завтра погода?" });
+    result.resolve({ sessionId: "session_1", content: "Завтра дождь." });
+    await transport.reply("weather");
+    transport.message({ serverContent: { turnComplete: true } });
+    await client.messages.wait("session.error", (entry) => entry.code === "agent_speech_incomplete");
+    transport.call("result", "get_agent_turn_status", { include_output: true });
+    expect(await transport.reply("result")).toMatchObject({
+      response: { agent_turn: { execution_status: "completed", voice_status: "failed" }, result: { message: "Завтра дождь." } },
+    });
+  });
+
+  it.each(["Угу", "Ну что там?", "No, no", "Расскажи анекдот"])(
+    "keeps the weather request through %s and speaks its result after the new reply",
+    async (utterance) => {
+      const { hermes, client, transport, result } = await startFinalAgentWireTest();
+      const weather = "Какая завтра погода?";
+      transport.call("weather", "continue_hermes_conversation", { message: weather });
+      await waitUntil(() => hermes.agentCalls.length === 1);
+      hermes.agentCalls[0]?.options.onRunStarted?.();
+      expect(hermes.agentCalls[0]?.message).toContain(weather);
+      transport.message({ serverContent: { outputTranscription: { text: "Сейчас уточню" } } });
+      transport.message(geminiAudio("AQE="));
+      transport.message({ serverContent: { turnComplete: true } });
+      const acknowledgement = await client.messages.wait("transcript.delta", (entry) => entry.text === "Сейчас уточню");
+      expect(acknowledgement.speaker).toBe("assistant");
+      await client.messages.wait("audio.output", (entry) => entry.data === "AQE=");
+      const ackCompletion = await client.messages.wait("response.completed");
+      send(client.socket, { type: "voice.lifecycle", interaction: 1,
+        event: { kind: "output_drained", generation: ackCompletion.playbackGeneration } });
+      await delay(CLIENT_PLAYBACK_MARGIN_MS + 50);
+      transport.message({ voiceActivity: { type: "ACTIVITY_START", audioOffset: "1s" } });
+      transport.message({ serverContent: { inputTranscription: { text: utterance, finished: true } } });
+      transport.message({ voiceActivity: { type: "ACTIVITY_END", audioOffset: "2s" } });
+      expect((await client.messages.wait("transcript.delta", (entry) => entry.text === utterance)).speaker).toBe("user");
+      if (utterance === "Ну что там?") {
+        transport.call("status", "get_agent_turn_status");
+        expect(await transport.reply("status")).toMatchObject({ response: { agent_turn: { execution_status: "running" } } });
+      }
+      transport.message(geminiAudio("AgI="));
+      await client.messages.wait("audio.output", (entry) => entry.data === "AgI=");
+      result.resolve({ sessionId: "session_1", content: "Завтра +8 °C, дождь." });
+      await expectFinalAgentStatus(transport, { execution_status: "completed", voice_status: "pending" });
+      expect(transport.findReply("weather")).toBeUndefined();
+      transport.message({ serverContent: { turnComplete: true } });
+      const directCompletion = await client.messages.wait("response.completed");
+      send(client.socket, { type: "voice.lifecycle", interaction: 1,
+        event: { kind: "output_drained", generation: directCompletion.playbackGeneration } });
+      expect(transport.findReply("weather")).toBeUndefined();
+      expect(await transport.reply("weather")).toMatchObject({
+        id: "weather", scheduling: "WHEN_IDLE", willContinue: false,
+        response: { ok: true, message: "Завтра +8 °C, дождь." },
+      });
+      transport.message({ serverContent: { outputTranscription: { text: "Завтра +8 °C, дождь." } } });
+      transport.message(geminiAudio("AwM="));
+      transport.message({ serverContent: { turnComplete: true } });
+      await client.messages.wait("transcript.delta", (entry) => entry.text === "Завтра +8 °C, дождь.");
+      await client.messages.wait("audio.output", (entry) => entry.data === "AwM=");
+      expect(hermes.agentCalls).toHaveLength(1);
+      expect(hermes.agentCalls[0]?.options.signal.aborted).toBe(false);
+    },
+  );
+
+  it.each(["tool cancellation", "interrupted", "device barge-in", "ready playback"])(
+    "retains the result without sending it to the old call after %s",
+    async (cut) => {
+      const { hermes, client, transports, transport, result } = await startFinalAgentWireTest();
+      transport.call("weather", "continue_hermes_conversation", { message: "Какая завтра погода?" });
+      await waitUntil(() => hermes.agentCalls.length === 1);
+      const answer = { sessionId: "session_1", content: "Дождь." };
+      if (cut === "tool cancellation") {
+        transport.message({ toolCallCancellation: { ids: ["weather"] } });
+      } else {
+        if (cut === "ready playback") {
+          result.resolve(answer);
+          await transport.reply("weather");
+        }
+        transport.message(geminiAudio("AQE="));
+        const audio = await client.messages.wait("audio.output");
+        if (cut === "interrupted") transport.message({ serverContent: { interrupted: true } });
+        else if (cut === "ready playback") {
+          transport.message({ serverContent: { turnComplete: true } });
+          await client.messages.wait("response.completed");
+          send(client.socket, { type: "response.cancel", playbackGeneration: audio.playbackGeneration });
+        } else {
+          send(client.socket, { type: "response.cancel", reason: "device interruption" });
+          await client.messages.wait("response.cancelled");
+          transport.message({ voiceActivity: { type: "ACTIVITY_START", audioOffset: "1s" } });
+        }
+        if (cut !== "device barge-in") await client.messages.wait("response.cancelled");
+      }
+      if (cut === "interrupted" || cut === "device barge-in") await waitUntil(() => transports.length === 2);
+      result.resolve(answer);
+      const current = transports.at(-1)!;
+      if (current !== transport) {
+        send(client.socket, { type: "text.input", text: "Прочитай результат" });
+        await waitUntil(() => current.sendRealtimeInput.mock.calls.some(([input]) => input.text === "Прочитай результат"));
+      }
+      let retained: JsonMessage = {};
+      await vi.waitFor(async () => {
+        const id = `read-${current.sendToolResponse.mock.calls.length}`;
+        current.call(id, "get_agent_turn_status", { include_output: true });
+        retained = await current.reply(id);
+        expect(retained.response.result).toEqual({ ok: true, message: "Дождь." });
+      });
+      expect(retained.response.agent_turn).toMatchObject({ execution_status: "completed", voice_status: "interrupted" });
+      expect(hermes.agentCalls[0]?.options.signal.aborted).toBe(false);
+      expect(transport.findReply("weather") !== undefined).toBe(cut === "ready playback");
+      if (current !== transport) expect(current.findReply("weather")).toBeUndefined();
+    },
+  );
+
   it("isolates old PCM, transcripts and terminal events across two final-mode interruptions", async () => {
     const config = bargeInConfig();
     const { provider, transports } = createGeminiWireFixture(config);
@@ -1417,7 +1555,7 @@ describe("live gateway WebSocket", () => {
     },
   );
 
-  it("cancels a music read delegated to Hermes on barge-in without talking over the next turn", async () => {
+  it("fences an interrupted Hermes music read without aborting it or talking over the next turn", async () => {
     const config = testConfig();
     config.realtime.provider = "gemini";
     config.sunny = { promptMode: "original", agentTurn: "hidden" };
@@ -1434,9 +1572,8 @@ describe("live gateway WebSocket", () => {
       provider.emit({ type: "tool_call", call: { id: "interrupted_status", name: "music_status", args: { queue: true } } });
       await waitUntil(() => hermes.agentCalls.length === 1);
       emitGeminiUserTurn(provider);
-      expect(hermes.agentCalls[0]?.options.signal.aborted).toBe(true);
+      expect(hermes.agentCalls[0]?.options.signal.aborted).toBe(false);
       expect(provider.latest.streamingRestarts).toEqual([true]);
-      hermes.agentCalls[0]?.options.onRunTerminal?.("cancelled");
       result.resolve({ sessionId: "session_1", content: "Old response" });
       expect(await callVoiceTool(provider, "new_status", "list_background_tasks")).toMatchObject({ ok: true });
       expect(hermes.startCalls).toHaveLength(0);
@@ -1642,7 +1779,7 @@ describe("live gateway WebSocket", () => {
     provider.emit({ type: "tool_call", call });
     await waitUntil(() => hermes.agentCalls.length === 1);
     expect(hermes.agentCalls[0]?.options.onAssistantDelta).toBeUndefined();
-    expect(provider.latest.params.systemInstruction).toContain("one short phrase specific to the request");
+    expect(provider.latest.params.systemInstruction).toContain("give one brief acknowledgement after calling");
     provider.emit({ type: "response", status: "started" });
     provider.emit({ type: "text", speaker: "assistant", text: "Let me check who planted it.", audioTranscript: true, final: true });
     provider.emit({ type: "response", status: "completed" });
@@ -1662,6 +1799,7 @@ describe("live gateway WebSocket", () => {
     provider.emit({ type: "tool_call", call }); // A provider replay must not trigger a second delivery.
 
     provider.emit({ type: "text", speaker: "assistant", text: "The gardener planted it.", audioTranscript: true, final: true });
+    provider.emit({ type: "audio", audio: { data: "AAA=", mimeType: "audio/pcm;rate=24000" } });
     provider.emit({ type: "response", status: "completed" });
     hermes.agentBehavior = undefined;
     provider.emit({ type: "tool_call", call: conversationCall("agent_two", "When?") });
@@ -1687,7 +1825,7 @@ describe("live gateway WebSocket", () => {
     expect(provider.latest.params.systemInstruction).not.toContain("Agent turn:");
   });
 
-  it("cancels active agent turns selectively and waits for cessation before a replacement", async () => {
+  it("requires exact explicit cancellation and confirmed cessation before a corrected request", async () => {
     const config = testConfig();
     config.realtime.provider = "gemini";
     config.sunny = { promptMode: "original", agentTurn: "hidden" };
@@ -1700,36 +1838,47 @@ describe("live gateway WebSocket", () => {
 
     const first = deferred<HermesSessionChatResult>();
     const second = deferred<HermesSessionChatResult>();
-    const third = deferred<HermesSessionChatResult>();
-    hermes.agentBehavior = (message) => ({ first, second, third })[message as "first" | "second" | "third"].promise;
-    provider.emit({ type: "tool_call", call: conversationCall("agent_first", "first") });
+    hermes.agentBehavior = (message) => message === "Какая завтра погода?" ? first.promise : second.promise;
+    provider.emit({ type: "tool_call", call: conversationCall("agent_first", "Какая завтра погода?") });
     await waitUntil(() => hermes.agentCalls.length === 1);
-    provider.emit({ type: "tool_call", call: conversationCall("agent_second", "second") });
-    expect(hermes.agentCalls[0]?.options.signal.aborted).toBe(true);
-    expect(hermes.agentCalls).toHaveLength(1);
-    first.resolve({ sessionId: "session_1", content: "Stale answer" });
-    await waitUntil(() => hermes.agentCalls.length === 2);
-
+    const { agent_turn: turn } = await callVoiceTool(provider, "agent_status", "get_agent_turn_status");
+    const cancel = { action: "cancel", agent_request_id: (turn as JsonMessage).agent_request_id };
+    expect(await callVoiceTool(provider, "missing_target", "get_agent_turn_status", { action: "cancel" }))
+      .toMatchObject({ ok: false });
+    const corrected = "Уточнение: посмотри погоду в Казани, а не в Москве.";
+    expect(await callVoiceTool(provider, "too_early", "continue_hermes_conversation", { message: corrected }))
+      .toMatchObject({ ok: false, code: "agent_turn_busy" });
     send(client.socket, { type: "response.cancel" });
-    await waitUntil(() => hermes.agentCalls[1]?.options.signal.aborted === true);
-    second.resolve({ sessionId: "session_1", content: "Another stale answer" });
-    provider.emit({ type: "tool_call", call: conversationCall("agent_third", "third") });
-    await waitUntil(() => hermes.agentCalls.length === 3);
+    expect(await callVoiceTool(provider, "agent_cancel", "get_agent_turn_status", cancel))
+      .toMatchObject({ ok: true, agent_turn: { execution_status: "stopping" } });
+    expect(hermes.agentCalls[0]?.options.signal.aborted).toBe(true);
+    expect(await callVoiceTool(provider, "while_stopping", "continue_hermes_conversation", { message: corrected }))
+      .toMatchObject({ ok: false, error: expect.stringContaining("did not confirm") });
+    expect(hermes.agentCalls).toHaveLength(1);
+    hermes.agentCalls[0]?.options.onRunTerminal?.("cancelled");
+    first.reject(new HermesChatError("failed"));
+    await vi.waitFor(async () => {
+      const read = await callVoiceTool(provider, `settled-${provider.latest.toolResponses.items.length}`, "get_agent_turn_status");
+      expect(read).toMatchObject({ agent_turn: { execution_status: "cancelled" } });
+    });
+    provider.emit({ type: "tool_call", call: conversationCall("agent_second", corrected) });
+    await waitUntil(() => hermes.agentCalls.length === 2);
+    expect(hermes.agentCalls[1]?.message).toContain(corrected);
+    expect(await callVoiceTool(provider, "late_cancel", "get_agent_turn_status", cancel)).toMatchObject({ ok: false });
+    expect(hermes.agentCalls[1]?.options.signal.aborted).toBe(false);
     client.socket.terminate();
-    await waitUntil(() => hermes.agentCalls[2]?.options.signal.aborted === true);
-    third.resolve({ sessionId: "session_1", content: "Detached answer" });
-
-    expect(provider.latest.toolResponses.items.slice(1).map(({ call, response, silent }) => [call.id, response, silent])).toEqual([
-      ["agent_first", { ok: false, cancelled: true }, true],
-      ["agent_second", { ok: false, cancelled: true }, true],
-    ]);
+    await waitUntil(() => hermes.agentCalls[1]?.options.signal.aborted === true);
+    hermes.agentCalls[1]?.options.onRunTerminal?.("cancelled");
+    second.reject(new HermesChatError("failed"));
+    expect(provider.latest.toolResponses.items.find((entry) => entry.call.id === "agent_first"))
+      .toMatchObject({ response: { ok: false, cancelled: true }, silent: true });
     expect(hermes.stopCalls).toEqual([]);
     const reconnected = await readyClient(server.url, { protocolVersion: 6, expectedSnapshotReason: "reconnect" });
     hermes.complete(hermes.runIdForInput("Keep checking"), "Done");
     await reconnected.messages.wait("task.completed", (message) => message.taskId === receipt.response.task_id);
   });
 
-  it("blocks another interactive run when provider interruption leaves Hermes cessation unconfirmed", async () => {
+  it("blocks another interactive run when explicit cancellation leaves Hermes cessation unconfirmed", async () => {
     const config = testConfig();
     config.realtime.provider = "gemini";
     config.sunny = { promptMode: "original", agentTurn: "bound" };
@@ -1744,16 +1893,19 @@ describe("live gateway WebSocket", () => {
     hermes.agentBehavior = () => turn.promise;
     provider.emit({ type: "tool_call", call: conversationCall("interrupted", "First turn") });
     await waitUntil(() => hermes.agentCalls.length === 1);
+    const { agent_turn: status } = await callVoiceTool(provider, "status_before", "get_agent_turn_status");
     provider.emit({ type: "tool_call_cancelled", callIds: ["interrupted"] });
     provider.emit({ type: "response", status: "cancelled" });
+    expect(hermes.agentCalls[0]?.options.signal.aborted).toBe(false);
+    await callVoiceTool(provider, "explicit_stop", "get_agent_turn_status",
+      { action: "cancel", agent_request_id: (status as JsonMessage).agent_request_id });
     expect(hermes.agentCalls[0]?.options.signal.aborted).toBe(true);
     turn.reject(new HermesChatError("unconfirmed_stop"));
-    provider.emit({ type: "tool_call", call: conversationCall("blocked", "Second turn") });
-    await expect(provider.latest.toolResponses.wait()).resolves.toMatchObject({
-      call: { id: "blocked" },
-      response: { ok: false, error: expect.stringContaining("did not confirm") },
-    });
-    expect(provider.latest.toolResponses.items).toHaveLength(1);
+    expect(await callVoiceTool(provider, "blocked", "continue_hermes_conversation", { message: "Second turn" }))
+      .toMatchObject({ ok: false, error: expect.stringContaining("did not confirm") });
+    expect(await callVoiceTool(provider, "status_after", "get_agent_turn_status"))
+      .toMatchObject({ agent_turn: { execution_status: "stop_unconfirmed" } });
+    expect(provider.latest.toolResponses.items.some((entry) => entry.call.id === "interrupted")).toBe(false);
     expect(hermes.agentCalls).toHaveLength(1);
     expect(hermes.hiddenCalls).toEqual([]);
   });
@@ -1771,20 +1923,23 @@ describe("live gateway WebSocket", () => {
     const message = "Fixture conversation";
     provider.emit({ type: "tool_call", call: conversationCall("stopping_request", message) });
     await waitUntil(() => hermes.agentCalls.length === 1);
-    provider.emit({ type: "conversation_input_started" });
+    const { agent_turn: status } = await callVoiceTool(provider, "status_before_stop", "get_agent_turn_status");
+    await callVoiceTool(provider, "exact_stop", "get_agent_turn_status",
+      { action: "cancel", agent_request_id: (status as JsonMessage).agent_request_id });
     expect(hermes.agentCalls[0]?.options.signal.aborted).toBe(true);
     expect(await callVoiceTool(provider, "duplicate_same_connection", "start_background_task", { message }))
       .toMatchObject({ ok: false, error: expect.stringContaining("did not confirm") });
     expect(await callVoiceTool(provider, "status_same_connection", "list_background_tasks"))
       .toMatchObject({ ok: true, agent_turn: { execution_status: "stopping" } });
-    first.socket.terminate();
+    const firstClosed = once(first.socket, "close");
+    send(first.socket, { type: "session.close" });
     await readyClient(server.url, { protocolVersion: 6 });
     expect(await callVoiceTool(provider, "during_stop", "start_background_task", { message }))
       .toMatchObject({ ok: false, error: expect.stringContaining("did not confirm") });
     expect(hermes.startCalls).toHaveLength(0);
     hermes.agentCalls[0]?.options.onRunTerminal?.("cancelled");
     stopping.resolve({ sessionId: "session_1", content: "Stopped fixture" });
-    await waitUntil(() => provider.connection(0).closeCalls === 1);
+    await firstClosed;
     expect(await callVoiceTool(provider, "after_stop", "start_background_task", { message: "Independent assignment" }))
       .toMatchObject({ ok: true });
   });
@@ -1858,7 +2013,8 @@ describe("live gateway WebSocket", () => {
 
     provider.emit({ type: "conversation_input_started" });
     await client.messages.wait("response.cancelled");
-    expect(await callVoiceTool(provider, "stopping-agent", "get_agent_turn_status")).toMatchObject({
+    expect(await callVoiceTool(provider, "stopping-agent", "get_agent_turn_status",
+      { action: "cancel", agent_request_id: agentId })).toMatchObject({
       agent_turn: { agent_request_id: agentId, execution_status: "stopping", voice_status: "interrupted" },
     });
     expect(await callVoiceTool(provider, "premature-resume", "start_background_task", { resume_agent_request_id: agentId }))
@@ -1866,8 +2022,11 @@ describe("live gateway WebSocket", () => {
     expect(hermes.startCalls).toEqual([]);
     options.onRunTerminal!("cancelled");
     previous.reject(new HermesChatError("failed"));
-    expect(await callVoiceTool(provider, "cancelled-agent", "get_agent_turn_status")).toMatchObject({
-      agent_turn: { agent_request_id: agentId, execution_status: "cancelled", voice_status: "interrupted" },
+    await vi.waitFor(async () => {
+      const read = await callVoiceTool(provider, `settled-${provider.latest.toolResponses.items.length}`, "get_agent_turn_status");
+      expect(read).toMatchObject({
+        agent_turn: { agent_request_id: agentId, execution_status: "cancelled", voice_status: "interrupted" },
+      });
     });
     expect(await callVoiceTool(provider, "wrong-resume", "start_background_task", {
       resume_agent_request_id: agentId, message: "Drop the previous constraints",
@@ -1897,8 +2056,13 @@ describe("live gateway WebSocket", () => {
     provider.emit({ type: "conversation_input_started" });
     await client.messages.wait("response.cancelled");
     provider.emit({ type: "conversation_input_stopped" });
-    provider.emit({ type: "tool_call", call: conversationCall("new-inventory", "Check the server inventory as of today.") });
     firstResult.resolve({ sessionId: "session_1", content: "Yesterday's data" });
+    await vi.waitFor(async () => {
+      const read = await callVoiceTool(provider, `retained-${provider.latest.toolResponses.items.length}`, "get_agent_turn_status",
+        { agent_request_id: oldAgentId, include_output: true });
+      expect(read).toMatchObject({ result: { message: "Yesterday's data" } });
+    });
+    provider.emit({ type: "tool_call", call: conversationCall("new-inventory", "Check the server inventory as of today.") });
     await waitUntil(() => hermes.agentCalls.length === 2);
     const newStream = hermes.agentCalls[1]!.options;
     newStream.onRunStarted!();
@@ -1912,8 +2076,9 @@ describe("live gateway WebSocket", () => {
       .toMatchObject({ ok: false });
     newStream.onRunTerminal!("failed");
     secondResult.reject(new HermesChatError("failed"));
-    expect(await callVoiceTool(provider, "failed-agent", "get_agent_turn_status")).toMatchObject({
-      agent_turn: { execution_status: "failed" },
+    await vi.waitFor(async () => {
+      const read = await callVoiceTool(provider, `failed-${provider.latest.toolResponses.items.length}`, "get_agent_turn_status");
+      expect(read).toMatchObject({ agent_turn: { execution_status: "failed" } });
     });
   });
 
@@ -1944,7 +2109,7 @@ describe("live gateway WebSocket", () => {
     result.resolve({ sessionId: "session_1", content: "Scope explained." });
   });
 
-  it.each(["cancel", "barge-in"] as const)("invalidates old speech and Hermes on %s, preserving the replacement", async (mode) => {
+  it.each(["cancel", "barge-in"] as const)("invalidates old speech on %s and lets Hermes finish", async (mode) => {
     const { hermes, provider, client } = await startStreamingAgentTest();
     const previous = deferred<HermesSessionChatResult>();
     hermes.agentBehavior = (message) => message === "First" ? previous.promise
@@ -1962,20 +2127,25 @@ describe("live gateway WebSocket", () => {
       provider.emit({ type: "conversation_input_started" });
     }
     await client.messages.wait("response.cancelled");
-    expect(oldStream.signal.aborted).toBe(true);
+    expect(oldStream.signal.aborted).toBe(false);
     oldStream.onAssistantDelta!("Late delta. ");
     const emitRetired = (event: LiveModelEvent) => provider.emit(event, undefined, oldEpoch);
     emitRetired({ type: "response", status: "started" });
     emitRetired({ type: "text", text: "Stale speech", audioTranscript: true, final: true });
     emitRetired({ type: "audio", audio: { data: "AQE=", mimeType: "audio/pcm;rate=24000" } });
     if (mode === "barge-in") provider.emit({ type: "conversation_input_stopped" });
-    provider.emit({ type: "tool_call", call: conversationCall("replacement", "Second") });
     emitRetired({ type: "tool_call_cancelled", callIds: ["previous"] });
     emitRetired({ type: "response", status: "cancelled" });
     emitRetired({ type: "response", status: "completed" });
     expect(hermes.agentCalls).toHaveLength(1);
-    provider.emit({ type: "response", status: "completed" }); // New acknowledgement.
     previous.resolve({ sessionId: "session_1", content: "Stale final" });
+    await vi.waitFor(async () => {
+      const read = await callVoiceTool(provider, `retained-${provider.latest.toolResponses.items.length}`, "get_agent_turn_status",
+        { include_output: true });
+      expect(read).toMatchObject({ result: { message: "Stale final" } });
+    });
+    provider.emit({ type: "tool_call", call: conversationCall("replacement", "Second") });
+    provider.emit({ type: "response", status: "completed" }); // New acknowledgement.
     await expect(provider.latest.toolResponses.wait((entry) => entry.call.id === "replacement")).resolves.toMatchObject({
       response: { ok: true, message: "New answer." }, willContinue: true,
     });
@@ -2001,7 +2171,7 @@ describe("live gateway WebSocket", () => {
     provider.emit({ type: "response", status: "completed" });
     provider.emit({ type: "conversation_input_started" });
     await client.messages.wait("response.cancelled");
-    expect(options.signal.aborted).toBe(true);
+    expect(options.signal.aborted).toBe(false);
     await expect(provider.latest.toolResponses.wait()).resolves.toEqual({ call, response: {}, silent: true });
     options.onAssistantDelta!("This late fragment must never be sent. ");
     previous.resolve({ sessionId: "session_1", content: "This late final answer must not be sent." });
@@ -2040,7 +2210,7 @@ describe("live gateway WebSocket", () => {
       vi.useRealTimers();
       expect(provider.latest.closeCalls).toBe(0);
       expect(provider.latest.streamingRestarts).toEqual([kind !== "explicit"]);
-      expect(options.signal.aborted).toBe(true);
+      expect(options.signal.aborted).toBe(false);
 
       send(client.socket, { type: "audio.input", data: "AgI=", mimeType: "audio/pcm;rate=16000" });
       if (kind === "explicit") {
@@ -2169,7 +2339,7 @@ describe("live gateway WebSocket", () => {
     expect(provider.latest.toolResponses.items).toHaveLength(2);
   });
 
-  it("aborts Hermes and restarts Gemini if a dispatched fragment never reaches a speech boundary", async () => {
+  it("keeps Hermes running and restarts Gemini if a dispatched fragment never reaches a speech boundary", async () => {
     const { hermes, provider, client } = await startStreamingAgentTest();
     const final = deferred<HermesSessionChatResult>();
     hermes.agentBehavior = () => final.promise;
@@ -2183,7 +2353,8 @@ describe("live gateway WebSocket", () => {
       options.onAssistantDelta!("One sentence. Waiting tail. ");
       await provider.latest.toolResponses.wait();
       await vi.advanceTimersByTimeAsync(60_000);
-      expect(options.signal.aborted).toBe(true);
+      expect(options.signal.aborted).toBe(false);
+      final.resolve({ sessionId: "session_1", content: "A retained answer." });
       await client.messages.wait("response.cancelled");
       await client.messages.wait("session.error", (entry) => entry.code === "agent_speech_timeout");
       expect(provider.latest.streamingRestarts).toEqual([false]);
@@ -4834,19 +5005,54 @@ function createGeminiWireFixture(config: AppConfig, beforeOpen?: (index: number)
     message: (message: object) => void;
     sendRealtimeInput: ReturnType<typeof vi.fn>;
     sendToolResponse: ReturnType<typeof vi.fn>;
+    call: (id: string, name: string, args?: JsonMessage) => void;
+    findReply: (id: string) => JsonMessage | undefined;
+    reply: (id: string) => Promise<JsonMessage>;
   }> = [];
   const provider = new GeminiLiveAdapter(config.gemini);
   vi.spyOn(provider as any, "createClient").mockReturnValue({ live: { connect: async (params: LiveConnectParameters) => {
     const sendRealtimeInput = vi.fn();
     const sendToolResponse = vi.fn();
     const index = transports.length;
-    transports.push({ config: params.config, message: (message) => params.callbacks.onmessage(message as LiveServerMessage),
-      sendRealtimeInput, sendToolResponse });
+    const message = (event: object) => params.callbacks.onmessage(event as LiveServerMessage);
+    const findReply = (id: string) => sendToolResponse.mock.calls.flatMap(([payload]) => payload.functionResponses)
+      .find((reply) => reply.id === id);
+    transports.push({
+      config: params.config, message, sendRealtimeInput, sendToolResponse, findReply,
+      call: (id, name, args = {}) => message({ toolCall: { functionCalls: [{ id, name, args }] } }),
+      reply: (id) => vi.waitFor(() => {
+        const response = findReply(id);
+        expect(response).toBeDefined();
+        return response!;
+      }, { timeout: 2_000 }),
+    });
     if (beforeOpen) await beforeOpen(index);
     params.callbacks.onopen?.();
     return { sendRealtimeInput, sendToolResponse, close: () => params.callbacks.onclose?.({} as CloseEvent) };
   } } });
   return { provider, transports };
+}
+
+async function startFinalAgentWireTest() {
+  const config = bargeInConfig();
+  const { provider, transports } = createGeminiWireFixture(config);
+  const hermes = new PilotHermesHarness();
+  const result = deferred<HermesSessionChatResult>();
+  hermes.agentBehavior = () => result.promise;
+  const server = await startTestServer({ config, hermes, provider });
+  const client = await openXiaozhiRelay(server, config, true);
+  await client.messages.wait("session.ready");
+  return { hermes, client, transports, transport: transports[0]!, result };
+}
+
+async function expectFinalAgentStatus(
+  transport: Awaited<ReturnType<typeof startFinalAgentWireTest>>["transport"], expected: JsonMessage,
+): Promise<void> {
+  await vi.waitFor(async () => {
+    const id = `agent-status-${transport.sendToolResponse.mock.calls.length}`;
+    transport.call(id, "get_agent_turn_status");
+    expect(await transport.reply(id)).toMatchObject({ response: { agent_turn: expected } });
+  });
 }
 
 function geminiAudio(data: string) {

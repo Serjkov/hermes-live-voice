@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Keep Sunny's interactive Hermes work running through interruptions and Gemini reconnections. Support explicit cancellation and retained result reads; defer valid final answers until the voice channel is free.
 - Clarify Sunny's mixed-request routing, language preferences, verified music outcomes, and result reading; keep instruction setup diagnostics content-free and label the Dashboard prompt example.
 - Keep music status fallback in the current conversation when a safe interactive Hermes route is enabled; never enqueue a background status check automatically.
 - Keep Gemini's injected task notices read-only until new user input, including when notice playback ends or is interrupted.
