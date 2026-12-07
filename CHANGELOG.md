@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Guard unconfirmed Direct Music writes across separate voice connections until their outcome is checked or the user confirms a retry.
 - Add opt-in Sunny Speaker ID with local CAM++ recognition, Speaker Lab profile import, and per-request voice attribution for Gemini and Hermes.
 - Fence Sunny barge-in across Gemini and the patched Xiaozhi relay, clear unsent TTS independently of Gemini generation, retain VAD-confirmed new speech, and keep interrupted task results available until the relay playback grace has elapsed.
 - Recover Linux task-state ownership after process death without operator unlock, while excluding other gateways and offline writers. Bound shutdown waits and keep legacy lock migration explicit.

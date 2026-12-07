@@ -133,6 +133,8 @@ class MusicOperation {
 export class MusicAssistantAdapter implements PlayerVolumePort {
   private readonly client: DirectMcpClient;
   private readonly operations = new Map<string, Promise<void>>();
+  // A speaker's write can outlive the voice connection that issued it.
+  private readonly pendingMutations = new Map<string, PendingMutation>();
   private readonly pendingFallbacks = new Map<string, number>();
 
   constructor(
@@ -143,7 +145,7 @@ export class MusicAssistantAdapter implements PlayerVolumePort {
   }
 
   createSession(volumePolicy?: VoiceVolumePolicy): DirectMusicSession {
-    const context: MusicContext = { selectionRevision: 0, pending: new Map(), handoffs: new Set() };
+    const context: MusicContext = { selectionRevision: 0, pending: this.pendingMutations, handoffs: new Set() };
     return {
       execute: (tool, args, signal, requireDelivery) => this.execute(tool, args, context, signal, volumePolicy, requireDelivery),
       setDevicePlayer: (playerId) => { context.devicePlayer = playerId; },

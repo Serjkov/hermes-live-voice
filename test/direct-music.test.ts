@@ -90,6 +90,27 @@ describe("Direct music configuration", () => {
 });
 
 describe("Music Assistant over Streamable HTTP", () => {
+  it.each([false, true])("guards a relative write across voice connections (lost MCP response: %s)", async (lostResponse) => {
+    const { adapter, fixture, signal } = await setup({ defaultPlayer: "speaker_a", timeoutMs: 250 });
+    const first = adapter.createSession();
+    const request = { action: "up", level: 5 };
+    const write = "volume_volume_set";
+    if (lostResponse) fixture.switches.hangTool = write;
+    expect((await first.execute("music_volume", request, signal, true)).response)
+      .toMatchObject(lostResponse ? { code: "outcome_unknown" } : { confirmed: true });
+
+    fixture.switches.hangTool = "";
+    const second = adapter.createSession();
+    expect(second.hasUnconfirmedMutation()).toBe(true);
+    expect((await second.execute("music_volume", request, signal, true)).response)
+      .toMatchObject({ code: "previous_command_unconfirmed" });
+    expect(fixture.calls.filter(({ name }) => name === write)).toHaveLength(1);
+    expect((await second.execute("music_status", {}, signal)).response)
+      .toMatchObject({ previous_command_confirmed: true });
+    expect((await second.execute("music_volume", request, signal)).response).toMatchObject({ confirmed: true });
+    expect(fixture.calls.filter(({ name }) => name === write).map(({ args }) => args.level)).toEqual([50, 55]);
+  });
+
   it("searches by exact title, prefers a visible library original, and plays it on the explicitly named speaker", async () => {
     const { call, fixture } = await setup({ token: "fixture-token", defaultPlayer: "speaker_a" });
     const result = await call("music_play", { ...track, player: "кухня", report_result: true });
