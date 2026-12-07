@@ -122,8 +122,14 @@ describe.each([false, true])("durable audio ducking (built-in MCP: %s)", (builti
     const { controller, voice } = await createController();
     const session = activate(controller);
     await vi.waitFor(() => expect(volumeWrites()).toEqual([15]));
+    expect((await voice.execute("music_status", { player: "speaker_a" }, signal)).response).toMatchObject({
+      volume: 15, user_volume: 60, temporary_volume: 15,
+    });
     fixture.switches.deferVolumeWrite = true;
     await session.close();
+    expect((await voice.execute("music_status", { player: "speaker_a" }, signal)).response).toMatchObject({
+      volume: 15, temporary_volume: 15, volume_restore_unconfirmed: true,
+    });
     const request = await voice.execute("music_volume", { player: "speaker_a", action: "down", level: 10 }, signal);
     expect(request.response).toMatchObject({ ok: false, code: "volume_unconfirmed" });
     expect(request.fallbackRequest).toBeUndefined();
@@ -144,6 +150,20 @@ describe.each([false, true])("durable audio ducking (built-in MCP: %s)", (builti
     expect(fixture.catalog.players[0]!.volume_level).toBe(5);
   });
 
+  it("does not duck a speaker added to a group after it was configured", async () => {
+    const { controller } = await createController();
+    const [speaker, leader] = fixture.catalog.players;
+    if (builtin) Object.assign(leader, { is_group: true, group_members: [speaker.name] });
+    else Object.assign(speaker, { synced_to: leader.player_id });
+    const session = activate(controller);
+    await vi.waitFor(() => expect(logger.debug).toHaveBeenCalledWith(
+      "Audio ducking skipped", expect.objectContaining({ reason: "player_grouped" }),
+    ));
+    await session.close();
+    expect(volumeWrites()).toEqual([]);
+    expect(speaker.volume_level).toBe(60);
+  });
+
   it("ducks music started during the turn, then restores it", async () => {
     fixture.catalog.players[0]!.state = "idle";
     const { controller, voice } = await createController();
@@ -151,7 +171,7 @@ describe.each([false, true])("durable audio ducking (built-in MCP: %s)", (builti
     await vi.waitFor(() => expect(logger.debug).toHaveBeenCalledWith(
       "Audio ducking skipped", expect.objectContaining({ reason: "player_not_playing" }),
     ));
-    const result = await voice.execute("music_play", { player: "speaker_a", query: "Californication" }, signal);
+    const result = await voice.execute("music_play", { player: "speaker_a", query: "Californication", artist: "Red Hot Chili Peppers" }, signal);
     expect(result.response).toMatchObject({ ok: true });
     await vi.waitFor(() => expect(fixture.catalog.players[0]!.volume_level).toBe(15));
     await session.close();

@@ -7,6 +7,7 @@ import { loadConfig } from "../src/config.js";
 import { startMusicMcpFixture } from "./fixtures/music-assistant-mcp.js";
 
 const cleanup: Array<() => Promise<void>> = [];
+const track = { query: "Californication", artist: "Red Hot Chili Peppers" };
 afterEach(async () => {
   for (const close of cleanup.splice(0).reverse()) await close();
 });
@@ -73,14 +74,12 @@ describe("Direct music configuration", () => {
 describe("Music Assistant over Streamable HTTP", () => {
   it("searches by exact title, prefers a visible library original, and plays it on the explicitly named speaker", async () => {
     const { call, fixture } = await setup({ token: "fixture-token", defaultPlayer: "speaker_a" });
-    const result = await call("music_play", { query: "Californication", player: "кухня", report_result: true });
-    expect(result.response).toMatchObject({ ok: true, player: "Кухня", track: "Californication", artist: "Red Hot Chili Peppers" });
-    expect(fixture.calls).toEqual([
-      { name: "players_list_players", args: {} },
-      { name: "library_search_tracks", args: { query: "Californication", limit: 25 } },
-      { name: "playback_play_media", args: { queue_id: "speaker_b", uri: "library://track/original" } },
-    ]);
-    expect(result.metrics).toMatchObject({ mcpCalls: 4, playerMs: expect.any(Number), searchMs: expect.any(Number), commandMs: expect.any(Number) });
+    const result = await call("music_play", { ...track, player: "кухня", report_result: true });
+    expect(result.response).toMatchObject({ ok: true, confirmed: true, player: "Кухня", track: "Californication", artist: "Red Hot Chili Peppers" });
+    expect(fixture.queues.get("speaker_b")?.items[0]?.uri).toBe("library://track/original");
+    expect(fixture.catalog.players[1]).toMatchObject({ state: "playing", current_item: "Californication" });
+    expect(fixture.catalog.players[0]?.state).toBe("idle");
+    expect(result.metrics).toMatchObject({ mcpCalls: expect.any(Number), playerMs: expect.any(Number), searchMs: expect.any(Number), commandMs: expect.any(Number) });
   });
 
   it("combines title and artist, honors the source, and plays karaoke only when requested", async () => {
@@ -90,23 +89,26 @@ describe("Music Assistant over Streamable HTTP", () => {
     expect(fixture.calls).toContainEqual({ name: "library_search_tracks", args: {
       query: "Californication Red Hot Chili Peppers", limit: 25,
     } });
-    expect(fixture.calls.at(-1)).toMatchObject({ args: { queue_id: "speaker_a", uri: "provider://track/original" } });
+    expect(fixture.queues.get("speaker_a")?.items[0]?.uri).toBe("provider://track/original");
     expect((await call("music_play", { ...args, version: "karaoke" })).response.ok).toBe(true);
-    expect(fixture.calls.at(-1)).toMatchObject({ args: { uri: "provider://track/karaoke" } });
+    expect(fixture.queues.get("speaker_a")?.items[0]?.uri).toBe("provider://track/karaoke");
     expect((await call("music_play", { ...args, artist: "Different Artist" })).response).toMatchObject({ ok: false, code: "not_found" });
   });
 
-  it("uses explicit, remembered, then uniquely active before default; isolates independent voice sessions", async () => {
+  it("uses explicit, remembered, device, then default and never learns a target from status", async () => {
     const { call, fixture, adapter, signal } = await setup({ defaultPlayer: "speaker_a" });
     expect((await call("music_control", { action: "pause", player: "speaker_b" })).response.player).toBe("Кухня");
     expect((await call("music_control", { action: "resume" })).response.player).toBe("Кухня");
-    expect(fixture.calls.filter((call) => call.name === "players_list_players")).toHaveLength(1);
-    expect(fixture.calls.map((call) => call.name)).toContain("playback_resume");
+    expect(fixture.catalog.players[1]?.state).toBe("playing");
+    expect((await call("music_status", { player: "speaker_a" })).response.player).toBe("Гостиная");
+    expect((await call("music_control", { action: "stop" })).response.player).toBe("Кухня");
+    expect(fixture.catalog.players[1]?.state).toBe("idle");
     const second = adapter.createSession();
-    expect((await second.execute("music_control", { action: "next" }, signal)).response.player).toBe("Гостиная");
-    expect(fixture.calls.at(-1)).toEqual({ name: "playback_next_track", args: { queue_id: "speaker_a" } });
     fixture.catalog.players[1].state = "playing";
-    expect((await adapter.createSession().execute("music_status", {}, signal)).response.player).toBe("Кухня");
+    expect((await second.execute("music_status", {}, signal)).response.player).toBe("Гостиная");
+    second.setDevicePlayer("speaker_b");
+    expect((await second.execute("music_control", { action: "pause" }, signal)).response.player).toBe("Кухня");
+    expect(fixture.catalog.players[1]?.state).toBe("paused");
     expect(fixture.methods.filter((method) => method === "initialize")).toHaveLength(1);
   });
 
@@ -116,13 +118,13 @@ describe("Music Assistant over Streamable HTTP", () => {
     expect(undecided.response).toMatchObject({ ok: false, code: "choose_player" });
     expect(undecided.fallbackRequest).toBeUndefined();
     fixture.catalog.players.push({ player_id: "speaker_c", name: "Осенняя", state: "idle", available: true });
-    expect((await call("music_control", { action: "next", player: "Осенняя" })).response.player).toBe("Осенняя");
-    expect(fixture.calls.at(-1)).toMatchObject({ name: "playback_next_track", args: { queue_id: "speaker_c" } });
+    expect((await call("music_play", { ...track, player: "Осенняя" })).response.player).toBe("Осенняя");
+    expect(fixture.queues.get("speaker_c")?.items[0]?.uri).toBe("library://track/original");
   });
 
   it("clamps volume, serializes relative changes, and returns bounded current music and speaker information", async () => {
     const { call, fixture, adapter, signal } = await setup({ defaultPlayer: "speaker_a" });
-    await call("music_play", { query: "Californication" });
+    expect((await call("music_play", track)).response.ok).toBe(true);
     await Promise.all([call("music_volume", { action: "up" }), adapter.createSession().execute("music_volume", { action: "up" }, signal)]);
     expect(fixture.calls.filter((call) => call.name === "volume_volume_set").map((call) => call.args.level)).toEqual([55, 65]);
     expect((await call("music_volume", { action: "set", level: 101 })).response.volume).toBe(100);
@@ -132,7 +134,7 @@ describe("Music Assistant over Streamable HTTP", () => {
     expect(status).toMatchObject({ player: "Гостиная", track: "Californication", artist: "Red Hot Chili Peppers", volume: 100, muted: false, state: "playing" });
     expect(Buffer.byteLength(JSON.stringify(status))).toBeLessThan(256);
     expect(JSON.stringify(status)).not.toMatch(/speaker_a|XXXX|:\/\/|current_index/);
-    expect(fixture.calls.at(-1)).toMatchObject({ args: { include_items: 1, items_from_current: true } });
+    expect(fixture.calls.at(-1)).toMatchObject({ args: { items_from_current: true } });
     expect((await call("music_status", { list_players: true })).response).toMatchObject({ count: 2, players: [{ player: "Гостиная" }, { player: "Кухня" }] });
   });
 
@@ -178,7 +180,8 @@ describe("Music Assistant over Streamable HTTP", () => {
     await session.close();
     expect(fixture.calls.filter(({ name }) => name.startsWith("volume_"))).toEqual([]);
     expect((await call("music_volume", { action: "up", level: 5 })).response).toMatchObject({ ok: true, volume: 65 });
-    expect(fixture.calls.at(-1)).toEqual({ name: "volume_group_volume_set", args: { player_id: playerId, level: 65 } });
+    expect(fixture.calls).toContainEqual({ name: "volume_group_volume_set", args: { player_id: playerId, level: 65 } });
+    expect(fixture.catalog.players[0]?.group_volume).toBe(65);
   });
 
   it("diagnoses missing write permission before attempting automatic volume changes", async () => {
@@ -217,10 +220,14 @@ describe("Music Assistant over Streamable HTTP", () => {
     expect(fixture.calls).toContainEqual({ name: "library_get_playlist_by_uri", args: { uri: "yandex_music--Ab12Cd34://playlist/my_wave" } });
     expect((await call("music_control", { action: "shuffle", enabled: false })).response.ok).toBe(true);
     expect((await call("music_control", { action: "repeat", repeat: "one" })).response.ok).toBe(true);
-    expect((await call("music_control", { action: "seek", position: 22 })).response.ok).toBe(true);
+    const seek = await call("music_control", { action: "seek", position: 22 });
+    expect(seek.response).toMatchObject({ ok: false, accepted: true, confirmed: false, code: "outcome_unknown" });
+    expect(fixture.queues.get("speaker_a")?.position).toBe(22);
+    expect((await call("music_status", { resolve_pending: true })).response.previous_command_unconfirmed).toBe(true);
     expect((await call("music_control", { action: "transfer", target_player: "Кухня" })).response).toMatchObject({ target_player: "Кухня" });
     expect(fixture.calls).toContainEqual({ name: "queue_transfer_queue", args: { source_queue_id: "speaker_a", target_queue_id: "speaker_b" } });
-    expect((await call("music_control", { action: "previous" })).response.player).toBe("Кухня");
+    expect(fixture.catalog.players[1]?.state).toBe("playing");
+    expect(fixture.queues.get("speaker_a")?.items).toEqual([]);
   });
 
   it("plays named artists, a named or unspecified album by an artist, and visible playlists and radio", async () => {
@@ -240,7 +247,8 @@ describe("Music Assistant over Streamable HTTP", () => {
     const result = await call("music_play", { query: "Californication", artist: "Red Hot Chili Peppers" });
     expect(result.response.ok).toBe(true);
     expect(fixture.calls).toContainEqual({ name: "play", args: { player: "speaker_a", media: "library://track/original", mode: "replace" } });
-    expect((await call("music_status")).response).toMatchObject({ artist: "Red Hot Chili Peppers", album: "Fictional Album" });
+    expect((await call("music_status")).response).toMatchObject({ artist: "Red Hot Chili Peppers", album: "Californication" });
+    expect((await call("music_control", { action: "stop" })).response.confirmed).toBe(true);
     expect((await call("music_play", { media_type: "favorites" })).response.ok).toBe(true);
     expect(fixture.calls).toContainEqual({ name: "get_favorites", args: { media_type: "track", limit: 5 } });
     expect((await call("music_control", { action: "transfer", target_player: "Кухня" })).fallbackRequest).toContain('"action":"transfer"');
@@ -258,7 +266,7 @@ describe("Music Assistant over Streamable HTTP", () => {
     expect((await call("music_status")).response.ok).toBe(true);
     fixture.expireSession();
     expect((await call("music_status")).response.ok).toBe(true);
-    expect((await call("music_control", { action: "next" })).response.ok).toBe(true);
+    expect((await call("music_play", track)).response.confirmed).toBe(true);
     expect(fixture.methods.filter((method) => method === "initialize")).toHaveLength(3);
     await adapter.close();
     expect(fixture.terminated).toHaveLength(1);
@@ -279,5 +287,160 @@ describe("Music Assistant over Streamable HTTP", () => {
     expect(fixture.calls.filter((item) => item.name === "volume_volume_set")).toHaveLength(1);
     fixture.switches.hangTool = "";
     expect((await call("music_status")).response.volume).toBe(55);
+  });
+
+  it.each([false, true])("confirms actual queue changes, supports each position and checks playback (built-in: %s)", async (builtin) => {
+    const { call, fixture } = await setup({ builtin, builtinTextOnly: builtin, defaultPlayer: "speaker_a" });
+    for (const [id, name] of [["first", "Первая"], ["second", "Вторая"], ["next", "Следующая"]]) {
+      fixture.catalog.tracks.push({ uri: `library://track/${id}`, name, artists: ["Исполнитель"] });
+    }
+    expect((await call("music_play", { query: "Первая", mode: "replace" })).response.confirmed).toBe(true);
+    expect((await call("music_play", { query: "Вторая", mode: "add" })).response.confirmed).toBe(true);
+    expect((await call("music_play", { query: "Следующая", mode: "next" })).response.confirmed).toBe(true);
+    expect(fixture.queues.get("speaker_a")?.items.map(({ name }) => name)).toEqual(["Первая", "Следующая", "Вторая"]);
+    expect((await call("music_status", { queue: true })).response.queue).toMatchObject({
+      current: { title: "Первая" }, upcoming: [{ title: "Следующая" }, { title: "Вторая" }],
+    });
+    expect((await call("music_control", { action: "next" })).response.confirmed).toBe(true);
+    expect(fixture.catalog.players[0]?.current_item).toBe("Следующая");
+    expect((await call("music_control", { action: "previous" })).response.confirmed).toBe(true);
+    expect(fixture.catalog.players[0]?.current_item).toBe("Первая");
+    expect((await call("music_control", { action: "pause" })).response.confirmed).toBe(true);
+    expect(fixture.catalog.players[0]?.state).toBe("paused");
+    expect((await call("music_control", { action: "resume" })).response.confirmed).toBe(true);
+    expect(fixture.catalog.players[0]?.state).toBe("playing");
+    expect((await call("music_control", { action: "stop" })).response.confirmed).toBe(true);
+    expect(fixture.catalog.players[0]?.state).toBe("idle");
+  });
+
+  it.each([false, true])("detects no-op receipts, waits for delayed updates and lets an explicit retry through (built-in: %s)", async (builtin) => {
+    const { call, fixture, adapter, signal } = await setup({ builtin, defaultPlayer: "speaker_a" });
+    const write = builtin ? "play" : "queue_add_to_queue";
+    fixture.switches.noOpTool = write;
+    expect((await call("music_play", track)).response).toMatchObject({ ok: false, accepted: true, code: "outcome_unknown" });
+    expect(fixture.catalog.players[0]?.state).toBe("idle");
+    fixture.switches.noOpTool = "";
+    expect((await call("music_play", track)).response.code).toBe("previous_command_unconfirmed");
+    expect(fixture.calls.filter(({ name }) => name === write)).toHaveLength(1);
+    expect((await call("music_play", { ...track, confirm_retry: true })).response.confirmed).toBe(true);
+
+    fixture.catalog.tracks.push({ uri: "library://track/delayed", name: "Песня с задержкой", deferred: true });
+    const previousWrites = fixture.calls.filter(({ name }) => name === write).length;
+    const pending = call("music_play", { query: "Песня с задержкой" });
+    await vi.waitFor(() => expect(fixture.calls.filter(({ name }) => name === write)).toHaveLength(previousWrites + 1));
+    expect(fixture.catalog.players[0]?.current_item).toBe("Californication");
+    expect((await adapter.createSession().execute("music_status", { player: "speaker_b" }, signal)).response.ok).toBe(true);
+    expect((await call("music_status", { resolve_pending: true })).response.previous_command_in_progress).toBe(true);
+    fixture.applyDelayedWrites();
+    expect((await pending).response.confirmed).toBe(true);
+    expect(fixture.catalog.players[0]?.current_item).toBe("Песня с задержкой");
+  });
+
+  it.each([false, true])("disambiguates Russian titles by artist, album and edition without replacing on a miss (built-in: %s)", async (builtin) => {
+    const { call, fixture } = await setup({ builtin, defaultPlayer: "speaker_a" });
+    fixture.catalog.tracks.push(
+      { uri: "provider://track/a", name: "Ёлки", artists: ["Север"], album: "Первый" },
+      { uri: "provider://track/b", name: "Ёлки", artists: ["Юг"], album: "Второй" },
+      { uri: "provider://track/remix", name: "Ёлки", artists: ["Юг"], album: "Второй", version: "Ремикс" },
+    );
+    expect((await call("music_play", { query: "Елки" })).response).toMatchObject({ code: "ambiguous_music", choices: ["Ёлки — Север — Первый", "Ёлки — Юг — Второй"] });
+    expect(fixture.queues.get("speaker_a")?.items ?? []).toEqual([]);
+    expect((await call("music_play", { query: "Елки", artist: "Юг", album: "Второй", version: "remix" })).response.confirmed).toBe(true);
+    expect(fixture.queues.get("speaker_a")?.items[0]?.uri).toBe("provider://track/remix");
+    expect((await call("music_play", { query: "Елочки", artist: "Юг" })).response.code).toBe("not_found");
+    expect(fixture.queues.get("speaker_a")?.items[0]?.uri).toBe("provider://track/remix");
+  });
+
+  it.each([false, true])("never substitutes a Yandex account or MA favorites (built-in: %s)", async (builtin) => {
+    const configured = "yandex_music--Aa12Bb34";
+    const other = "yandex_music--Cc56Dd78";
+    const { call, fixture, adapter, signal } = await setup({ builtin, yandexProvider: configured, defaultPlayer: "speaker_a" });
+    fixture.catalog.playlists = [
+      { name: "Моя волна", uri: `${other}://playlist/my_wave`, tracks: [{ uri: `${other}://track/selected`, name: "Из другого аккаунта" }] },
+      { name: "Мои треки", uri: `${other}://playlist/123`, tracks: [{ uri: `${other}://track/personal`, name: "Личный трек" }] },
+      { name: "My Favorites", uri: "library://playlist/liked_tracks" },
+    ];
+    expect((await call("music_play", { media_type: "wave" })).response.code).toBe("account_unverified");
+    expect((await call("music_play", { media_type: "favorites" })).response.code).toBe("account_unverified");
+    expect((await call("music_play", { media_type: "playlist", query: "Мои треки", personal: true })).response.code).toBe("not_found");
+    expect(fixture.queues.get("speaker_a")?.items ?? []).toEqual([]);
+    const newVoice = adapter.createSession();
+    expect((await newVoice.execute("music_play", { media_type: "wave", provider: other }, signal)).response.confirmed).toBe(true);
+    expect(fixture.queues.get("speaker_a")?.items[0]?.uri).toBe(`${other}://track/selected`);
+    expect((await call("music_play", { media_type: "playlist", query: "Мои треки", personal: true, provider: other })).response.confirmed).toBe(true);
+    expect(fixture.queues.get("speaker_a")?.items[0]?.uri).toBe(`${other}://track/personal`);
+  });
+
+  it.each([false, true])("rechecks live membership after a search and never switches group topology (built-in: %s)", async (builtin) => {
+    const { call, fixture } = await setup({ builtin, defaultPlayer: "speaker_b" });
+    fixture.inspectSearch(async () => {
+      const [leader, member] = fixture.catalog.players;
+      if (builtin) Object.assign(leader, { is_group: true, group_members: [member.name] });
+      else Object.assign(member, { synced_to: leader.player_id });
+    });
+    expect((await call("music_play", track)).response.code).toBe("choose_group");
+    expect(fixture.catalog.players.map(({ state }) => state)).toEqual(["idle", "idle"]);
+    expect(fixture.calls.some(({ name }) => name === "play" || name === "queue_add_to_queue")).toBe(false);
+  });
+
+  it.each([false, true])("finds saved playlists and stations beyond the old window (built-in: %s)", async (builtin) => {
+    const { call, fixture } = await setup({ builtin, defaultPlayer: "speaker_a" });
+    for (const [media_type, items] of [["playlist", fixture.catalog.playlists], ["radio", fixture.catalog.radio]] as const) {
+      items.push(...Array.from({ length: 602 }, (_, index) => ({ name: `Элемент ${index}`, uri: `library://${media_type}/${index}` })));
+      const name = `Нужный ${media_type}`;
+      const uri = `library://${media_type}/target`;
+      items.push({ name, uri, tracks: [{ uri: "library://track/target", name: "Нужный трек" }] });
+      expect((await call("music_play", { media_type, query: name })).response.confirmed).toBe(true);
+      expect(fixture.queues.get("speaker_a")?.items[0]?.uri).toBe(media_type === "radio" ? uri : "library://track/target");
+    }
+  });
+
+  it.each([false, true])("keeps local volume transactions off other speakers and never hands off a busy write (built-in: %s)", async (builtin) => {
+    const { adapter, call, fixture, signal } = await setup({ builtin, defaultPlayer: "speaker_a", timeoutMs: 350 });
+    let start!: () => void;
+    let unblock!: () => void;
+    const started = new Promise<void>((resolve) => { start = resolve; });
+    const blocked = new Promise<void>((resolve) => { unblock = resolve; });
+    const voice = adapter.createSession({
+      getUserLevel: (player) => player.volume,
+      refresh() {},
+      async setUserLevel(_player, level, setLevel) {
+        start();
+        await blocked;
+        await setLevel(level, () => {});
+      },
+    });
+    fixture.catalog.players.forEach((player) => { player.state = "playing"; });
+    const first = voice.execute("music_volume", { level: 50, action: "set", player: "speaker_a" }, signal);
+    await started;
+    try {
+      const busy = call("music_control", { action: "pause" });
+      expect((await call("music_control", { action: "pause", player: "speaker_b" })).response.confirmed).toBe(true);
+      expect(fixture.catalog.players[1]?.state).toBe("paused");
+      const result = await busy;
+      expect(result.response.code).toBe("music_busy");
+      expect(result.fallbackRequest).toBeUndefined();
+      expect(fixture.catalog.players[0]?.state).toBe("playing");
+    } finally {
+      unblock();
+      await first;
+    }
+  });
+
+  it("does not substitute a different queue mode and fences an outstanding Hermes handoff", async () => {
+    const { fixture, adapter, signal } = await setup({ defaultPlayer: "speaker_a" });
+    const voice = adapter.createSession();
+    fixture.toolSchemas.delete("queue_add_to_queue");
+    fixture.catalog.players[0].state = "playing";
+    const result = await voice.execute("music_play", { ...track, mode: "next" }, signal, true);
+    expect(result.response.code).toBe("unsupported");
+    expect(result.fallbackRequest).toContain('"mode":"next"');
+    expect(result.releaseFallback).toBeTypeOf("function");
+    expect(fixture.calls.some(({ name }) => name === "playback_play_media")).toBe(false);
+    expect((await adapter.createSession().execute("music_control", { action: "stop" }, signal)).response.code).toBe("music_busy");
+    result.releaseFallback?.("unconfirmed");
+    expect((await voice.execute("music_control", { action: "stop" }, signal)).response.code).toBe("previous_command_unconfirmed");
+    expect((await voice.execute("music_status", { resolve_pending: true }, signal)).response.retry_guard_cleared).toBe(true);
+    expect((await voice.execute("music_control", { action: "stop" }, signal)).response.confirmed).toBe(true);
   });
 });

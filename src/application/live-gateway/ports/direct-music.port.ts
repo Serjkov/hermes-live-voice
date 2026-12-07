@@ -6,13 +6,19 @@ export function isDirectMusicTool(name: string): name is DirectMusicTool {
 }
 
 export interface DirectMusicSession {
-  execute(tool: DirectMusicTool, args: Record<string, unknown>, signal: AbortSignal): Promise<DirectMusicResult>;
+  execute(tool: DirectMusicTool, args: Record<string, unknown>, signal: AbortSignal, requireDelivery?: boolean): Promise<DirectMusicResult>;
+  setDevicePlayer(playerId: string): void;
+  hasUnconfirmedMutation(): boolean;
 }
 
 export interface DirectMusicResult {
   response: Record<string, unknown>;
   /** Present only when no mutation has been dispatched. Built from validated input. */
   fallbackRequest?: string;
+  /** Clear a confirmed operation only once its receipt reached the current provider. */
+  acknowledge?: () => void;
+  /** Prevent a delayed Hermes mutation from overtaking Direct Music. */
+  releaseFallback?: (outcome?: "unconfirmed") => void;
   metrics: {
     playerMs: number;
     searchMs: number;

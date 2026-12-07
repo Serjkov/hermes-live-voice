@@ -38,7 +38,7 @@ export class DirectMcpClient {
       }
       throw new Error("MCP tool catalog exceeds page limit.");
     } catch (error) {
-      await this.discard(connection);
+      if (!signal.aborted) await this.discard(connection);
       throw error;
     }
   }
@@ -56,7 +56,7 @@ export class DirectMcpClient {
       return CallToolResultSchema.parse(result);
     } catch (error) {
       // Reconnect on the next operation. The server may already have applied this one.
-      await this.discard(connection);
+      if (!signal.aborted) await this.discard(connection);
       throw error;
     }
   }

@@ -21,6 +21,11 @@ export type SetPlayerLevel = (level: number, beforeSend: () => void) => Promise<
 
 export interface VoiceVolumePolicy {
   getUserLevel(player: PlayerVolumeSnapshot): number | undefined;
+  getVolumeStatus?(player: PlayerVolumeSnapshot): {
+    user_volume?: number;
+    temporary_volume?: number;
+    volume_restore_unconfirmed?: boolean;
+  };
   setUserLevel(player: PlayerVolumeSnapshot, level: number, setLevel: SetPlayerLevel): Promise<void>;
   refresh(playerId: string): void;
 }

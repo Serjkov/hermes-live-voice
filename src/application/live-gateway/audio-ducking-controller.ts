@@ -106,6 +106,18 @@ export class AudioDuckingController implements VoiceVolumePolicy {
     return undefined;
   }
 
+  getVolumeStatus(player: PlayerVolumeSnapshot) {
+    const hold = this.holds.get(player.id);
+    const volume = hold?.volume;
+    const matchesTemporary = volume !== undefined && matchesTarget(volume, player);
+    return {
+      user_volume: this.getUserLevel(player),
+      ...(matchesTemporary ? { temporary_volume: player.volume } : {}),
+      ...(matchesTemporary && (volume.phase !== "duck" || !hold?.owners.size)
+        ? { volume_restore_unconfirmed: true } : {}),
+    };
+  }
+
   async setUserLevel(player: PlayerVolumeSnapshot, level: number, setLevel: SetPlayerLevel): Promise<void> {
     const hold = this.holds.get(player.id);
     const previous = hold?.volume;

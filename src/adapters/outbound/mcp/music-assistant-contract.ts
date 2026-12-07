@@ -53,10 +53,11 @@ export interface MusicItem {
   artists: string[];
   album?: string;
   owner?: string;
+  version?: string;
 }
 
 export function readMusicItem(item: JsonRecord): MusicItem[] {
-  const { uri, name, artists, artist, album, owner } = item;
+  const { uri, name, artists, artist, album, owner, version } = item;
   if (typeof uri !== "string" || !/^[\w.-]+:\/\/[\w]+\/[^?\p{C}\s]+$/u.test(uri) || !label(name)) return [];
   return [{
     uri,
@@ -65,6 +66,7 @@ export function readMusicItem(item: JsonRecord): MusicItem[] {
       : typeof artist === "string" ? [artist] : [],
     album: typeof album === "string" ? album : undefined,
     owner: typeof owner === "string" ? owner : undefined,
+    version: typeof version === "string" ? version : undefined,
   }];
 }
 
@@ -74,6 +76,7 @@ export interface MusicPlayer extends PlayerVolumeSnapshot {
   artist?: string;
   album?: string;
   queueOwnerId?: string;
+  trackUri?: string;
 }
 
 const playbackStates = new Set(["idle", "playing", "paused", "buffering", "synced"]);
@@ -86,7 +89,21 @@ export function readMusicPlayers(source: unknown[], isBuiltin: boolean): MusicPl
   const groupLeaders = new Set(players.flatMap((item) => [item.synced_to, item.active_group].filter(
     (id): id is string => typeof id === "string" && id !== item.player_id,
   )));
-  return players.flatMap((item) => readMusicPlayer(item, isBuiltin, groupLeaders));
+  const builtinMembership = new Map<string, Set<string>>();
+  if (isBuiltin) {
+    for (const group of players) {
+      if (typeof group.player_id !== "string" || !Array.isArray(group.group_members)) continue;
+      for (const member of players) {
+        if (typeof member.player_id !== "string" || member.player_id === group.player_id) continue;
+        if (!group.group_members.includes(member.player_id) && !group.group_members.includes(member.name)) continue;
+        const groups = builtinMembership.get(member.player_id) ?? new Set<string>();
+        groups.add(group.player_id);
+        builtinMembership.set(member.player_id, groups);
+      }
+    }
+  }
+  return players.flatMap((item) => readMusicPlayer(item, isBuiltin, groupLeaders,
+    typeof item.player_id === "string" ? builtinMembership.get(item.player_id) : undefined));
 }
 
 function getQueueOwnerId(item: JsonRecord): string | undefined {
@@ -94,16 +111,16 @@ function getQueueOwnerId(item: JsonRecord): string | undefined {
   return typeof ownerId === "string" && ownerId !== item.player_id ? ownerId : undefined;
 }
 
-function readMusicPlayer(item: JsonRecord, isBuiltin: boolean, groupLeaders: ReadonlySet<string>): MusicPlayer[] {
+function readMusicPlayer(item: JsonRecord, isBuiltin: boolean, groupLeaders: ReadonlySet<string>, groups?: Set<string>): MusicPlayer[] {
   const { player_id: id, name, state, available } = item;
   if (typeof id !== "string" || !id || typeof name !== "string" || !label(name) || available === false
       || item.enabled === false || item.needs_setup === true || ["unavailable", "disabled", "needs_setup"].includes(String(state))) {
     return [];
   }
   const nowPlaying = record(item.now_playing);
-  const queueOwnerId = getQueueOwnerId(item);
+  const queueOwnerId = getQueueOwnerId(item) ?? (groups?.size === 1 ? [...groups][0] : undefined);
   const isGroup = item.is_group === true || item.type === "group" || groupLeaders.has(id)
-    || (Array.isArray(item.group_members) && item.group_members.some((member) => typeof member === "string" && member !== id));
+    || (Array.isArray(item.group_members) && item.group_members.some((member) => typeof member === "string" && member !== id && member !== name));
   const ownVolume = isBuiltin ? item.volume : item.volume_level;
   const groupVolume = item.group_volume;
   const hasGroupVolume = typeof groupVolume === "number" && Number.isFinite(groupVolume);
@@ -123,10 +140,11 @@ function readMusicPlayer(item: JsonRecord, isBuiltin: boolean, groupLeaders: Rea
     volume: typeof volume === "number" && Number.isFinite(volume) ? volume : undefined,
     muted: typeof muted === "boolean" ? muted : undefined,
     powered: typeof item.powered === "boolean" ? item.powered : undefined,
-    isGroup, isGroupMember: queueOwnerId !== undefined, isVolumeScopeUnknown,
+    isGroup, isGroupMember: queueOwnerId !== undefined || Boolean(groups?.size) || state === "synced", isVolumeScopeUnknown,
     track: label(isBuiltin ? nowPlaying?.name : item.current_item),
     artist: label(Array.isArray(nowPlaying?.artists) ? nowPlaying.artists.join(", ") : undefined),
     album: label(nowPlaying?.album),
+    trackUri: typeof nowPlaying?.uri === "string" ? nowPlaying.uri : undefined,
     queueOwnerId,
   }];
 }
