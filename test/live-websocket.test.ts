@@ -3440,10 +3440,16 @@ describe("realtime provider lifecycle boundaries", () => {
     config.realtime.provider = "gemini";
     config.gemini.apiKey = "fixture";
     config.gemini.sessionResumption = true;
+    config.speakerId = loadConfig({ SPEAKER_ID_ENABLED: "true" }).speakerId;
     config.voiceHistory = { hermesHome: dirname(config.tasks.stateFile) };
     const history = { accept: vi.fn(), interrupt: vi.fn(), suppressNotification: vi.fn(), finish: vi.fn(async () => {}) };
     const capture = vi.spyOn(LocalVoiceHistory.prototype, "capture").mockReturnValue(history);
     const hermes = new HermesHarness();
+    let emitSpeaker!: (event: SpeakerEvent) => void;
+    const speakerAudio: SpeakerAudio = { open(_id, emit) {
+      emitSpeaker = emit;
+      return { push: () => true, reset: () => {}, close: () => {} };
+    } };
     const provider = new GeminiLiveAdapter(config.gemini);
     const sockets: Array<ReturnType<typeof createSocket>> = [];
     function createSocket(params: LiveConnectParameters) {
@@ -3460,7 +3466,7 @@ describe("realtime provider lifecycle boundaries", () => {
       if (sockets.length === 1) socket.setup();
       return socket.ready;
     } } });
-    const server = await startTestServer({ config, hermes, provider });
+    const server = await startTestServer({ config, hermes, provider, speakerAudio });
     const client = await readyClient(server.url, { protocolVersion: 6 });
     const original = sockets[0]!;
     const call = backgroundTaskCall("resumption_tool", "Isolated background assignment");
@@ -3513,10 +3519,36 @@ describe("realtime provider lifecycle boundaries", () => {
     await client.messages.wait("response.completed");
     send(client.socket, { type: "text.input", text: "Please run the same assignment again" });
     await waitUntil(() => resumed.session.sendRealtimeInput.mock.calls.length === 4);
-    resumed.message({ toolCall: { functionCalls: [backgroundTaskCall("intentional_repeat", "Isolated background assignment")] } });
+    resumed.message({ serverContent: { turnComplete: true } });
+    // Resumption invalidated the old clock; a new stream can establish one.
+    send(client.socket, { type: "audio.end" });
+    for (let frame = 0; frame < 25; frame++) {
+      send(client.socket, { type: "audio.input", data: Buffer.alloc(1920).toString("base64"), mimeType: "audio/pcm;rate=16000" });
+    }
+    await waitUntil(() => resumed.session.sendRealtimeInput.mock.calls.length === 30);
+    resumed.message({ voiceActivity: { type: "ACTIVITY_START", audioOffset: "0s" } });
+    emitSpeaker({ type: "start", utterance: 1, startSample: 0 });
+    const speakerId = "ab200937-48df-4955-84af-c2f737812d80";
+    emitSpeaker({ type: "checkpoint", utterance: 1, endSample: 24000, speechSeconds: 1.5, embeddingMs: 20,
+      context: { status: "identified", id: speakerId, name: "Voice fixture" }, reason: "accepted" });
+    resumed.message({ voiceActivity: { type: "ACTIVITY_END", audioOffset: "1.5s" } });
+    resumed.message({ toolCall: { functionCalls: [{ id: "fresh-speaker", name: "get_current_speaker", args: {} }] } });
     await waitUntil(() => resumed.session.sendToolResponse.mock.calls.length === 1);
     expect(resumed.session.sendToolResponse.mock.calls[0]![0].functionResponses[0].response)
+      .toMatchObject({ speaker_status: "identified", speaker_id: speakerId });
+
+    const freshCall = backgroundTaskCall("intentional_repeat", "Isolated background assignment");
+    resumed.message({ toolCall: { functionCalls: [freshCall] } });
+    await waitUntil(() => resumed.session.sendToolResponse.mock.calls.length === 2);
+    expect(resumed.session.sendToolResponse.mock.calls[1]![0].functionResponses[0].response)
       .toMatchObject({ ok: true, task_id: expect.not.stringMatching(`^${taskId}$`) });
+    resumed.message({ toolCall: { functionCalls: [freshCall] } });
+    await waitUntil(() => resumed.session.sendToolResponse.mock.calls.length === 3);
+    expect(resumed.session.sendToolResponse.mock.calls[2]).toEqual(resumed.session.sendToolResponse.mock.calls[1]);
+    hermes.complete(hermes.runIdForInput("Isolated background assignment"), "Earlier work finished");
+    await waitUntil(() => hermes.startCalls.length === 2);
+    expect(hermes.startCalls).toHaveLength(2);
+    expect(hermes.startCalls[1]?.instructions).toContain(speakerId);
   });
 
   it("keeps accepted Hermes work durable when the realtime provider dies", async () => {

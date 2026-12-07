@@ -340,6 +340,8 @@ export class GeminiRecoveringSession implements LiveModelSession {
       const original = event.call;
       const call = { ...original, id: original.id ? scope(original.id) : original.id };
       if (call.id && this.inheritedCalls.has(call.id)) return;
+      const inherited = call.id !== undefined && connection.knownCalls.has(call.id)
+        && !connection.callTurnRevisions.has(call.id);
       if (call.id && !connection.knownCalls.has(call.id)) {
         connection.pendingCalls.add(call.id);
         if (connection.knownCalls.size < MAX_KNOWN_TOOL_CALLS) {
@@ -349,7 +351,7 @@ export class GeminiRecoveringSession implements LiveModelSession {
         else connection.isLedgerFull = true;
       }
       this.calls.set(call, { connection, original, turnRevision: connection.turnRevision });
-      event = { ...event, call, ...(connection.resumed ? { resumed: true } : {}) };
+      event = { ...event, call, ...(inherited ? { inherited: true } : {}) };
     } else if (event.type === "tool_call_cancelled") {
       const callIds = event.callIds.map(scope).filter((id) => !this.inheritedCalls.has(id));
       if (!callIds.length) return;

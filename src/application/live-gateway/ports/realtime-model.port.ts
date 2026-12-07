@@ -81,7 +81,7 @@ export type LiveModelEvent =
       turnComplete?: true;
       isInteractionInProgress?: true;
     }
-  | { type: "tool_call"; call: LiveToolCall; resumed?: true }
+  | { type: "tool_call"; call: LiveToolCall; inherited?: true }
   | { type: "tool_call_cancelled"; callIds: string[] }
   | { type: "conversation_input_started"; audioOffsetMs?: number }
   | { type: "conversation_input_stopped" }

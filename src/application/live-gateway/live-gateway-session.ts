@@ -2127,7 +2127,7 @@ export class LiveGatewaySession {
     this.traceLifecycle("notification.result_resolved", { taskId, reason });
   }
 
-  private enqueueProviderToolCall(call: LiveToolCall, resumed = false): void {
+  private enqueueProviderToolCall(call: LiveToolCall, inherited = false): void {
     const receivedAt = performance.now();
     let id: string;
     let fingerprint: string;
@@ -2148,7 +2148,7 @@ export class LiveGatewaySession {
         return;
       }
       if (existing.cancelled || existing.state !== "done") return;
-      if (resumed) return; // Never resend a receipt from a previous transport.
+      if (inherited) return; // Never resend a receipt from a previous transport.
       if (this.isAgentTurnEnabled && call.name === "continue_hermes_conversation") return;
       if (this.hasBackgroundSpeech() && call.name === "get_background_task" &&
         (call.args.offer_action !== undefined || call.args.notice_delivery_id !== undefined || call.args.include_output === true)) return;
@@ -2170,6 +2170,7 @@ export class LiveGatewaySession {
       this.failExpiredProviderToolCallReplay();
       return;
     }
+    if (inherited) return; // An inherited call cannot become a new operation.
 
     if (this.pendingProviderToolCalls >= MAX_PENDING_PROVIDER_TOOL_CALLS) {
       this.failProviderToolQueueOverflow();
@@ -2205,7 +2206,7 @@ export class LiveGatewaySession {
       inputRevision: this.providerInputRevision,
       ...(this.speaker && (isHermesDelegation(call.name) || call.name === "get_current_speaker" || isDirectMusicTool(call.name))
         ? {
-          speakerContext: resumed || this.notificationSpeech
+          speakerContext: this.notificationSpeech
             || (call.name === "get_current_speaker" && this.providerResponseActive)
             ? UNKNOWN_SPEAKER : this.speaker.snapshot(),
           speakerGeneration: this.speaker.generation,
@@ -2654,7 +2655,7 @@ export class LiveGatewaySession {
       return;
     }
     if (event.type === "tool_call") {
-      this.enqueueProviderToolCall(event.call, event.resumed);
+      this.enqueueProviderToolCall(event.call, event.inherited);
       return;
     }
     if (event.type === "tool_call_cancelled") {
