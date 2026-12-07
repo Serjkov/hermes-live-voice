@@ -267,7 +267,8 @@ export class MusicAssistantAdapter implements PlayerVolumePort {
       const target = request.tool === "music_control" && request.args.action === "transfer"
         ? this.resolveTransfer(players, player, request.args.target_player) : undefined;
       operation.fallbackDestination = target?.id;
-      const keys = [playerKey(player.id), ...(target ? [playerKey(target.id)] : [])];
+      const volumeOwner = request.tool === "music_volume" ? player.queueOwnerId : undefined;
+      const keys = [playerKey(player.id), ...(target ? [playerKey(target.id)] : []), ...(volumeOwner ? [playerKey(volumeOwner)] : [])];
       const search = request.tool === "music_play" && shouldSearch(request.args, player)
         ? operation.time("searchMs", () => this.search(operation, getSearchRequest(request.args), request.args)) : undefined;
       void search?.catch(() => undefined);
@@ -281,6 +282,9 @@ export class MusicAssistantAdapter implements PlayerVolumePort {
           const current = fresh.find(({ id }) => id === player.id);
           const destination = target && this.resolveTransfer(fresh, player, target.id);
           if (!current) throw new MusicError("player_not_found", "The chosen speaker is no longer available.");
+          if (request.tool === "music_volume" && current.queueOwnerId !== volumeOwner) {
+            throw new MusicError("player_changed", "The speaker's group changed. Check its current volume before trying again.");
+          }
           const result = await this.performMutation(request, operation, context, current, destination, items);
           if (destination && context.selectionRevision === selectionRevision) {
             context.selectedPlayerId = destination.id;
@@ -329,7 +333,8 @@ export class MusicAssistantAdapter implements PlayerVolumePort {
     request: MutationRequest, operation: MusicOperation, context: MusicContext, player: MusicPlayer,
     destination?: MusicPlayer, items?: MusicItem[],
   ): Promise<JsonRecord> {
-    if ([player, destination].some((target) => target && (this.hasPendingFallback(target.id) || this.hasPendingFallback(target.name)))) {
+    if ([player, destination].some((target) => target && (this.hasPendingFallback(target.id)
+        || this.hasPendingFallback(target.name) || this.hasPendingFallback(target.queueOwnerId)))) {
       throw new MusicError("music_busy", "A request handed to Hermes is still pending for this speaker.");
     }
     this.checkGroupMembership(request, player);
@@ -392,7 +397,7 @@ export class MusicAssistantAdapter implements PlayerVolumePort {
   }
 
   private checkGroupMembership(request: MutationRequest, player: MusicPlayer): void {
-    if (request.tool !== "music_volume" && player.isGroupMember) {
+    if (player.isGroupMember && (request.tool !== "music_volume" || !player.queueOwnerId)) {
       throw new MusicError("choose_group", "This speaker is a group member. Name the group to change its queue.");
     }
   }

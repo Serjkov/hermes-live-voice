@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { MusicAssistantAdapter } from "../src/adapters/outbound/mcp/music-assistant.adapter.js";
 import { buildGeminiLiveConnectConfig } from "../src/adapters/outbound/realtime/gemini-live.adapter.js";
 import { DIRECT_MUSIC_TOOLS } from "../src/application/live-gateway/ports/direct-music.port.js";
+import type { VoiceVolumePolicy } from "../src/application/live-gateway/ports/player-volume.port.js";
 import { AudioDuckingController } from "../src/application/live-gateway/audio-ducking-controller.js";
 import { loadConfig } from "../src/config.js";
 import { startMusicMcpFixture } from "./fixtures/music-assistant-mcp.js";
@@ -37,6 +38,23 @@ function startDucking(adapter: MusicAssistantAdapter, url: string, playerId: str
   const session = controller.createSession("test-voice");
   session.accept({ type: "voice.lifecycle", interaction: 1, event: { kind: "activated", deviceId: "test_device", source: "detect" } });
   return { controller, session, logger };
+}
+
+function pauseUserVolume() {
+  let start!: () => void;
+  let unblock!: () => void;
+  const started = new Promise<void>((resolve) => { start = resolve; });
+  const blocked = new Promise<void>((resolve) => { unblock = resolve; });
+  const policy: VoiceVolumePolicy = {
+    getUserLevel: (player) => player.volume,
+    refresh() {},
+    async setUserLevel(_player, level, setLevel) {
+      start();
+      await blocked;
+      await setLevel(level, () => {});
+    },
+  };
+  return { policy, started, unblock };
 }
 
 describe("Direct music configuration", () => {
@@ -428,19 +446,8 @@ describe("Music Assistant over Streamable HTTP", () => {
 
   it.each([false, true])("keeps local volume transactions off other speakers and never hands off a busy write (built-in: %s)", async (builtin) => {
     const { adapter, call, fixture, signal } = await setup({ builtin, defaultPlayer: "speaker_a", timeoutMs: 350 });
-    let start!: () => void;
-    let unblock!: () => void;
-    const started = new Promise<void>((resolve) => { start = resolve; });
-    const blocked = new Promise<void>((resolve) => { unblock = resolve; });
-    const voice = adapter.createSession({
-      getUserLevel: (player) => player.volume,
-      refresh() {},
-      async setUserLevel(_player, level, setLevel) {
-        start();
-        await blocked;
-        await setLevel(level, () => {});
-      },
-    });
+    const { policy, started, unblock } = pauseUserVolume();
+    const voice = adapter.createSession(policy);
     fixture.catalog.players.forEach((player) => { player.state = "playing"; });
     const first = voice.execute("music_volume", { level: 50, action: "set", player: "speaker_a" }, signal);
     await started;
@@ -452,6 +459,28 @@ describe("Music Assistant over Streamable HTTP", () => {
       expect(result.response.code).toBe("music_busy");
       expect(result.fallbackRequest).toBeUndefined();
       expect(fixture.catalog.players[0]?.state).toBe("playing");
+    } finally {
+      unblock();
+      await first;
+    }
+  });
+
+  it.each([false, true])("orders volume changes for a group and its member on the same lane (built-in: %s)", async (builtin) => {
+    const { adapter, call, fixture, signal } = await setup({ builtin, defaultPlayer: "speaker_a", timeoutMs: 350 });
+    const [leader, member] = fixture.catalog.players;
+    if (builtin) Object.assign(leader, { is_group: true, group_members: [member.name] });
+    else {
+      leader.group_volume = 45;
+      member.synced_to = leader.player_id;
+    }
+    const { policy, started, unblock } = pauseUserVolume();
+    const first = adapter.createSession(policy).execute("music_volume", { level: 50, action: "set", player: "speaker_a" }, signal);
+    await started;
+    try {
+      const competing = await call("music_volume", { action: "set", level: 60, player: "speaker_b" });
+      expect(competing.response.code).toBe("music_busy");
+      expect(competing.fallbackRequest).toBeUndefined();
+      expect(member.volume_level).toBe(75);
     } finally {
       unblock();
       await first;

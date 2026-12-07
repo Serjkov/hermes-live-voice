@@ -403,7 +403,7 @@ issued independently in Hermes still operate on Music Assistant's current level.
 The gateway attempts restoration before closing MCP on graceful shutdown.
 
 Direct music state changes and automatic volume transactions are ordered for
-the same player. Catalog searches and status reads can proceed independently,
+the same player or overlapping group volume controls. Catalog searches and status reads can proceed independently,
 and unrelated players can perform changes in parallel. The two supported MCP dialects do not
 provide a common stable physical-volume identity; FastMCP `PlayerBrief`
 reports group relationships but no protocol-to-volume-owner mapping. Music
