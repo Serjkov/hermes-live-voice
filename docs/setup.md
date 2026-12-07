@@ -632,6 +632,7 @@ omitted counters as zero. Response size is in bytes, not tokens.
 ### Sunny customization
 
 For optional local speaker attribution with CAM++, see [Sunny Speaker ID](speaker-id.md).
+For live routing acceptance, see the [Russian-language Sunny test matrix](sunny-routing-acceptance.md).
 
 The optional settings below can be stored as JSON strings in the managed config
 or passed as environment variables. Existing environment variables take precedence.
