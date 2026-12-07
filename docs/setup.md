@@ -568,7 +568,9 @@ Set the flag back to `false` to restore normal success confirmations.
   underlying provider is not always available from the endpoint.
 - An unspecified request keeps or resumes an existing queue, or tries the
   selected account's My Wave or appropriate library favorites when idle.
-  FastMCP can resolve Yandex virtual playlist URIs directly. The built-in
+  FastMCP can resolve Yandex virtual playlist URIs directly and verify
+  saved aliases via the playlist resource if all mappings identify the
+  same account and playlist. The built-in
   endpoint needs account-specific catalog evidence or it reports that it
   cannot verify the account. MA library favorites and Yandex favorites are
   separate; the built-in endpoint can queue up to five MA favorite tracks.

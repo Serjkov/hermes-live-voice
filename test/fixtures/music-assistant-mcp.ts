@@ -110,7 +110,7 @@ export async function startMusicMcpFixture(options: { builtin?: boolean; builtin
       if (!options.builtin) res.setHeader("Mcp-Session-Id", session);
       send({
         protocolVersion: params.protocolVersion, serverInfo: { name: "music-test", version: "1" },
-        capabilities: { tools: { listChanged: true } },
+        capabilities: { tools: { listChanged: true }, ...(options.builtin ? {} : { resources: {} }) },
       });
       return;
     }
@@ -120,6 +120,11 @@ export async function startMusicMcpFixture(options: { builtin?: boolean; builtin
     }
     if (method === "tools/list") {
       send({ tools: [...toolSchemas].map(([name, inputSchema]) => ({ name, inputSchema })) });
+      return;
+    }
+    if (method === "resources/read" && !options.builtin) {
+      const item = catalog.playlists.find(({ uri }) => uri === params.uri);
+      send({ contents: [{ uri: params.uri, mimeType: "application/json", text: JSON.stringify(item ?? null) }] });
       return;
     }
     if (method !== "tools/call") {
@@ -179,7 +184,9 @@ export async function startMusicMcpFixture(options: { builtin?: boolean; builtin
       case "get_playlists": return { playlists: catalog.playlists.slice(0, 500) };
       case "library_list_library_radio": return pageItems(catalog.radio, args);
       case "library_list_library_playlists": return pageItems(catalog.playlists, args);
-      case "library_get_playlist_by_uri": return catalog.playlists.find((item) => item.uri === args.uri);
+      case "library_get_playlist_by_uri": return catalog.playlists.find((item) => item.uri === args.uri
+        || Array.isArray(item.provider_mappings) && item.provider_mappings.some((mapping) =>
+          `${mapping.provider_instance}://playlist/${mapping.item_id}` === args.uri));
       case "get_favorites": return { items: catalog.tracks.filter((track) => track.uri === "library://track/original") };
       case "queue_get_active_queue":
       case "get_queue": return projectQueue(args);

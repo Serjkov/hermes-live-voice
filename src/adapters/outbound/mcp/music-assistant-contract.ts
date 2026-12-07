@@ -19,8 +19,13 @@ export function unpackMusicResult(result: CallToolResult): unknown {
   if (result.structuredContent) return Object.hasOwn(result.structuredContent, "result")
     ? result.structuredContent.result : result.structuredContent;
   const content = result.content[0];
-  if (result.content.length === 1 && content?.type === "text" && Buffer.byteLength(content.text) <= MAX_MCP_TEXT_BYTES) {
-    try { return JSON.parse(content.text); } catch { return undefined; }
+  if (result.content.length === 1 && content?.type === "text") return parseMusicJson(content.text);
+  return undefined;
+}
+
+export function parseMusicJson(text: string | undefined): unknown {
+  if (text !== undefined && Buffer.byteLength(text) <= MAX_MCP_TEXT_BYTES) {
+    try { return JSON.parse(text); } catch { return undefined; }
   }
   return undefined;
 }

@@ -61,6 +61,16 @@ export class DirectMcpClient {
     }
   }
 
+  async readTextResource(uri: string, signal: AbortSignal, onRequest: () => void): Promise<string | undefined> {
+    const connection = await this.getConnection(signal);
+    if (!connection.client.getServerCapabilities()?.resources) return undefined;
+    signal.throwIfAborted();
+    onRequest();
+    const { contents } = await connection.client.readResource({ uri }, { signal, timeout: this.config.timeoutMs });
+    const content = contents[0];
+    return contents.length === 1 && content?.uri === uri && "text" in content ? content.text : undefined;
+  }
+
   async close(): Promise<void> {
     this.isClosed = true;
     const connection = this.connection;

@@ -373,6 +373,27 @@ describe("Music Assistant over Streamable HTTP", () => {
     expect(fixture.queues.get("speaker_a")?.items[0]?.uri).toBe(`${other}://track/personal`);
   });
 
+  it("plays saved Yandex library aliases only when all mappings identify the same account and playlist", async () => {
+    const account = "yandex_music--Aa12Bb34";
+    const { call, fixture } = await setup({ yandexProvider: account, defaultPlayer: "speaker_a" });
+    const mapping = (itemId: string, instance = account) => ({ provider_domain: "yandex_music", provider_instance: instance, item_id: itemId });
+    fixture.catalog.playlists = [
+      { uri: "library://playlist/7", name: "Моя волна", provider_mappings: [mapping("my_wave")],
+        tracks: [{ uri: `${account}://track/own`, name: "Трек волны" }] },
+      { uri: "library://playlist/8", name: "Мой плейлист", provider_mappings: [mapping("321")],
+        tracks: [{ uri: `${account}://track/named`, name: "Трек плейлиста" }] },
+      { uri: "library://playlist/9", name: "My Favorites",
+        provider_mappings: [mapping("liked_tracks"), mapping("liked_tracks", "yandex_music--Cc56Dd78")] },
+    ];
+    expect((await call("music_play", { media_type: "wave" })).response.confirmed).toBe(true);
+    expect(fixture.queues.get("speaker_a")?.items[0]?.uri).toBe(`${account}://track/own`);
+    expect((await call("music_play", { media_type: "playlist", query: "Мой плейлист", personal: true })).response.confirmed).toBe(true);
+    expect(fixture.queues.get("speaker_a")?.items[0]?.uri).toBe(`${account}://track/named`);
+    expect((await call("music_play", { media_type: "favorites" })).response.code).toBe("account_unverified");
+    expect(fixture.queues.get("speaker_a")?.items[0]?.uri).toBe(`${account}://track/named`);
+    expect(fixture.methods.filter((method) => method === "resources/read")).toHaveLength(3);
+  });
+
   it.each([false, true])("rechecks live membership after a search and never switches group topology (built-in: %s)", async (builtin) => {
     const { call, fixture } = await setup({ builtin, defaultPlayer: "speaker_b" });
     fixture.inspectSearch(async () => {

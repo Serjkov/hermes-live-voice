@@ -7,7 +7,7 @@ import type { PlayerVolumePort, VoiceVolumePolicy } from "../../../application/l
 import type { AppConfig, MusicAssistantConnectionConfig } from "../../../config.js";
 import { DirectMcpClient, waitForMcpOperation } from "./direct-mcp.client.js";
 import {
-  label, normalizeMusicName, playbackTools, readMusicItem, readMusicPlayers, record, rows, searchTools,
+  label, normalizeMusicName, parseMusicJson, playbackTools, readMusicItem, readMusicPlayers, record, rows, searchTools,
   supportsMusicCall, unpackMusicResult, type MusicItem, type MusicPlayer,
 } from "./music-assistant-contract.js";
 import { getQueueItemKey, listQueueItems, projectMusicQueue, readMusicQueue, type MusicQueue } from "./music-queue.js";
@@ -114,6 +114,17 @@ class MusicOperation {
   async time<T>(phase: "playerMs" | "searchMs" | "commandMs", operation: () => Promise<T>): Promise<T> {
     const start = performance.now();
     try { return await operation(); } finally { this.metrics[phase] += performance.now() - start; }
+  }
+
+  async readPlaylistMappings(item: MusicItem): Promise<JsonRecord[]> {
+    if (this.isBuiltin || !/^library:\/\/playlist\/\d+$/u.test(item.uri)) return [];
+    try {
+      const result = await this.client.readTextResource(item.uri, this.signal, () => { this.metrics.mcpCalls++; });
+      return rows(parseMusicJson(result), "provider_mappings");
+    } catch (error) {
+      if (this.signal.aborted) throw error;
+      return [];
+    }
   }
 }
 
@@ -462,6 +473,12 @@ export class MusicAssistantAdapter implements PlayerVolumePort {
     if (type === "album" && !title && artist) return this.findArtistAlbum(operation, artist, args.provider);
     const query = version === "original" ? title : `${title} ${version}`;
     const firstQuery = [query, artist, args.album].filter(Boolean).join(" ");
+    if (type === "playlist" && provider && YANDEX_ACCOUNT.test(provider)) {
+      const items = await this.searchCatalog(operation, type, firstQuery);
+      const personal = await this.selectPersonalPlaylists(operation, items, provider);
+      const item = selectMusicItem(personal, title, undefined, undefined, undefined, version, type);
+      return item ? [item] : [];
+    }
     const match = (items: MusicItem[]) => selectMusicItem(items, title, artist, args.album, provider, version, type);
     const list = (search: string) => this.searchCatalog(operation, type, search, undefined, provider);
     const found = match(await list(firstQuery))
@@ -488,19 +505,23 @@ export class MusicAssistantAdapter implements PlayerVolumePort {
   private async findMusicCollection(operation: MusicOperation, type: "default" | "wave" | "favorites", provider?: string): Promise<MusicItem[]> {
     const account = this.getYandexAccount(type, provider);
     if (account) {
-      const uri = `${account}://playlist/${type === "favorites" ? "liked_tracks" : "my_wave"}`;
+      const itemId = type === "favorites" ? "liked_tracks" : "my_wave";
+      const uri = `${account}://playlist/${itemId}`;
       if (!operation.isBuiltin && operation.tools.has("library_get_playlist_by_uri")) {
         try {
           const result = record(await operation.call("library_get_playlist_by_uri", { uri }));
           const item = result && readMusicItem(result)[0];
-          if (item?.uri === uri) return [item];
+          if (item) {
+            if ((await this.selectPersonalPlaylists(operation, [item], account, itemId)).length) return [item];
+            throw new MusicError("account_unverified", "I could not verify this personal playlist for the selected Yandex account.");
+          }
         } catch (error) {
           if (!(error instanceof MusicError) || error.code !== "rejected") throw error;
         }
       }
       const names = type === "favorites" ? FAVORITES_NAMES : WAVE_NAMES;
       const playlists = await this.searchCatalog(operation, "playlist", names[0], names, account, uri);
-      const match = playlists.find((item) => item.uri === uri);
+      const match = chooseMusicItem(await this.selectPersonalPlaylists(operation, playlists, account, itemId), "playlist");
       if (match) return [match];
       throw new MusicError("account_unverified", "I could not verify this personal playlist for the selected Yandex account.");
     }
@@ -509,11 +530,38 @@ export class MusicAssistantAdapter implements PlayerVolumePort {
     }
     if (!operation.isBuiltin || !operation.tools.has("get_favorites")) {
       const playlists = await this.searchCatalog(operation, "playlist", FAVORITES_NAMES[0], FAVORITES_NAMES);
-      const favorite = chooseMusicItem(playlists.filter((item) => matchesProvider(item, "library")), "playlist");
+      const local: MusicItem[] = [];
+      for (const item of playlists) {
+        const mappings = await operation.readPlaylistMappings(item);
+        if (mappings.length && mappings.every((mapping) => mapping.provider_domain === "builtin")) local.push(item);
+      }
+      const favorite = chooseMusicItem(local, "playlist");
       return favorite ? [favorite] : [];
     }
     const result = await operation.call("get_favorites", { media_type: "track", limit: MAX_FAVORITE_TRACKS });
     return rows(result, "items").flatMap(readMusicItem).filter((item) => matchesProvider(item, "library")).slice(0, MAX_FAVORITE_TRACKS);
+  }
+
+  private async selectPersonalPlaylists(
+    operation: MusicOperation, items: MusicItem[], account: string, expectedId?: string,
+  ): Promise<MusicItem[]> {
+    const verified: MusicItem[] = [];
+    for (const item of [...new Map(items.map((entry) => [entry.uri, entry])).values()]) {
+      const nativePrefix = `${account}://playlist/`;
+      if (item.uri.startsWith(nativePrefix) && (!expectedId || item.uri === `${nativePrefix}${expectedId}`)) {
+        verified.push(item);
+        continue;
+      }
+      // MA can resolve a native URI back to a library playlist, then select
+      // any available provider mapping at playback. A shared alias is unsafe.
+      const mappings = await operation.readPlaylistMappings(item);
+      const itemId = expectedId ?? mappings[0]?.item_id;
+      if (typeof itemId === "string" && itemId && mappings.length
+          && mappings.every((mapping) => mapping.provider_instance === account && mapping.item_id === itemId)) {
+        verified.push(item);
+      }
+    }
+    return verified;
   }
 
   private getYandexAccount(type: "default" | "wave" | "favorites", provider?: string): string | undefined {
