@@ -50,6 +50,7 @@ interface Connection {
   turnRevision: number;
   pendingCalls: Set<string>;
   knownCalls: Set<string>;
+  callTurnRevisions: Map<string, number>;
   checkpoint?: string;
   tentativeCheckpoint?: string;
   session?: LiveModelSession;
@@ -105,14 +106,14 @@ export class GeminiRecoveringSession implements LiveModelSession {
     }
   }
 
-  async sendRealtimeAudio(audio: LiveModelAudio): Promise<void | false> {
+  async sendRealtimeAudio(audio: LiveModelAudio, onSubmit?: () => void): Promise<void | false> {
     const connection = this.current;
     if (!connection?.session) return false;
     if (!isQuietPcm16(audio)) {
       connection.hasUnsettledAudio = true;
       this.invalidateCheckpoint(connection);
     }
-    if (await connection.session.sendRealtimeAudio(audio) === false || this.current !== connection) return false;
+    if (await connection.session.sendRealtimeAudio(audio, onSubmit) === false || this.current !== connection) return false;
   }
 
   async sendText(text: string): Promise<void | false> {
@@ -123,10 +124,10 @@ export class GeminiRecoveringSession implements LiveModelSession {
     this.confirmNewInput(connection);
   }
 
-  async sendAudioStreamEnd(): Promise<boolean> {
+  async sendAudioStreamEnd(onSubmit?: () => void): Promise<boolean> {
     const connection = this.current;
     if (!connection?.session) return false;
-    return connection.session.sendAudioStreamEnd();
+    return connection.session.sendAudioStreamEnd(onSubmit);
   }
 
   settleTentativeAudio(): void {
@@ -152,8 +153,8 @@ export class GeminiRecoveringSession implements LiveModelSession {
     const owner = this.calls.get(call);
     const connection = this.current;
     if (!connection?.session || owner?.connection !== connection) return false;
-    this.invalidateCheckpoint(connection);
-    if (response.cancelled === true) {
+    if (owner.turnRevision === connection.turnRevision) this.invalidateCheckpoint(connection);
+    if (response.cancelled === true && owner.turnRevision === connection.turnRevision) {
       this.blockInterruptedTurn(connection);
     }
     const sent = await connection.session.sendToolResponse(owner.original, response, options);
@@ -206,7 +207,8 @@ export class GeminiRecoveringSession implements LiveModelSession {
       isTurnOpen: false, needsCleanTurn: false, isEndingInterruptedTurn: false, hasCleanInput: false,
       isLedgerFull: false, checkpoint: previous?.handle,
       hasSettledTurn: false, hasAssistantOutput: false, expectsToolOutput: false, turnRevision: 0,
-      pendingCalls: new Set(), knownCalls: previous?.knownCalls ?? new Set(), abort: new AbortController(),
+      pendingCalls: new Set(), knownCalls: previous?.knownCalls ?? new Set(),
+      callTurnRevisions: new Map(), abort: new AbortController(),
     };
     this.current = connection;
     const signal = startupSignal ? AbortSignal.any([connection.abort.signal, startupSignal]) : connection.abort.signal;
@@ -264,9 +266,18 @@ export class GeminiRecoveringSession implements LiveModelSession {
     }
     const content = message.serverContent;
     const hasSpeechBoundary = activity === "ACTIVITY_START";
+    const cancellation = message.toolCallCancellation;
+    const cancelsCurrentTurn = !!cancellation && (!Array.isArray(cancellation.ids) || !cancellation.ids.length ||
+      cancellation.ids.some((id) => {
+        const scopedId = `${connection.namespace}:${id}`;
+        if (this.inheritedCalls.has(scopedId)) return false;
+        const revision = connection.callTurnRevisions.get(scopedId);
+        if (revision === undefined) return !connection.knownCalls.has(scopedId);
+        return revision === connection.turnRevision && !hasSpeechBoundary;
+      }));
     const hasOutput = Boolean(content?.modelTurn || content?.outputTranscription?.text
       || content?.generationComplete || content?.interrupted || content?.turnComplete
-      || message.toolCall || message.toolCallCancellation);
+      || message.toolCall || cancelsCurrentTurn);
     const hasTranscript = Boolean(content?.interimInputTranscription?.text || content?.inputTranscription?.text);
     if (connection.isAwaitingUserInput) {
       if (hasOutput) {
@@ -290,11 +301,11 @@ export class GeminiRecoveringSession implements LiveModelSession {
       connection.hasTentativeAudio = hasSpeechBoundary;
     }
     if (isUserActivity && hasTranscript) connection.hasUserEvidence = true;
-    if (hasAssistantOutput || message.toolCallCancellation) {
+    if (hasAssistantOutput || cancelsCurrentTurn) {
       connection.isUnchanged = false;
       this.invalidateCheckpoint(connection);
     }
-    if (content?.interrupted || message.toolCallCancellation) {
+    if (content?.interrupted || cancelsCurrentTurn) {
       // VAD can announce the new input before Gemini finishes the old response.
       const hasBargeIn = connection.hasTentativeAudio && !connection.hasAssistantOutput;
       this.blockInterruptedTurn(connection);
@@ -323,6 +334,7 @@ export class GeminiRecoveringSession implements LiveModelSession {
   }
 
   private forwardEvent(connection: Connection, event: LiveModelEvent): void {
+    if (this.current !== connection || connection.abort.signal.aborted) return;
     const scope = (id: string) => `${connection.namespace}:${id}`;
     if (event.type === "tool_call") {
       const original = event.call;
@@ -330,7 +342,10 @@ export class GeminiRecoveringSession implements LiveModelSession {
       if (call.id && this.inheritedCalls.has(call.id)) return;
       if (call.id && !connection.knownCalls.has(call.id)) {
         connection.pendingCalls.add(call.id);
-        if (connection.knownCalls.size < MAX_KNOWN_TOOL_CALLS) connection.knownCalls.add(call.id);
+        if (connection.knownCalls.size < MAX_KNOWN_TOOL_CALLS) {
+          connection.knownCalls.add(call.id);
+          connection.callTurnRevisions.set(call.id, connection.turnRevision);
+        }
         else connection.isLedgerFull = true;
       }
       this.calls.set(call, { connection, original, turnRevision: connection.turnRevision });

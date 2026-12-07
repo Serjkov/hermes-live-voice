@@ -1,5 +1,5 @@
 import { z } from "zod/v3";
-import { VoiceLifecycleMessageSchema } from "./voice-lifecycle.js";
+import { VoiceGenerationSchema, VoiceLifecycleMessageSchema } from "./voice-lifecycle.js";
 
 const REQUEST_ID_MAX_CHARS = 128;
 const CLIENT_METADATA_MAX_CHARS = 256;
@@ -106,6 +106,7 @@ const ResponseCancelMessageSchema = z
     id: OptionalRequestIdSchema,
     reason: ClientReasonSchema.optional(),
     truncate: RealtimeResponseTruncationSchema.optional(),
+    playbackGeneration: VoiceGenerationSchema.optional(),
   })
   .strict();
 

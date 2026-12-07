@@ -76,6 +76,21 @@ function setup(options: {
 }
 
 describe("Gemini Live session resumption", () => {
+  it("keeps the settled checkpoint for B after cancellation of an exact old tool from A", async () => {
+    const { opening, initial, callbacks } = setup({ deviceResumption: true });
+    const session = await opening;
+    initial.message(tool);
+    const event = callbacks.onEvent.mock.calls.map(([entry]) => entry).find((entry) => entry.type === "tool_call");
+    await session.sendToolResponse(event.call, { ok: true });
+    initial.turnComplete("settled-a");
+    await session.sendText("Fixture input B");
+    initial.message({ serverContent: { outputTranscription: { text: "Fixture answer B" } } });
+    initial.message({ toolCallCancellation: { ids: ["same"] } });
+    initial.turnComplete("settled-b");
+    expect(session.getResumePoint?.()?.handle).toBe("settled-b");
+    await session.close();
+  });
+
   it.each(["socket close", "GoAway"] as const)("never resumes the previous turn's checkpoint on %s", async (boundary) => {
     const { opening, initial, sockets, callbacks } = setup({ deviceResumption: true });
     const session = await opening;

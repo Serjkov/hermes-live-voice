@@ -3,7 +3,7 @@
 ## Unreleased
 
 - Add opt-in Sunny Speaker ID with local CAM++ recognition, Speaker Lab profile import, and per-request voice attribution for Gemini and Hermes.
-
+- Fence Sunny barge-in across Gemini and the patched Xiaozhi relay, clear unsent TTS independently of Gemini generation, retain VAD-confirmed new speech, and keep interrupted task results available until the relay playback grace has elapsed.
 - Recover Linux task-state ownership after process death without operator unlock, while excluding other gateways and offline writers. Bound shutdown waits and keep legacy lock migration explicit.
 - Reconcile Hermes idempotent admission and uncertain run status, fence unsafe repeats after voice recovery, and retain Direct MCP handoff guards across gateway restarts.
 - Bind task notification acknowledgement and speech to the exact notice. Keep interrupted results available, distinguish declining from deferring, and require matching relay playback confirmation for Sunny.

@@ -83,7 +83,7 @@ export type LiveModelEvent =
     }
   | { type: "tool_call"; call: LiveToolCall; resumed?: true }
   | { type: "tool_call_cancelled"; callIds: string[] }
-  | { type: "conversation_input_started" }
+  | { type: "conversation_input_started"; audioOffsetMs?: number }
   | { type: "conversation_input_stopped" }
   | { type: "speaker_input_activity"; activity: "ACTIVITY_START" | "ACTIVITY_END"; audioOffsetMs?: number }
   | { type: "ducking_speech_activity"; activity: "ACTIVITY_START" | "ACTIVITY_END"; audioOffsetMs?: number }
@@ -119,10 +119,10 @@ export interface LiveToolResponseOptions {
 
 export interface LiveModelSession {
   /** False means input was dropped during provider recovery and will not be replayed. */
-  sendRealtimeAudio(audio: LiveModelAudio): Promise<void | false>;
+  sendRealtimeAudio(audio: LiveModelAudio, onSubmit?: () => void): Promise<void | false>;
   sendText(text: string): Promise<void | false>;
   /** Returns true when this call starts or schedules a provider response. */
-  sendAudioStreamEnd(): Promise<boolean>;
+  sendAudioStreamEnd(onSubmit?: () => void): Promise<boolean>;
   settleTentativeAudio?(): void;
   cancelResponse(reason?: string, truncate?: RealtimeResponseTruncation): Promise<boolean>;
   /** Retire the uncorrelatable output stream before accepting replacement input. */

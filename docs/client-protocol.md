@@ -181,6 +181,18 @@ extension to work.
   `playbackGeneration`. An older gateway ignores the upgrade request header
   and receives no lifecycle frames.
 
+With the fourth Sunny relay patch, a Gemini gateway can additionally echo
+`X-Hermes-Live-Response-Fencing: 1`. Forward both optional header names in both
+upgrade directions. On this connection, `response.started` and
+`response.completed` carry the playback generation and, when activated, its
+`playbackInteraction`. Audio, assistant transcripts and terminal events can
+carry the matching `playbackGeneration`. Ignore mismatched media or terminal
+events; a silent completion without a start never opens audio. A relay may
+target `response.cancel` with `playbackGeneration`. When an abort has no known
+generation, send it with an `id` and use the matching
+`response.cancelled.requestId` as the acknowledgement before accepting
+another response. None of these messages acknowledges physical playback.
+
 ## Task Controls
 
 All task controls require a unique request `id`. They are owner-scoped; a valid-looking task id owned by another scope is treated as not found.

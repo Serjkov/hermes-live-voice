@@ -34,6 +34,7 @@ export class SpeakerSession {
   private startSample?: number;
   private sealed?: { endSample: number; expiresAt: number; context: SpeakerContext };
   private samplesSent = 0;
+  private interactionStartSample = 0;
   private laneOrigin?: number;
   private lastSignalSample = 0;
   private isClockAligned = true;
@@ -49,7 +50,7 @@ export class SpeakerSession {
     this.lane = audio.open(sessionId, (event) => this.receive(event), () => this.reset("worker_unavailable"));
   }
 
-  push(pcm: Buffer): void {
+  push(pcm: Buffer, isCurrentInteraction = true): void {
     if (!pcm.length || !this.isClockAligned) return;
     if (this.isStreamEnded) {
       this.retire();
@@ -57,6 +58,13 @@ export class SpeakerSession {
     }
     const frameStart = this.samplesSent;
     this.samplesSent += pcm.length / 2;
+    if (!isCurrentInteraction) {
+      // The provider still sees this audio. Keep its sample clock without
+      // letting a queued frame from the previous wake seed the new voice.
+      this.interactionStartSample = this.samplesSent;
+      this.reset("retired_relay_audio");
+      return;
+    }
     if (pcm.length > MAX_SPEAKER_FRAME_BYTES) {
       this.reset("input_dropped");
       return;
@@ -75,10 +83,12 @@ export class SpeakerSession {
   }
 
   providerStart(offsetMs?: number): void {
-    if (this.startSample !== undefined || offsetMs === undefined) this.reset("unmatched_start");
+    const startSample = this.toSample(offsetMs);
+    if (this.startSample !== undefined || startSample === undefined ||
+        startSample < this.interactionStartSample) this.reset("unmatched_start");
     this.retire();
     this.revision++;
-    this.startSample = this.toSample(offsetMs);
+    if (startSample !== undefined && startSample >= this.interactionStartSample) this.startSample = startSample;
   }
 
   providerEnd(offsetMs?: number): void {
@@ -106,7 +116,7 @@ export class SpeakerSession {
     this.clearLane();
     this.isStreamEnded = true;
     this.isClockAligned = true;
-    this.samplesSent = this.lastSignalSample = 0;
+    this.samplesSent = this.lastSignalSample = this.interactionStartSample = 0;
   }
 
   loseClock(reason: string): void {
@@ -118,7 +128,12 @@ export class SpeakerSession {
     this.reset("provider_stream_replaced");
     this.isClockAligned = true;
     this.isStreamEnded = false;
-    this.samplesSent = this.lastSignalSample = 0;
+    this.samplesSent = this.lastSignalSample = this.interactionStartSample = 0;
+  }
+
+  beginInteraction(): void {
+    this.reset("relay_activation");
+    this.interactionStartSample = this.samplesSent;
   }
 
   retire(): void {

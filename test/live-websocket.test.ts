@@ -10,7 +10,9 @@ import { loadConfig, makeSessionKey, type AppConfig } from "../src/config.js";
 import type { SpeakerAudio, SpeakerEvent } from "../src/application/live-gateway/speaker-session.js";
 import type { Logger } from "../src/logger.js";
 import type { ApprovalChoice } from "../src/domain/protocol/client-protocol.js";
-import { VOICE_LIFECYCLE_HEADER, VOICE_LIFECYCLE_VERSION } from "../src/domain/protocol/voice-lifecycle.js";
+import {
+  RELAY_RESPONSE_FENCING_HEADER, VOICE_LIFECYCLE_HEADER, VOICE_LIFECYCLE_VERSION,
+} from "../src/domain/protocol/voice-lifecycle.js";
 import type { HermesRunEvent } from "../src/domain/protocol/server-protocol.js";
 import {
   HermesChatError,
@@ -69,6 +71,330 @@ afterEach(async () => {
   await Promise.allSettled(openServers.splice(0).map((server) => server.close()));
   for (const directory of stateDirectories.splice(0)) rmSync(directory, { recursive: true, force: true });
   vi.restoreAllMocks();
+});
+
+describe("Sunny barge-in across response generations", () => {
+  it("isolates old PCM, transcripts and terminal events across two final-mode interruptions", async () => {
+    const config = bargeInConfig();
+    const { provider, transports } = createGeminiWireFixture(config);
+    const server = await startTestServer({ config, hermes: new PilotHermesHarness(), provider });
+    const client = await openXiaozhiRelay(server, config, true);
+    await client.messages.wait("session.ready");
+    for (const [index, data] of ["AQE=", "AgI="].entries()) {
+      const current = transports[index]!;
+      current.message(geminiAudio(data));
+      const output = await client.messages.wait("audio.output", (entry) => entry.data === data);
+      expect(output.playbackGeneration).toBe(index + 1);
+      if (index === 0) current.message({ serverContent: { interrupted: true } });
+      else current.message({ voiceActivity: { type: "ACTIVITY_START", audioOffset: "0s" } });
+      const cancelled = await client.messages.wait("response.cancelled");
+      expect(cancelled.playbackGeneration).toBe(output.playbackGeneration);
+      await waitUntil(() => transports.length === index + 2);
+      current.message(geminiAudio("Dw8="));
+      current.message({ serverContent: { inputTranscription: { text: "Old user" }, outputTranscription: { text: "Old Sunny" } } });
+      current.message({ serverContent: { interrupted: true, turnComplete: true } });
+      current.message({ serverContent: { turnComplete: true } });
+    }
+    const current = transports[2]!;
+    current.message(geminiAudio("AwM="));
+    const next = await client.messages.wait("audio.output");
+    expect(next).toMatchObject({ data: "AwM=", playbackGeneration: 3 });
+    send(client.socket, { type: "response.cancel", id: "late-device-abort", playbackGeneration: 2 });
+    current.message({ serverContent: { turnComplete: true } });
+    expect(await client.messages.wait("response.completed")).toMatchObject({ playbackGeneration: 3 });
+    expect(client.messages.observed.filter(({ type }) => type === "response.cancelled")).toHaveLength(2);
+    expect(client.messages.observed.filter(({ type }) => type === "transcript.delta")).toHaveLength(0);
+    expect(transports).toHaveLength(3);
+  });
+
+  it.each(["final", "streaming"] as const)("cuts relay playback after generation completes (%s)", async (delivery) => {
+    const config = bargeInConfig(delivery);
+    const { provider, transports } = createGeminiWireFixture(config);
+    const server = await startTestServer({ config, hermes: new PilotHermesHarness(), provider });
+    const client = await openXiaozhiRelay(server, config, true);
+    await client.messages.wait("session.ready");
+    const current = transports[0]!;
+    current.message(geminiAudio("AQE="));
+    current.message({ serverContent: { turnComplete: true } });
+    const completion = await client.messages.wait("response.completed");
+    // Even the Listening grace is not evidence that the paced relay drained.
+    vi.spyOn(Date, "now").mockReturnValue(Date.now() + 6_500);
+    current.message({ voiceActivity: { type: "ACTIVITY_START", audioOffset: "0s" } });
+    expect(await client.messages.wait("response.cancelled"))
+      .toMatchObject({ playbackGeneration: completion.playbackGeneration });
+    expect(transports).toHaveLength(1);
+    current.message(geminiAudio("AgI="));
+    expect(await client.messages.wait("audio.output", (entry) => entry.data === "AgI="))
+      .toMatchObject({ playbackGeneration: completion.playbackGeneration + 1 });
+  });
+
+  it("does not cancel a new Hermes action on a scoped abort of the previous playback", async () => {
+    const config = bargeInConfig();
+    const provider = new RecordingLiveAdapter();
+    const hermes = new PilotHermesHarness();
+    const pending = deferred<HermesSessionChatResult>();
+    hermes.agentBehavior = () => pending.promise;
+    const server = await startTestServer({ config, hermes, provider });
+    const client = await openXiaozhiRelay(server, config, true);
+    await client.messages.wait("session.ready");
+    try {
+      emitGeminiSpeech(provider, 100);
+      const old = await client.messages.wait("response.completed");
+      provider.emit({ type: "tool_call", call: conversationCall("new-agent-turn", "Fixture request") });
+      await waitUntil(() => hermes.agentCalls.length === 1);
+      send(client.socket, { type: "response.cancel", playbackGeneration: old.playbackGeneration });
+      expect(await client.messages.wait("response.cancelled")).toMatchObject({ playbackGeneration: old.playbackGeneration });
+      expect(hermes.agentCalls[0]!.options.signal.aborted).toBe(false);
+      pending.resolve({ sessionId: "session_1", content: "Fixture result" });
+      expect((await provider.latest.toolResponses.wait((entry) => entry.call.id === "new-agent-turn")).response)
+        .toMatchObject({ ok: true });
+      expect(provider.latest.streamingRestarts).toEqual([]);
+    } finally {
+      pending.resolve({ sessionId: "session_1", content: "Fixture result" });
+    }
+  });
+
+  it("replays only the VAD-confirmed syllable when the first mic frame preceded device abort", async () => {
+    const config = bargeInConfig();
+    config.speakerId = loadConfig({ SPEAKER_ID_ENABLED: "true" }).speakerId;
+    const { provider, transports } = createGeminiWireFixture(config);
+    const push = vi.fn(() => true);
+    const speakerAudio: SpeakerAudio = { open: () => ({ push, reset: vi.fn(), close: vi.fn() }) };
+    const server = await startTestServer({ config, hermes: new PilotHermesHarness(), provider, speakerAudio });
+    const client = await openXiaozhiRelay(server, config, true);
+    await client.messages.wait("session.ready");
+    const current = transports[0]!;
+    current.message(geminiAudio("AQE="));
+    const output = await client.messages.wait("audio.output");
+    const mic = { type: "audio.input", mimeType: "audio/pcm;rate=16000" };
+    send(client.socket, { ...mic, data: Buffer.from([8, 8, 9, 9]).toString("base64") });
+    await waitUntil(() => current.sendRealtimeInput.mock.calls.length === 1);
+    send(client.socket, { type: "response.cancel", reason: "device interruption", playbackGeneration: output.playbackGeneration });
+    await client.messages.wait("response.cancelled");
+    expect(transports).toHaveLength(1);
+    current.message(geminiAudio("Dw8="));
+    current.message({ serverContent: { interrupted: true, turnComplete: true } });
+    current.message({ voiceActivity: { type: "ACTIVITY_START", audioOffset: "0.0000625s" } });
+    await waitUntil(() => transports.length === 2);
+    send(client.socket, { ...mic, data: "Cgo=" });
+    await waitUntil(() => transports[1]!.sendRealtimeInput.mock.calls.length === 2);
+    expect(transports[1]!.sendRealtimeInput.mock.calls.map(([payload]) => payload.audio.data)).toEqual(["CQk=", "Cgo="]);
+    expect(client.messages.observed.filter(({ type }) => type === "audio.output")).toHaveLength(1);
+    await delay(350);
+    send(client.socket, { ...mic, data: "Cws=" });
+    await waitUntil(() => transports[1]!.sendRealtimeInput.mock.calls.length === 3);
+    expect(push).not.toHaveBeenCalled(); // Replay changed the provider's PCM origin.
+    send(client.socket, { type: "audio.end" });
+    send(client.socket, { ...mic, data: "DAw=" });
+    await waitUntil(() => transports[1]!.sendRealtimeInput.mock.calls.length === 5);
+    expect(push).toHaveBeenCalledExactlyOnceWith(Buffer.from("DAw=", "base64"));
+  });
+
+  it("attributes queued PCM only on the replacement socket and ignores a retired relay abort", async () => {
+    const config = bargeInConfig();
+    config.server.providerReadyTimeoutMs = 2_000;
+    config.speakerId = loadConfig({ SPEAKER_ID_ENABLED: "true" }).speakerId;
+    const allowReplacement = deferred<void>();
+    const { provider, transports } = createGeminiWireFixture(config, (index) => index === 1 ? allowReplacement.promise : undefined);
+    let receive!: (event: SpeakerEvent) => void;
+    const push = vi.fn(() => true);
+    const close = vi.fn();
+    const speakerAudio: SpeakerAudio = { open: (_id, listener) => {
+      receive = listener;
+      return { push, reset: vi.fn(), close };
+    } };
+    const server = await startTestServer({ config, hermes: new PilotHermesHarness(), provider, speakerAudio });
+    const client = await openXiaozhiRelay(server, config, true);
+    try {
+      await client.messages.wait("session.ready");
+      const old = transports[0]!;
+      old.message(geminiAudio("AQE="));
+      const output = await client.messages.wait("audio.output");
+      send(client.socket, { type: "response.cancel", playbackGeneration: output.playbackGeneration });
+      await client.messages.wait("response.cancelled");
+      await waitUntil(() => transports.length === 2);
+
+      const framesForCheckpoint = 25;
+      const frame = Buffer.alloc(1920).toString("base64");
+      send(client.socket, { type: "audio.input", mimeType: "audio/pcm;rate=16000", data: frame });
+      send(client.socket, { type: "voice.lifecycle", interaction: 2, event: { kind: "activated", deviceId: "room_a", source: "detect" } });
+      for (let index = 0; index < framesForCheckpoint; index++) {
+        send(client.socket, { type: "audio.input", mimeType: "audio/pcm;rate=16000", data: frame });
+      }
+      old.message({ voiceActivity: { type: "ACTIVITY_START", audioOffset: "5s" } });
+      old.message({ voiceActivity: { type: "ACTIVITY_END", audioOffset: "6s" } });
+      await delay(350); // Allow the acoustic tail to expire with the socket still opening.
+      expect(push).not.toHaveBeenCalled();
+      allowReplacement.resolve();
+      const current = transports[1]!;
+      await waitUntil(() => current.sendRealtimeInput.mock.calls.length === framesForCheckpoint + 1);
+      expect(push).toHaveBeenCalledTimes(framesForCheckpoint);
+
+      const person = { status: "identified", id: "ab200937-48df-4955-84af-c2f737812d80", name: "Voice fixture" } as const;
+      current.message({ voiceActivity: { type: "ACTIVITY_START", audioOffset: "0.06s" } });
+      receive({ type: "start", utterance: 1, startSample: 0 });
+      receive({ type: "checkpoint", utterance: 1, endSample: 24_000, speechSeconds: 1.5, embeddingMs: 20,
+        context: person, reason: "accepted" });
+      current.message({ voiceActivity: { type: "ACTIVITY_END", audioOffset: "1.56s" } });
+      send(client.socket, { type: "response.cancel", playbackGeneration: output.playbackGeneration });
+      await client.messages.expectNone("response.cancelled", 30);
+      const readSpeaker = async (id: string, count: number) => {
+        current.message({ toolCall: { functionCalls: [{ id, name: "get_current_speaker", args: {} }] } });
+        await waitUntil(() => current.sendToolResponse.mock.calls.length === count);
+        return current.sendToolResponse.mock.calls[count - 1]?.[0].functionResponses[0].response;
+      };
+      expect(await readSpeaker("fresh-speaker", 1)).toMatchObject({ speaker_id: person.id });
+      send(client.socket, { type: "voice.lifecycle", interaction: 3, event: { kind: "activated", deviceId: "room_a", source: "detect" } });
+      send(client.socket, { type: "task.list", id: "after-activation" });
+      await client.messages.wait("task.snapshot", (entry) => entry.requestId === "after-activation");
+      expect(await readSpeaker("after-wake", 2)).toEqual({ speaker_status: "unknown" });
+      client.socket.close();
+      await waitUntil(() => close.mock.calls.length === 1);
+    } finally {
+      allowReplacement.resolve();
+    }
+  });
+
+  it("requires a fresh input boundary after recovery without wedging a continuous microphone", async () => {
+    const config = bargeInConfig();
+    const provider = new RecordingLiveAdapter();
+    const server = await startTestServer({ config, hermes: new PilotHermesHarness(), provider });
+    const client = await openXiaozhiRelay(server, config, true);
+    await client.messages.wait("session.ready");
+    const callbacks = provider.latest.params.callbacks;
+    callbacks.onRecovering?.(true, true);
+    await client.messages.wait("response.cancelled");
+    callbacks.onRecovered?.(false);
+    const mic = { type: "audio.input", mimeType: "audio/pcm;rate=16000" };
+    send(client.socket, { ...mic, data: "AQE=" });
+    await client.messages.wait("session.error", (entry) => entry.code === "realtime_provider_input_dropped");
+    const shortQuiet = Buffer.alloc(3_200).toString("base64");
+    send(client.socket, { ...mic, data: shortQuiet });
+    send(client.socket, { ...mic, data: "AgI=" }); // Clears partial quiet evidence.
+    send(client.socket, { ...mic, data: Buffer.alloc(9_600).toString("base64") });
+    send(client.socket, { ...mic, data: "AwM=" });
+    await waitUntil(() => provider.latest.audioInputs.length === 1);
+    expect(provider.latest.audioInputs.map(({ data }) => data)).toEqual(["AwM="]);
+  });
+
+  it("releases a relay connection after recovery when no fresh input boundary can be established", async () => {
+    const config = bargeInConfig();
+    const provider = new RecordingLiveAdapter();
+    const server = await startTestServer({ config, hermes: new PilotHermesHarness(), provider });
+    const client = await openXiaozhiRelay(server, config, true);
+    await client.messages.wait("session.ready");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const callbacks = provider.latest.params.callbacks;
+      callbacks.onRecovering?.(true, true);
+      callbacks.onRecovered?.(false);
+      await vi.advanceTimersByTimeAsync(5_000);
+      await client.messages.wait("session.error", (entry) => entry.code === "realtime_provider_input_restart_required");
+      expect(await client.messages.waitForClose()).toMatchObject({ code: 1011 });
+      expect(provider.latest.audioInputs).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("fences an accepted background submission before its receipt returns during a planned restart", async () => {
+    const { hermes, provider, client } = await startStreamingAgentTest();
+    const originalSubmit = TaskSupervisor.prototype.submit;
+    const release = deferred<void>();
+    const persisted = deferred<void>();
+    vi.spyOn(TaskSupervisor.prototype, "submit").mockImplementation(async function (this: TaskSupervisor, ...args) {
+      const task = await originalSubmit.apply(this, args);
+      persisted.resolve();
+      await release.promise;
+      return task;
+    });
+    try {
+      provider.emit({ type: "tool_call", call: backgroundTaskCall("old-receipt", "Perform one fixture operation") });
+      await persisted.promise;
+      await waitUntil(() => hermes.startCalls.length === 1);
+      provider.emit({ type: "response", status: "started" });
+      provider.emit({ type: "conversation_input_started" });
+      await client.messages.wait("response.cancelled");
+      expect(await callVoiceTool(provider, "new-receipt", "start_background_task", { message: "Perform one fixture operation" }))
+        .toMatchObject({ ok: false, code: "previous_task_unconfirmed" });
+      const inbox = await callVoiceTool(provider, "inbox-during-cut", "list_background_tasks");
+      expect(inbox.tasks).toHaveLength(1);
+      expect(hermes.stopCalls).toEqual([]);
+    } finally {
+      release.resolve();
+    }
+  });
+
+  it("keeps a result readable when interrupted after relay drain but before local playback settles", async () => {
+    const config = bargeInConfig();
+    const hermes = new PilotHermesHarness();
+    const provider = new RecordingLiveAdapter();
+    const server = await startTestServer({ config, hermes, provider });
+    const client = await openXiaozhiRelay(server, config, true);
+    await client.messages.wait("session.ready");
+    const taskId = await submitVoiceTask(provider, "Task to read twice", "silent");
+    provider.emit({ type: "response", status: "completed" });
+    await waitUntil(() => hermes.startCalls.length === 1);
+    hermes.complete(hermes.runIdForInput("Task to read twice"), "Retained text");
+    await client.messages.wait("task.completed", (entry) => entry.taskId === taskId);
+    const read = (id: string) => callVoiceTool(provider, id, "get_background_task", { task_id: taskId, include_output: true });
+    const drain = (generation: number) => send(client.socket, {
+      type: "voice.lifecycle", interaction: 1, event: { kind: "output_drained", generation },
+    });
+    expect(await read("first-read")).toMatchObject({ ok: true });
+    emitGeminiSpeech(provider);
+    const first = await client.messages.wait("response.completed", (entry) => entry.playbackGeneration > 0);
+    drain(first.playbackGeneration);
+    // A round trip ensures the drain was handled before VAD.
+    send(client.socket, { type: "task.get", id: "after-drain", taskId });
+    await client.messages.wait("task.snapshot", (entry) => entry.requestId === "after-drain");
+    expect(storedTask(config.tasks.stateFile, taskId)?.notification?.voiceDisposition).toBeUndefined();
+    provider.emit({ type: "conversation_input_started" });
+    await client.messages.wait("response.cancelled");
+    provider.emit({ type: "conversation_input_stopped" });
+    expect(await read("second-read")).toMatchObject({ ok: true, task: { result: { output: "Retained text" } } });
+    emitGeminiSpeech(provider);
+    const second = await client.messages.wait("response.completed", (entry) => entry.playbackGeneration > first.playbackGeneration);
+    drain(first.playbackGeneration);
+    drain(second.playbackGeneration);
+    await waitUntil(() => storedTask(config.tasks.stateFile, taskId)?.notification?.voiceDisposition === "read");
+    expect(provider.latest.streamingRestarts).toEqual([]);
+  });
+
+  it("does not close a new response when the cancelled old music receipt also rejects", async () => {
+    const music = await startMusicMcpFixture();
+    const pending = deferred<void>();
+    try {
+      const config = bargeInConfig();
+      config.directMusic = { url: music.url, defaultPlayer: "speaker_a", fallbackToHermes: false, timeoutMs: 1_000 };
+      const hermes = new PilotHermesHarness();
+      const provider = new RecordingLiveAdapter();
+      const server = await startTestServer({ config, hermes, provider });
+      const client = await openXiaozhiRelay(server, config, true);
+      await client.messages.wait("session.ready");
+      provider.latest.toolResponseBehavior = () => pending.promise;
+      const args = { action: "up", level: 10 };
+      provider.emit({ type: "tool_call", call: { id: "old-music", name: "music_volume", args } });
+      expect((await provider.latest.toolResponses.wait((entry) => entry.call.id === "old-music")).response.ok).toBe(true);
+      provider.emit({ type: "ducking_speech_activity", activity: "ACTIVITY_START" });
+      provider.emit({ type: "conversation_input_started" });
+      provider.emit({ type: "conversation_input_stopped" });
+      provider.emit({ type: "response", status: "started" });
+      provider.emit({ type: "tool_call_cancelled", callIds: ["old-music"] });
+      pending.reject(new Error("Fixture delivery lost"));
+      emitGeminiSpeech(provider);
+      await client.messages.wait("audio.output");
+      await client.messages.wait("response.completed");
+      await client.messages.expectNone("session.error", 50);
+      provider.latest.toolResponseBehavior = undefined;
+      expect(await callVoiceTool(provider, "music-retry", "music_volume", args))
+        .toMatchObject({ ok: false, code: "previous_command_unconfirmed" });
+      expect(music.calls.filter((entry) => entry.name === "volume_volume_set")).toHaveLength(1);
+    } finally {
+      pending.resolve();
+      await music.close();
+    }
+  });
 });
 
 describe("live gateway WebSocket", () => {
@@ -1573,7 +1899,9 @@ describe("live gateway WebSocket", () => {
       } else if (kind === "voice") {
         provider.emit({ type: "conversation_input_stopped" });
       }
-      // Even PCM without an explicit start must reopen relay playback.
+      // Unscoped audio cannot reopen playback after a cut.
+      provider.emit({ type: "audio", audio: { data: "BAQ=", mimeType: "audio/pcm;rate=24000" } });
+      provider.emit({ type: "response", status: "started" });
       provider.emit({ type: "audio", audio: { data: "AwM=", mimeType: "audio/pcm;rate=24000" } });
       provider.emit({ type: "response", status: "completed" });
       await client.messages.wait("audio.output");
@@ -3175,6 +3503,8 @@ describe("realtime provider lifecycle boundaries", () => {
     expect(client.socket.readyState).toBe(WebSocket.OPEN);
 
     // Identical content is allowed when the user explicitly asks again.
+    resumed.message({ serverContent: { turnComplete: true } });
+    await client.messages.wait("response.completed");
     send(client.socket, { type: "text.input", text: "Please run the same assignment again" });
     await waitUntil(() => resumed.session.sendRealtimeInput.mock.calls.length === 4);
     resumed.message({ toolCall: { functionCalls: [backgroundTaskCall("intentional_repeat", "Isolated background assignment")] } });
@@ -4271,7 +4601,7 @@ async function startTestServer(options: {
 
 async function connectClient(
   serverUrl: string,
-  options: { origin?: string | false; voiceLifecycle?: boolean; bearer?: string } = {},
+  options: { origin?: string | false; voiceLifecycle?: boolean; responseFencing?: boolean; bearer?: string } = {},
 ) {
   const websocketUrl = toWebSocketUrl(serverUrl);
   const parsed = new URL(websocketUrl);
@@ -4279,6 +4609,7 @@ async function connectClient(
   const headers = {
     ...(options.origin === false ? {} : { origin: options.origin ?? defaultOrigin }),
     ...(options.voiceLifecycle ? { [VOICE_LIFECYCLE_HEADER]: VOICE_LIFECYCLE_VERSION } : {}),
+    ...(options.responseFencing ? { [RELAY_RESPONSE_FENCING_HEADER]: VOICE_LIFECYCLE_VERSION } : {}),
     ...(options.bearer ? { authorization: `Bearer ${options.bearer}` } : {}),
   };
   const socket = new WebSocket(websocketUrl, { headers });
@@ -4290,14 +4621,47 @@ async function connectClient(
   return { socket, messages, upgradeHeaders };
 }
 
-async function openXiaozhiRelay(server: TestServer, config: AppConfig) {
+async function openXiaozhiRelay(server: TestServer, config: AppConfig, responseFencing = false) {
   const client = await connectClient(server.url, {
-    origin: false, voiceLifecycle: true, bearer: config.server.authToken,
+    origin: false, voiceLifecycle: true, responseFencing, bearer: config.server.authToken,
   });
   expect(client.upgradeHeaders[VOICE_LIFECYCLE_HEADER]).toBe(VOICE_LIFECYCLE_VERSION);
+  if (responseFencing) expect(client.upgradeHeaders[RELAY_RESPONSE_FENCING_HEADER]).toBe(VOICE_LIFECYCLE_VERSION);
   send(client.socket, { type: "session.start", protocolVersion: 6 });
   sendDuckingActivation(client.socket);
   return client;
+}
+
+function bargeInConfig(agentTurnDelivery: "final" | "streaming" = "final"): AppConfig {
+  const config = testConfig({ server: { authToken: "fixture-household-bearer", xiaozhiListenIdleMs: 10_000 } });
+  config.realtime.provider = "gemini";
+  config.gemini.apiKey = "fixture";
+  config.sunny = { promptMode: "original", agentTurn: "hidden", agentTurnDelivery };
+  return config;
+}
+
+function createGeminiWireFixture(config: AppConfig, beforeOpen?: (index: number) => Promise<void> | undefined) {
+  const transports: Array<{
+    message: (message: object) => void;
+    sendRealtimeInput: ReturnType<typeof vi.fn>;
+    sendToolResponse: ReturnType<typeof vi.fn>;
+  }> = [];
+  const provider = new GeminiLiveAdapter(config.gemini);
+  vi.spyOn(provider as any, "createClient").mockReturnValue({ live: { connect: async (params: LiveConnectParameters) => {
+    const sendRealtimeInput = vi.fn();
+    const sendToolResponse = vi.fn();
+    const index = transports.length;
+    transports.push({ message: (message) => params.callbacks.onmessage(message as LiveServerMessage),
+      sendRealtimeInput, sendToolResponse });
+    if (beforeOpen) await beforeOpen(index);
+    params.callbacks.onopen?.();
+    return { sendRealtimeInput, sendToolResponse, close: () => params.callbacks.onclose?.({} as CloseEvent) };
+  } } });
+  return { provider, transports };
+}
+
+function geminiAudio(data: string) {
+  return { serverContent: { modelTurn: { parts: [{ inlineData: { data } }] } } };
 }
 
 function duckingConfig(url: string): NonNullable<AppConfig["audioDucking"]> {

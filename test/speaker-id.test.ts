@@ -172,6 +172,29 @@ it("never guesses a boundary without offsets or after losing alignment, and resu
   expect(speaker.snapshot()).toEqual(unknown);
 });
 
+it("rejects a provider turn starting inside a retired relay interaction", () => {
+  const { make, listeners, push } = createSpeakerHarness();
+  const speaker = make("one");
+  const { event } = listeners.get("one")!;
+  speaker.beginInteraction();
+  speaker.push(Buffer.alloc(1920), false);
+  expect(push).not.toHaveBeenCalled();
+
+  speaker.providerStart(0);
+  pushSilence(speaker, 1500);
+  event({ type: "start", utterance: 1, startSample: 0 });
+  event(checkpoint(1));
+  speaker.providerEnd(1560);
+  expect(speaker.snapshot()).toEqual(unknown);
+
+  speaker.providerStart(1560);
+  pushSilence(speaker, 1500);
+  event({ type: "start", utterance: 2, startSample: 0 });
+  event(checkpoint(2, second));
+  speaker.providerEnd(3060);
+  expect(speaker.snapshot()).toEqual(second);
+});
+
 it("does not feed assistant playback or its acoustic tail into the speaker lane", () => {
   const { make, push } = createSpeakerHarness();
   const speaker = make("one");
