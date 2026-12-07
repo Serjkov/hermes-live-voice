@@ -72,6 +72,8 @@ class MusicOperation {
   hasAcceptedMutation = false;
   fallbackPlayer?: string;
   fallbackDestination?: string;
+  fallbackVolumeOwner?: string;
+  fallbackTargets?: readonly string[];
   releaseFallback?: DirectMusicResult["releaseFallback"];
   pending?: PendingMutation;
   onMutation?: () => void;
@@ -131,7 +133,7 @@ class MusicOperation {
 export class MusicAssistantAdapter implements PlayerVolumePort {
   private readonly client: DirectMcpClient;
   private readonly operations = new Map<string, Promise<void>>();
-  private readonly pendingFallbacks = new Set<string>();
+  private readonly pendingFallbacks = new Map<string, number>();
 
   constructor(
     private readonly config: MusicAssistantConnectionConfig & Partial<NonNullable<AppConfig["directMusic"]>>,
@@ -145,11 +147,26 @@ export class MusicAssistantAdapter implements PlayerVolumePort {
     return {
       execute: (tool, args, signal, requireDelivery) => this.execute(tool, args, context, signal, volumePolicy, requireDelivery),
       setDevicePlayer: (playerId) => { context.devicePlayer = playerId; },
-      hasUnconfirmedMutation: () => context.pending.size > 0 || context.handoffs.size > 0,
+      hasUnconfirmedMutation: () => context.pending.size > 0 || this.pendingFallbacks.size > 0,
     };
   }
 
   close(): Promise<void> { return this.client.close(); }
+
+  reserveRecoveredFallback(targets: readonly string[]): () => void {
+    const names = [...new Set(targets.map(normalizeMusicName))];
+    for (const name of names) this.pendingFallbacks.set(name, (this.pendingFallbacks.get(name) ?? 0) + 1);
+    let active = true;
+    return () => {
+      if (!active) return;
+      active = false;
+      for (const name of names) {
+        const remaining = (this.pendingFallbacks.get(name) ?? 0) - 1;
+        if (remaining > 0) this.pendingFallbacks.set(name, remaining);
+        else this.pendingFallbacks.delete(name);
+      }
+    };
+  }
 
   withPlayerVolume(playerId: string, run: Parameters<PlayerVolumePort["withPlayerVolume"]>[1]): Promise<void> {
     const operation = new MusicOperation(this.client, AbortSignal.timeout(this.config.timeoutMs));
@@ -216,7 +233,8 @@ export class MusicAssistantAdapter implements PlayerVolumePort {
           ...(reason.choices ? { choices: reason.choices } : {}),
           ...(operation.hasAcceptedMutation ? { accepted: true, confirmed: false } : {}),
         },
-        fallbackRequest, releaseFallback, metrics: operation.metrics,
+        fallbackRequest, releaseFallback, fallbackTargets: releaseFallback ? operation.fallbackTargets : undefined,
+        metrics: operation.metrics,
       };
     }
   }
@@ -268,6 +286,7 @@ export class MusicAssistantAdapter implements PlayerVolumePort {
         ? this.resolveTransfer(players, player, request.args.target_player) : undefined;
       operation.fallbackDestination = target?.id;
       const volumeOwner = request.tool === "music_volume" ? player.queueOwnerId : undefined;
+      operation.fallbackVolumeOwner = volumeOwner;
       const keys = [playerKey(player.id), ...(target ? [playerKey(target.id)] : []), ...(volumeOwner ? [playerKey(volumeOwner)] : [])];
       const search = request.tool === "music_play" && shouldSearch(request.args, player)
         ? operation.time("searchMs", () => this.search(operation, getSearchRequest(request.args), request.args)) : undefined;
@@ -426,10 +445,12 @@ export class MusicAssistantAdapter implements PlayerVolumePort {
   private reserveFallback(
     request: MutationRequest, operation: MusicOperation, context: MusicContext, player: string, ownsLane = false,
   ): DirectMusicResult["releaseFallback"] {
-    const targets = [player, ...(operation.fallbackDestination ? [operation.fallbackDestination] : [])];
+    const targets = [player, operation.fallbackDestination, operation.fallbackVolumeOwner]
+      .filter((target): target is string => target !== undefined);
     if (!operation.fallbackPlayer && [...this.operations.keys()].some((key) => key.startsWith("player:"))) return undefined;
     if (!ownsLane && targets.some((id) => this.operations.has(playerKey(id)))) return undefined;
-    for (const id of targets) this.pendingFallbacks.add(normalizeMusicName(id));
+    const releaseTargets = this.reserveRecoveredFallback(targets);
+    operation.fallbackTargets = targets;
     context.handoffs.add(player);
     let isReleased = false;
     return (outcome) => {
@@ -443,7 +464,7 @@ export class MusicAssistantAdapter implements PlayerVolumePort {
         for (const id of targets) context.pending.set(id, pending);
       }
       context.handoffs.delete(player);
-      for (const id of targets) this.pendingFallbacks.delete(normalizeMusicName(id));
+      releaseTargets();
     };
   }
 

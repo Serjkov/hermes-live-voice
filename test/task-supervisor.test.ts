@@ -29,6 +29,7 @@ import {
   createTaskRecord,
   hashTaskOwnerId,
   markTaskStopRequested,
+  notificationIdForTask,
   parseTaskRecord,
   transitionTask,
   type TaskRecord,
@@ -171,6 +172,7 @@ describe("TaskSupervisor", () => {
 
   it("retries persisting an ambiguous POST without sending it again", async () => {
     const store = new MemoryTaskStore();
+    const scheduler = new ManualScheduler();
     const update = store.update.bind(store);
     let injected = false;
     store.update = async (id, updater, options) => {
@@ -183,11 +185,13 @@ describe("TaskSupervisor", () => {
     };
     const hermes = new HermesHarness();
     hermes.startBehavior = async () => { throw new Error("POST response lost."); };
-    const supervisor = new TaskSupervisor({ store, hermes, retryBaseMs: 10 });
+    const supervisor = new TaskSupervisor({ store, hermes, retryBaseMs: 10, scheduler });
     await supervisor.initialize();
     const task = await supervisor.submit({ ownerIdentity: "alice", sessionKey: "session-a", input: "One operation" });
-    await waitFor(async () => (await store.load(task.taskId))?.status === "dispatch_unknown");
+    await settle();
     expect(injected).toBe(true);
+    scheduler.advanceBy(10);
+    await waitFor(async () => (await store.load(task.taskId))?.status === "dispatch_unknown");
     expect(hermes.startCalls).toHaveLength(1);
     await supervisor.health();
     await supervisor.close();
@@ -1069,13 +1073,14 @@ describe("TaskSupervisor", () => {
     const terminal = (await store.load(task.taskId))!;
     expect(terminal.notification.unread).toBe(true);
 
-    const announced = await supervisor.markNotificationAnnounced(ownerId, task.taskId);
-    const announcedAgain = await supervisor.markNotificationAnnounced(ownerId, task.taskId);
+    const notificationId = notificationIdForTask(terminal);
+    const announced = await supervisor.markNotificationAnnounced(ownerId, task.taskId, notificationId);
+    const announcedAgain = await supervisor.markNotificationAnnounced(ownerId, task.taskId, notificationId);
     expect(announcedAgain.revision).toBe(announced.revision);
     expect(announced.notification).toMatchObject({ unread: true, announcedAt: expect.any(Number) });
 
-    const acknowledged = await supervisor.acknowledgeNotification(ownerId, task.taskId);
-    const acknowledgedAgain = await supervisor.acknowledgeNotification(ownerId, task.taskId);
+    const acknowledged = await supervisor.acknowledgeNotification(ownerId, task.taskId, notificationId);
+    const acknowledgedAgain = await supervisor.acknowledgeNotification(ownerId, task.taskId, notificationId);
     expect(acknowledgedAgain.revision).toBe(acknowledged.revision);
     expect(acknowledged.notification).toMatchObject({ unread: false, acknowledgedAt: expect.any(Number) });
 
@@ -1144,8 +1149,8 @@ describe("TaskSupervisor", () => {
     const ownerId = hashTaskOwnerId("alice");
 
     const claims = await Promise.all([
-      supervisor.claimNotificationAnnouncement(ownerId, terminal.taskId, "live_11111111111111111111111111111111"),
-      supervisor.claimNotificationAnnouncement(ownerId, terminal.taskId, "live_22222222222222222222222222222222"),
+      supervisor.claimNotificationAnnouncement(ownerId, terminal.taskId, "live_11111111111111111111111111111111", notificationIdForTask(terminal)),
+      supervisor.claimNotificationAnnouncement(ownerId, terminal.taskId, "live_22222222222222222222222222222222", notificationIdForTask(terminal)),
     ]);
 
     expect(claims.map((claim) => claim.claimed)).toEqual([true, false]);
@@ -1157,6 +1162,7 @@ describe("TaskSupervisor", () => {
       ownerId,
       terminal.taskId,
       "live_11111111111111111111111111111111",
+      notificationIdForTask(terminal),
     );
     expect(announced.notification.announcedAt).toBe(10);
     const persisted = (await store.load(terminal.taskId))!;
@@ -1167,6 +1173,7 @@ describe("TaskSupervisor", () => {
       hashTaskOwnerId("mallory"),
       terminal.taskId,
       "live_33333333333333333333333333333333",
+      notificationIdForTask(terminal),
     )).rejects.toBeInstanceOf(TaskNotFoundError);
     await supervisor.close();
   });
@@ -1184,16 +1191,39 @@ describe("TaskSupervisor", () => {
     const ownerId = hashTaskOwnerId("alice");
     const first = "live_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const second = "live_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const notificationId = notificationIdForTask(terminal);
 
-    await expect(supervisor.claimNotificationAnnouncement(ownerId, terminal.taskId, first)).resolves
+    await expect(supervisor.claimNotificationAnnouncement(ownerId, terminal.taskId, first, notificationId)).resolves
       .toMatchObject({ claimed: true });
-    await expect(supervisor.claimNotificationAnnouncement(ownerId, terminal.taskId, second)).resolves
+    await expect(supervisor.claimNotificationAnnouncement(ownerId, terminal.taskId, second, notificationId)).resolves
       .toMatchObject({ claimed: false });
-    supervisor.releaseNotificationAnnouncement(ownerId, terminal.taskId, first);
-    await expect(supervisor.claimNotificationAnnouncement(ownerId, terminal.taskId, second)).resolves
+    supervisor.releaseNotificationAnnouncement(ownerId, terminal.taskId, first, notificationId);
+    await expect(supervisor.claimNotificationAnnouncement(ownerId, terminal.taskId, second, notificationId)).resolves
       .toMatchObject({ claimed: true });
     expect((await store.load(terminal.taskId))!.notification.announcedAt).toBeUndefined();
 
+    await supervisor.close();
+  });
+
+  it("does not apply an announcement or ACK to a replacement notification", async () => {
+    const store = new MemoryTaskStore();
+    const hermes = new HermesHarness();
+    const queued = createTaskRecord({ ownerIdentity: "alice", input: "One task" });
+    const running = transitionTask(transitionTask(queued, "dispatching"), "running", { runId: "run_notice" });
+    const unknown = transitionTask(running, "unknown");
+    const oldNotice = notificationIdForTask(unknown);
+    await store.put(unknown);
+    hermes.setSnapshot("run_notice", { object: "hermes.run", run_id: "run_notice", status: "unknown" });
+    const supervisor = new TaskSupervisor({ store, hermes });
+    await supervisor.initialize();
+    const claimant = "live_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    await expect(supervisor.claimNotificationAnnouncement(unknown.ownerId, unknown.taskId, claimant, oldNotice))
+      .resolves.toMatchObject({ claimed: true });
+    hermes.pushEvent("run_notice", { event: "run.completed", run_id: "run_notice", output: "Result" });
+    await waitFor(async () => (await store.load(unknown.taskId))?.status === "completed");
+    await expect(supervisor.completeNotificationAnnouncement(unknown.ownerId, unknown.taskId, claimant, oldNotice)).rejects.toThrow();
+    await expect(supervisor.acknowledgeNotification(unknown.ownerId, unknown.taskId, oldNotice)).rejects.toThrow(/has changed/);
+    expect((await store.load(unknown.taskId))?.notification).toEqual({ unread: true });
     await supervisor.close();
   });
 

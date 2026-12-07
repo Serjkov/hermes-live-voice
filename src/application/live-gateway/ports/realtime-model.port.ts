@@ -151,5 +151,7 @@ export interface LiveModelConnectParams {
 }
 
 export interface LiveModelAdapter {
+  /** Gemini notices are realtime inputs; require the exact notice ID back before counting audio. */
+  readonly requiresTaskNoticeProof?: true;
   connect(params: LiveModelConnectParams): Promise<LiveModelSession>;
 }

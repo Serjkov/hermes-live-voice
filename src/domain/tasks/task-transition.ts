@@ -14,6 +14,7 @@ import {
   type TaskEventType,
   type TaskRecord,
   type TaskStatus,
+  type TaskVoiceDisposition,
 } from "./task.js";
 
 const TERMINAL_TASK_STATUSES = new Set<TaskStatus>(["completed", "failed", "cancelled"]);
@@ -68,6 +69,20 @@ export function isTaskTerminal(status: TaskStatus): boolean {
 export function isTaskOperationallyClosed(record: TaskRecord): boolean {
   return isTaskTerminal(record.status) || record.upstreamRunMissingAt !== undefined
     || record.upstreamRunInterruptedAt !== undefined || record.operatorContainedAt !== undefined;
+}
+
+export function taskNotificationAnchor(
+  record: Pick<TaskRecord, "sequence" | "status" | "events" | "operatorContainedAt">,
+): { sequence: number; timestamp: number } {
+  const expectedType = record.operatorContainedAt === undefined ? record.status : "operator_contained";
+  return [...record.events].reverse().find((event) => event.type === expectedType)
+    ?? { sequence: record.sequence, timestamp: record.events.at(-1)?.timestamp ?? 0 };
+}
+
+export function notificationIdForTask(
+  record: Pick<TaskRecord, "taskId" | "sequence" | "status" | "events" | "operatorContainedAt">,
+): string {
+  return `notification_${record.taskId}_${taskNotificationAnchor(record).sequence}`;
 }
 
 export function canTransitionTask(from: TaskStatus, to: TaskStatus): boolean {
@@ -219,6 +234,15 @@ export function acknowledgeTaskNotification(value: TaskRecord, now = Date.now())
       unread: false,
       acknowledgedAt: timestamp,
     },
+  });
+}
+
+export function resolveTaskNotificationVoice(value: TaskRecord, disposition: TaskVoiceDisposition, now = Date.now()): TaskRecord {
+  const record = parseTaskRecord(value);
+  if (!record.notification.unread || record.notification.voiceDisposition === disposition) return record;
+  return TaskRecordSchema.parse({
+    ...appendTaskEvent(record, { type: "notification.voice_resolved", summary: "Task result voice decision recorded.", now }),
+    notification: { ...record.notification, voiceDisposition: disposition },
   });
 }
 

@@ -963,6 +963,7 @@ function hasSameTaskDefinition(current: TaskRecord, updated: TaskRecord): boolea
     && current.input === updated.input
     && current.title === updated.title
     && current.hermesSessionId === updated.hermesSessionId
+    && isDeepStrictEqual(current.musicFallbackTargets, updated.musicFallbackTargets)
     && current.executionMode === updated.executionMode
     && current.createdAt === updated.createdAt
     && isDeepStrictEqual(current.resourceKeys, updated.resourceKeys);

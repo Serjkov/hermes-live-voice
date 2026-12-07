@@ -1,4 +1,6 @@
 import type { TaskEvent, TaskRecord, TaskStatus } from "../../domain/tasks/index.js";
+import { notificationIdForTask, taskNotificationAnchor } from "../../domain/tasks/index.js";
+export { notificationIdForTask } from "../../domain/tasks/index.js";
 import type {
   PublicTaskError,
   PublicTaskSnapshot,
@@ -150,7 +152,7 @@ export function projectTaskLifecycle(record: TaskRecord, requestId?: string): Se
 export function projectTaskNotification(record: TaskRecord): TaskNotification | undefined {
   const kind = notificationKind(record.status);
   if (!kind) return undefined;
-  const anchor = notificationAnchor(record);
+  const anchor = taskNotificationAnchor(record);
   return {
     notificationId: notificationIdForTask(record),
     kind,
@@ -181,12 +183,6 @@ export function projectSupersededTaskNotification(record: TaskRecord): TaskNotif
     createdAt: anchor.timestamp,
     acknowledged: true,
   };
-}
-
-export function notificationIdForTask(
-  record: Pick<TaskRecord, "taskId" | "sequence" | "status" | "events" | "operatorContainedAt">,
-): string {
-  return notificationId(record.taskId, notificationAnchor(record).sequence);
 }
 
 export function isTaskNotificationState(status: TaskStatus): boolean {
@@ -286,17 +282,6 @@ function notificationKindFromEvent(type: TaskEvent["type"]): TaskNotification["k
 
 function notificationId(taskId: string, sequence: number): string {
   return `notification_${taskId}_${sequence}`;
-}
-
-function notificationAnchor(
-  record: Pick<TaskRecord, "sequence" | "status" | "events" | "operatorContainedAt">,
-): { sequence: number; timestamp: number } {
-  const expectedType = record.operatorContainedAt === undefined ? record.status : "operator_contained";
-  const event = [...record.events].reverse().find((candidate) => candidate.type === expectedType);
-  return event ?? {
-    sequence: record.sequence,
-    timestamp: record.events.at(-1)?.timestamp ?? 0,
-  };
 }
 
 function notificationMessage(record: TaskRecord, kind: TaskNotification["kind"]): string {

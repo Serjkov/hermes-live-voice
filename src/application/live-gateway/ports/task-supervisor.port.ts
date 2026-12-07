@@ -1,4 +1,4 @@
-import type { TaskExecutionMode, TaskRecord, TaskVoiceDelivery } from "../../../domain/tasks/index.js";
+import type { TaskExecutionMode, TaskRecord, TaskVoiceDelivery, TaskVoiceDisposition } from "../../../domain/tasks/index.js";
 
 export interface SubmitBackgroundTaskInput {
   ownerIdentity: string;
@@ -10,6 +10,7 @@ export interface SubmitBackgroundTaskInput {
   originConversationId?: string;
   voiceDelivery?: TaskVoiceDelivery;
   submissionId?: string;
+  musicFallbackTargets?: readonly string[];
 }
 
 export interface FollowUpBackgroundTaskInput {
@@ -45,16 +46,18 @@ export interface TaskSupervisorPort {
   listUnreadNotifications(ownerId: string): Promise<TaskRecord[]>;
   get(ownerId: string, taskId: string): Promise<TaskRecord | undefined>;
   stop(ownerId: string, taskId: string, reason?: string): Promise<TaskRecord>;
-  acknowledgeNotification(ownerId: string, taskId: string): Promise<TaskRecord>;
-  markNotificationAnnounced(ownerId: string, taskId: string): Promise<TaskRecord>;
+  acknowledgeNotification(ownerId: string, taskId: string, notificationId: string): Promise<TaskRecord>;
+  markNotificationAnnounced(ownerId: string, taskId: string, notificationId: string): Promise<TaskRecord>;
+  resolveNotificationVoice(ownerId: string, taskId: string, notificationId: string, disposition: TaskVoiceDisposition): Promise<TaskRecord>;
   claimNotificationAnnouncement(
     ownerId: string,
     taskId: string,
     claimantId: string,
+    notificationId: string,
   ): Promise<TaskNotificationAnnouncementClaim>;
   /** Persist announcement only after the realtime provider accepts the handoff. */
-  completeNotificationAnnouncement(ownerId: string, taskId: string, claimantId: string): Promise<TaskRecord>;
+  completeNotificationAnnouncement(ownerId: string, taskId: string, claimantId: string, notificationId: string): Promise<TaskRecord>;
   /** Release an uncompleted gateway-local claim so another live session can retry it. */
-  releaseNotificationAnnouncement(ownerId: string, taskId: string, claimantId: string): void;
+  releaseNotificationAnnouncement(ownerId: string, taskId: string, claimantId: string, notificationId: string): void;
   subscribe(ownerId: string, listener: TaskRecordListener): () => void;
 }

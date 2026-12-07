@@ -204,9 +204,13 @@ export function selectHermesLiveToolDeclarations(
           required: [],
           properties: {
             ...tool.parametersJsonSchema.properties,
+            notice_delivery_id: {
+              type: "string",
+              description: "For a gateway-injected notice only, echo its exact delivery ID with no other arguments before speaking.",
+            },
             offer_action: {
               type: "string",
-              enum: ["read", "later"],
+              enum: ["read", "decline", "later"],
               description: "For a clear reply to an outstanding result offer. Supply task_id only to identify the exact outstanding offer the user is replying to.",
             },
           },

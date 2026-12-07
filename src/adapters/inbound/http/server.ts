@@ -17,6 +17,8 @@ import { buildVoiceTaskInstructions } from "../../../application/live-gateway/he
 import { LiveGatewaySession } from "../../../application/live-gateway/live-gateway-session.js";
 import { AudioDuckingController } from "../../../application/live-gateway/audio-ducking-controller.js";
 import { GeminiDeviceContextCache } from "../../../application/live-gateway/gemini-device-context.js";
+import { watchMusicHandoff } from "../../../application/live-gateway/music-handoff.js";
+import type { TaskRecord } from "../../../domain/tasks/index.js";
 import { TaskSupervisor } from "../../../application/task-supervisor/task-supervisor.js";
 import type { LiveModelAdapter } from "../../../application/live-gateway/ports/realtime-model.port.js";
 import { HermesClient } from "../../outbound/hermes/hermes-runs.client.js";
@@ -59,6 +61,7 @@ export interface TaskSupervisorRuntime extends TaskSupervisorPort {
   initialize(): Promise<void>;
   close(): Promise<void>;
   health(): Promise<void>;
+  listOpenMusicHandoffs?(): Promise<TaskRecord[]>;
 }
 
 export async function startServer({
@@ -152,7 +155,21 @@ export async function startServer({
   const audioDucking = music && musicConnection && config.audioDucking && new AudioDuckingController(
     config.audioDucking, music, logger, new FileDuckingJournal(config.tasks.stateFile, musicConnection.url),
   );
-  await audioDucking?.load();
+  try {
+    if (directMusic && music) {
+      for (const task of await taskSupervisor.listOpenMusicHandoffs?.() ?? []) {
+        const release = music.reserveRecoveredFallback(task.musicFallbackTargets!);
+        watchMusicHandoff(taskSupervisor, task.ownerId, task.taskId, release,
+          () => logger.warn("Could not reconcile a recovered music handoff."));
+      }
+    }
+    await audioDucking?.load();
+  } catch (error) {
+    signal?.removeEventListener("abort", closeTaskStateForAbort);
+    const closeResult = await closeTaskStateForAbort();
+    if (!closeResult.ok) throw startupCleanupError(error, closeResult.error);
+    throw error;
+  }
   const isGeminiRelayEnabled = config.realtime.provider === "gemini";
   const contextCache = isGeminiRelayEnabled && !config.gemini.enterprise && config.server.authToken
     && config.server.geminiContextTtlMs > 0

@@ -27,11 +27,14 @@ import {
   isTaskTerminal,
   markTaskStopRequested,
   markTaskNotificationAnnounced,
+  notificationIdForTask,
+  resolveTaskNotificationVoice,
   sanitizeTaskEventSummary,
   transitionTask,
   type TaskRecord,
   type TaskStatus,
   type TaskTransitionOptions,
+  type TaskVoiceDisposition,
 } from "../../domain/tasks/index.js";
 import type { HermesRunEvent } from "../../domain/protocol/server-protocol.js";
 
@@ -42,6 +45,7 @@ const DEFAULT_RETRY_BASE_MS = 500;
 const DEFAULT_RETRY_MAX_MS = 30_000;
 const STARTUP_RECONCILIATION_CONCURRENCY = 4;
 const MAX_PROGRESS_EVENTS_PER_TASK = 64;
+const APPROVAL_CONTAINMENT_REQUEST_MS = 2_000;
 const ACTIVE_TASK_STATUSES = new Set<TaskStatus>([
   "dispatching",
   "running",
@@ -113,7 +117,7 @@ export class TaskSupervisor implements TaskSupervisorPort {
   private readonly scheduler: TaskSupervisorScheduler;
   private readonly onError?: (error: unknown) => void;
   private readonly ownerSessionKeys = new Map<string, string>();
-  private readonly notificationAnnouncementClaims = new Map<string, { ownerId: string; claimantId: string }>();
+  private readonly notificationAnnouncementClaims = new Map<string, { ownerId: string; claimantId: string; notificationId: string }>();
   private readonly subscribers = new Map<string, Set<TaskRecordListener>>();
   private readonly timers = new Map<string, unknown>();
   private readonly retryAttempts = new Map<string, number>();
@@ -229,6 +233,7 @@ export class TaskSupervisor implements TaskSupervisorPort {
         resourceKeys: this.trustDeclaredReadOnly ? input.resourceKeys : undefined,
         originConversationId: input.originConversationId,
         voiceDelivery: input.voiceDelivery,
+        musicFallbackTargets: input.musicFallbackTargets,
         now: this.nextCreationTimestamp(),
       });
       if (created.ownerId !== ownerId) throw new Error("Task owner registration mismatch.");
@@ -316,6 +321,11 @@ export class TaskSupervisor implements TaskSupervisorPort {
     }).then((records) => records.map(cloneTask));
   }
 
+  async listOpenMusicHandoffs(): Promise<TaskRecord[]> {
+    this.assertReady();
+    return (await this.store.list()).filter((task) => task.musicFallbackTargets && !isTaskOperationallyClosed(task));
+  }
+
   async get(ownerId: string, taskId: string): Promise<TaskRecord | undefined> {
     this.assertReady();
     const parsedOwnerId = TaskOwnerIdSchema.parse(ownerId);
@@ -366,20 +376,26 @@ export class TaskSupervisor implements TaskSupervisorPort {
     return this.requestStop(record, reason);
   }
 
-  acknowledgeNotification(ownerId: string, taskId: string): Promise<TaskRecord> {
-    return this.updateOwnedNotification(ownerId, taskId, (record) =>
+  acknowledgeNotification(ownerId: string, taskId: string, notificationId: string): Promise<TaskRecord> {
+    return this.updateOwnedNotification(ownerId, taskId, notificationId, (record) =>
       acknowledgeTaskNotification(record, this.now()));
   }
 
-  markNotificationAnnounced(ownerId: string, taskId: string): Promise<TaskRecord> {
-    return this.updateOwnedNotification(ownerId, taskId, (record) =>
+  markNotificationAnnounced(ownerId: string, taskId: string, notificationId: string): Promise<TaskRecord> {
+    return this.updateOwnedNotification(ownerId, taskId, notificationId, (record) =>
       markTaskNotificationAnnounced(record, this.now()));
+  }
+
+  resolveNotificationVoice(ownerId: string, taskId: string, notificationId: string, disposition: TaskVoiceDisposition): Promise<TaskRecord> {
+    return this.updateOwnedNotification(ownerId, taskId, notificationId, (record) =>
+      resolveTaskNotificationVoice(record, disposition, this.now()));
   }
 
   claimNotificationAnnouncement(
     ownerId: string,
     taskId: string,
     claimantId: string,
+    notificationId: string,
   ): Promise<TaskNotificationAnnouncementClaim> {
     this.assertReady();
     const parsedOwnerId = TaskOwnerIdSchema.parse(ownerId);
@@ -391,32 +407,36 @@ export class TaskSupervisor implements TaskSupervisorPort {
       if (
         !current.notification.unread
         || current.notification.announcedAt !== undefined
-        || this.notificationAnnouncementClaims.has(parsedTaskId)
+        || current.notification.voiceDisposition !== undefined
+        || notificationIdForTask(current) !== notificationId
+        || this.notificationAnnouncementClaims.get(parsedTaskId)?.notificationId === notificationId
       ) {
         return { claimed: false, task: cloneTask(current) };
       }
       this.notificationAnnouncementClaims.set(parsedTaskId, {
         ownerId: parsedOwnerId,
         claimantId: parsedClaimantId,
+        notificationId,
       });
       return { claimed: true, task: cloneTask(current) };
     });
   }
 
-  completeNotificationAnnouncement(ownerId: string, taskId: string, claimantId: string): Promise<TaskRecord> {
+  completeNotificationAnnouncement(ownerId: string, taskId: string, claimantId: string, notificationId: string): Promise<TaskRecord> {
     this.assertReady();
     const parsedOwnerId = TaskOwnerIdSchema.parse(ownerId);
     const parsedTaskId = TaskIdSchema.parse(taskId);
     const parsedClaimantId = validateClaimantId(claimantId);
     return this.serialized(async () => {
       const claim = this.notificationAnnouncementClaims.get(parsedTaskId);
-      if (claim?.ownerId !== parsedOwnerId || claim.claimantId !== parsedClaimantId) {
+      if (claim?.ownerId !== parsedOwnerId || claim.claimantId !== parsedClaimantId || claim.notificationId !== notificationId) {
         throw new Error("Task notification announcement claim is not held by this live session.");
       }
       try {
         for (let attempt = 0; attempt < 4; attempt += 1) {
           const current = await this.store.load(parsedTaskId);
           if (!current || current.ownerId !== parsedOwnerId) throw new TaskNotFoundError(parsedTaskId);
+          assertCurrentNotification(current, notificationId);
           const updated = markTaskNotificationAnnounced(current, this.now());
           if (updated.revision === current.revision) return cloneTask(current);
           try {
@@ -433,18 +453,18 @@ export class TaskSupervisor implements TaskSupervisorPort {
         }
         throw new Error("Task notification announcement completion retry loop exhausted.");
       } finally {
-        this.notificationAnnouncementClaims.delete(parsedTaskId);
+        if (this.notificationAnnouncementClaims.get(parsedTaskId) === claim) this.notificationAnnouncementClaims.delete(parsedTaskId);
       }
     });
   }
 
-  releaseNotificationAnnouncement(ownerId: string, taskId: string, claimantId: string): void {
+  releaseNotificationAnnouncement(ownerId: string, taskId: string, claimantId: string, notificationId: string): void {
     this.assertReady();
     const parsedOwnerId = TaskOwnerIdSchema.parse(ownerId);
     const parsedTaskId = TaskIdSchema.parse(taskId);
     const parsedClaimantId = validateClaimantId(claimantId);
     const claim = this.notificationAnnouncementClaims.get(parsedTaskId);
-    if (claim?.ownerId === parsedOwnerId && claim.claimantId === parsedClaimantId) {
+    if (claim?.ownerId === parsedOwnerId && claim.claimantId === parsedClaimantId && claim.notificationId === notificationId) {
       this.notificationAnnouncementClaims.delete(parsedTaskId);
     }
   }
@@ -548,6 +568,7 @@ export class TaskSupervisor implements TaskSupervisorPort {
   private updateOwnedNotification(
     ownerId: string,
     taskId: string,
+    notificationId: string,
     updater: (record: TaskRecord) => TaskRecord,
   ): Promise<TaskRecord> {
     this.assertReady();
@@ -555,6 +576,7 @@ export class TaskSupervisor implements TaskSupervisorPort {
     const parsedTaskId = TaskIdSchema.parse(taskId);
     return this.mutatePersist(parsedTaskId, (record) => {
       if (record.ownerId !== parsedOwnerId) throw new TaskNotFoundError(parsedTaskId);
+      assertCurrentNotification(record, notificationId);
       return updater(record);
     });
   }
@@ -944,7 +966,7 @@ export class TaskSupervisor implements TaskSupervisorPort {
       await this.mutatePersist(taskId, (current) => isTaskOperationallyClosed(current) ? current :
         markTaskStopRequested(current, { now: this.now(), summary: "Stopping because the run requested approval." }));
       const options = {
-        signal: this.abortController.signal,
+        signal: AbortSignal.any([this.abortController.signal, AbortSignal.timeout(APPROVAL_CONTAINMENT_REQUEST_MS)]),
         sessionKey: this.ownerSessionKeys.get(waiting.ownerId),
       };
       try {
@@ -1267,6 +1289,10 @@ const defaultScheduler: TaskSupervisorScheduler = {
     clearTimeout(handle as ReturnType<typeof setTimeout>);
   },
 };
+
+function assertCurrentNotification(record: TaskRecord, notificationId: string): void {
+  if (notificationIdForTask(record) !== notificationId) throw new Error("The task notification has changed.");
+}
 
 function taskIdForSubmission(ownerId: string, operation: "background" | "follow_up", submissionId?: string): string | undefined {
   if (submissionId === undefined) return undefined;

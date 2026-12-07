@@ -15,6 +15,8 @@ export interface DirectMusicResult {
   response: Record<string, unknown>;
   /** Present only when no mutation has been dispatched. Built from validated input. */
   fallbackRequest?: string;
+  /** Durable target identities for a pending Hermes mutation, empty for reads. */
+  fallbackTargets?: readonly string[];
   /** Clear a confirmed operation only once its receipt reached the current provider. */
   acknowledge?: () => void;
   /** Prevent a delayed Hermes mutation from overtaking Direct Music. */

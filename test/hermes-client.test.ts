@@ -83,6 +83,26 @@ describe("HermesClient", () => {
     expect(fetchMock.mock.lastCall?.[1]?.headers).not.toHaveProperty("Idempotency-Key");
   });
 
+  it("uses the v0.23.5 Session Authority approval identity only for the exact run", async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse({
+      object: "hermes.run", run_id: "run_waiting", status: "waiting_for_approval", execution_generation: 7,
+      pending_controls: [{ kind: "approval", prompt_id: "prompt_exact", description: "Never expose this field." }],
+    })).mockResolvedValueOnce(jsonResponse({ choice: "deny" }))
+      .mockResolvedValueOnce(jsonResponse({ run_id: "run_waiting", status: "cancelled" }));
+    vi.stubGlobal("fetch", fetchMock);
+    const client = hermesClient();
+    const snapshot = await client.getRun("run_waiting");
+    expect(snapshot).toEqual({
+      object: "hermes.run", run_id: "run_waiting", status: "waiting_for_approval",
+      pendingApprovals: [{ requestId: "prompt_exact", executionGeneration: 7 }],
+    });
+    if (snapshot.status !== "waiting_for_approval") throw new Error("Missing approval snapshot.");
+    await client.submitApproval("run_waiting", "deny", { target: snapshot.pendingApprovals![0] });
+    expect(JSON.parse(String(fetchMock.mock.lastCall?.[1]?.body)))
+      .toEqual({ choice: "deny", request_id: "prompt_exact", execution_generation: 7 });
+    await expect(client.stopRun("run_waiting")).resolves.toEqual({ run_id: "run_waiting", status: "cancelled" });
+  });
+
   it("lets Hermes choose its configured model when no override is set", async () => {
     fetchMock
       .mockResolvedValueOnce(jsonResponse({ run_id: "run_default", status: "queued" }))

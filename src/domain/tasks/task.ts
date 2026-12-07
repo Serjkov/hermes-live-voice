@@ -82,6 +82,7 @@ export const TaskEventTypeSchema = z.enum([
   "approval_required",
   "notification.announced",
   "notification.acknowledged",
+  "notification.voice_resolved",
   "operator_contained",
 ]);
 export type TaskEventType = z.infer<typeof TaskEventTypeSchema>;
@@ -111,6 +112,7 @@ export const TaskNotificationSchema = z.object({
   unread: z.boolean(),
   announcedAt: TaskTimestampSchema.optional(),
   acknowledgedAt: TaskTimestampSchema.optional(),
+  voiceDisposition: z.enum(["read", "declined", "deferred"]).optional(),
 }).strict().superRefine((value, context) => {
   if (value.unread && value.acknowledgedAt !== undefined) {
     context.addIssue({
@@ -120,6 +122,7 @@ export const TaskNotificationSchema = z.object({
   }
 });
 export type TaskNotification = z.infer<typeof TaskNotificationSchema>;
+export type TaskVoiceDisposition = NonNullable<TaskNotification["voiceDisposition"]>;
 
 export const TaskRecordSchema = z.object({
   schemaVersion: z.literal(TASK_RECORD_SCHEMA_VERSION),
@@ -130,6 +133,7 @@ export const TaskRecordSchema = z.object({
   rootTaskId: TaskIdSchema.optional(),
   originConversationId: TaskHermesSessionIdSchema.optional(),
   voiceDelivery: TaskVoiceDeliverySchema.optional(),
+  musicFallbackTargets: z.array(TaskResourceKeySchema).min(1).max(3).optional(),
   input: TaskInputSchema,
   title: TaskTitleSchema,
   hermesSessionId: TaskHermesSessionIdSchema,
@@ -275,6 +279,7 @@ export interface CreateTaskRecordInput {
   rootTaskId?: string;
   originConversationId?: string;
   voiceDelivery?: TaskVoiceDelivery;
+  musicFallbackTargets?: readonly string[];
 }
 
 export function createTaskId(): string {
@@ -320,6 +325,7 @@ export function createTaskRecord(input: CreateTaskRecordInput): TaskRecord {
       ? { originConversationId: TaskHermesSessionIdSchema.parse(input.originConversationId) }
       : {}),
     ...(input.voiceDelivery ? { voiceDelivery: input.voiceDelivery } : {}),
+    ...(input.musicFallbackTargets ? { musicFallbackTargets: [...new Set(input.musicFallbackTargets)] } : {}),
     input: taskInput,
     title,
     hermesSessionId: hermesSessionIdForTask(taskId),

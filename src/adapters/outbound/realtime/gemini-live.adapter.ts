@@ -48,6 +48,7 @@ interface ProviderCloseConfirmation {
 }
 
 export class GeminiLiveAdapter implements LiveModelAdapter {
+  readonly requiresTaskNoticeProof = true;
   constructor(
     private readonly config: AppConfig["gemini"],
     private readonly closeTimeoutMs = DEFAULT_PROVIDER_CLOSE_TIMEOUT_MS,

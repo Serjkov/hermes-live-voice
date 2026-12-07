@@ -3,7 +3,7 @@ import type { LiveModelResumePoint } from "./ports/realtime-model.port.js";
 export interface GeminiDeviceContext {
   resumePoint: LiveModelResumePoint;
   notificationToken: string;
-  activeResultOfferTaskIds?: readonly string[];
+  activeResultOfferNotificationIds?: readonly string[];
   parkedAt: number;
 }
 
