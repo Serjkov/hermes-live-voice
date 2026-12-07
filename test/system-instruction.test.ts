@@ -46,7 +46,7 @@ describe("realtime supervisor instruction", () => {
     const originalBound = buildSystemInstruction(undefined, false, { bound: true }, compact);
 
     expect(sunny).toContain("Handle casual conversation, creative dialogue, general knowledge, straightforward explanations, simple calculations, and simple reasoning directly.");
-    expect(sunny).toMatch(/Offer background work.*careful reasoning, verification, current information, saved memory, personal context, external tools, or real-world action/u);
+    expect(sunny).toMatch(/Use start_background_task for work that can continue separately.*careful reasoning, verification, current information, saved memory, personal context, external tools, or real-world action/u);
     expect(sunny).toContain("the user's intent, complexity, and required reliability, not merely answer length");
     expect(sunny).toContain("Use information already available in the current conversation without unnecessary delegation.");
     expect(sunny).not.toMatch(/regardless of complexity|for (?:such|the) external work|Use Hermes only/u);
@@ -72,7 +72,7 @@ describe("realtime supervisor instruction", () => {
         expect(prompt).toContain("If acceptance is uncertain, check the inbox before repeating the request");
         expect(lines.find((line) => line.startsWith("Background:"))).toMatch(/independent assignments and substantial standalone deliverables.*Tools, subject, complexity, or duration alone do not make current conversational work a background task/u);
         expect(prompt).toContain("Do not repeat conversation history");
-        expect(prompt).not.toMatch(/Offer background work for memory|Use start_background_task for (?:memory|files)/u);
+        expect(prompt).not.toMatch(/Use start_background_task for work that can continue separately|Use start_background_task for (?:memory|files)/u);
       }
     }
   });

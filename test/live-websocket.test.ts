@@ -1683,7 +1683,7 @@ describe("live gateway WebSocket", () => {
     expect(provider.latest.params.conversationalDelegation).toBeUndefined();
     expect(provider.latest.params.availableTools).toContain("start_background_task");
     expect(provider.latest.params.availableTools).not.toContain("continue_hermes_conversation");
-    expect(provider.latest.params.systemInstruction).toContain("Offer background work when you cannot safely answer now");
+    expect(provider.latest.params.systemInstruction).toContain("Use start_background_task for work that can continue separately");
     expect(provider.latest.params.systemInstruction).not.toContain("Agent turn:");
   });
 

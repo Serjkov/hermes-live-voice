@@ -668,9 +668,10 @@ the conversation if no preference is set. A clear request can switch it;
 uncertain recognition, isolated foreign words, and a tool's output language do
 not. Out-of-band announcements and local exact speech can still use their source
 language. With Agent turn off, unbound `custom` conversations handle casual
-dialogue, general knowledge, and simple reasoning directly. They can offer
-background work when needed capabilities are unavailable in the current turn.
-Explicit background requests take priority for the relevant part of a request.
+dialogue, general knowledge, and simple reasoning directly. They delegate work
+that can continue separately; if an interactive answer is unavailable, they can
+offer background work without promising an answer in the current turn. Explicit
+background requests take priority for the relevant part of a request.
 Selected Hermes chats retain their existing routing. The extra prompt file and
 voice setting apply only to Gemini. Set `SUNNY_PROMPT_MODE` to `original` to
 restore the original prompt mode without changing the voice. Restart the gateway
