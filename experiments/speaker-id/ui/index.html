@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Speaker ID Lab</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.mjs"></script>
+</head>
+<body>
+  <main>
+    <header class="masthead">
+      <p class="eyebrow">Локальный эксперимент · 16 кГц · CPU</p>
+      <h1>Speaker ID Lab</h1>
+      <p>Одна запись — три модели. Регистрация, калибровка и независимый тест по разным сеансам.</p>
+    </header>
+    <p id="status" role="status" aria-live="polite">Загрузка стенда…</p>
+    <div class="workspace">
+      <section>
+        <h2><span>01</span> Профили</h2>
+        <form id="create-profile">
+          <label>Имя или псевдоним <input name="name" maxlength="60" required></label>
+          <label class="check"><input name="consent" type="checkbox" required> Участник согласен на регистрацию</label>
+          <button>Создать профиль</button>
+        </form>
+        <div id="profiles"></div>
+      </section>
+      <section>
+        <h2><span>02</span> Запись</h2>
+        <form id="capture">
+          <div class="fields">
+            <label>Набор
+              <select name="split">
+                <option value="enrollment">Регистрация</option>
+                <option value="calibration">Калибровка</option>
+                <option value="test">Тест</option>
+              </select>
+            </label>
+            <label>Кто говорит <select name="profile" required></select></label>
+          </div>
+          <label id="guest-field" hidden>Псевдоним гостя <input name="guest" maxlength="60" placeholder="Например, Гость-01"></label>
+          <label>Сеанс записи
+            <input name="session" maxlength="60" required placeholder="Например, S01">
+            <small>Один код для серии записей; для другого набора смените сеанс.</small>
+          </label>
+          <div id="conditions" hidden>
+            <div class="fields">
+              <label>Тип
+                <select name="kind">
+                  <option value="long">Длинная фраза · полная и срезы</option>
+                  <option value="short">Настоящее короткое слово или фраза</option>
+                </select>
+              </label>
+              <label>Расстояние
+                <select name="distance">
+                  <option value="typical">Обычное</option><option value="near">Близко</option><option value="far">Далеко</option>
+                </select>
+              </label>
+              <label>Фон
+                <select name="background">
+                  <option value="quiet">Тишина</option><option value="noise">Шум</option><option value="music">Музыка</option><option value="tts">TTS</option>
+                </select>
+              </label>
+              <label>Интонация
+                <select name="delivery">
+                  <option value="natural">Обычная</option><option value="soft">Тихая</option><option value="emphatic">Выразительная</option>
+                </select>
+              </label>
+            </div>
+          </div>
+          <label class="check"><input type="checkbox" name="consent" required> Участник согласен на запись для выбранного набора</label>
+          <div class="actions">
+            <button type="button" id="microphone">Начать запись</button>
+            <label class="upload">Выбрать WAV <input id="upload" type="file" accept=".wav,audio/wav,audio/x-wav"></label>
+            <span id="seconds" class="duration">—</span>
+          </div>
+          <audio id="audio" controls preload="none" hidden></audio>
+          <div class="actions">
+            <button name="save" disabled>Сохранить</button>
+            <button type="button" id="discard" class="secondary" disabled>Сбросить запись</button>
+          </div>
+        </form>
+      </section>
+    </div>
+    <section>
+      <h2><span>03</span> Калибровка и результаты</h2>
+      <p id="calibration"></p>
+      <div class="actions">
+        <button id="freeze">Зафиксировать калибровку</button>
+        <button id="export" class="secondary">Скачать JSON</button>
+        <button id="clear" class="quiet">Удалить все пробы и калибровку</button>
+      </div>
+      <div class="fields review-controls">
+        <label>Проба <select id="trials"></select></label>
+        <label>Итоги по набору
+          <select id="summary-split"><option value="test">Тест</option><option value="calibration">Калибровка</option></select>
+        </label>
+      </div>
+      <div class="actions">
+        <button id="benchmark" class="secondary">Нагрузка: 1 / 2 / 4 потока на пробе</button>
+        <button id="delete-trial" class="quiet">Удалить выбранную пробу</button>
+      </div>
+      <div id="trial-results"></div>
+      <div id="summary"></div>
+      <div id="load-results"></div>
+    </section>
+    <footer>Выход модели не устанавливает личность и не даёт прав. Отпечатки и пробы остаются на стенде.</footer>
+  </main>
+</body>
+</html>

@@ -119,6 +119,9 @@ export class GeminiLiveAdapter implements LiveModelAdapter {
         onmessage: (message: LiveServerMessage) => {
           const activity = speech.accept(readSpeechActivity(unwrapMessage(message)));
           if (connection.acceptMessage?.(message, activity?.activity) === false) return;
+          if (activity && params.observeSpeakerSpeech) {
+            connection.onEvent({ type: "speaker_input_activity", activity: activity.activity, audioOffsetMs: activity.audioOffsetMs });
+          }
           if (message?.usageMetadata) this.logUsage(params.sessionId, message.usageMetadata, message.serverContent?.turnComplete);
           forwardMessage(message, activity ?? null);
         },
@@ -333,7 +336,12 @@ export function buildGeminiLiveConnectConfig(
         behavior: Behavior.NON_BLOCKING,
       }
       : tool);
-  const functionDeclarations = [...hermes, ...music];
+  const speaker = availableTools?.includes("get_current_speaker") ? [{
+    name: "get_current_speaker",
+    description: "Read the gateway's local voice attribution for the current spoken turn. Call before using a name; never use a previous result or infer authorization.",
+    parametersJsonSchema: { type: "object", properties: {}, additionalProperties: false },
+  }] : [];
+  const functionDeclarations = [...hermes, ...music, ...speaker];
   const musicInstruction = music.length ? `\n${DIRECT_MUSIC_INSTRUCTION}` : "";
   const silenceInstruction = musicDelivery !== "spoken" && music.some((tool) => isMusicAction(tool.name))
     ? `\n${SILENT_MUSIC_SUCCESS_INSTRUCTION}` : "";

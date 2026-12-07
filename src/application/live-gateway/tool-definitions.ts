@@ -167,6 +167,7 @@ const VOICE_DELIVERY_PARAMETER = {
 const COMPACT_TOOL_DESCRIPTIONS: Record<HermesLiveToolName, string> = {
   continue_hermes_conversation: "Continue the selected saved Hermes chat for one short turn.",
   get_agent_turn_status: "Read interactive Hermes execution and voice delivery status.",
+  get_current_speaker: "Read current voice attribution.",
   start_background_task: "Start durable Hermes work while the user keeps talking or disconnects.",
   list_background_tasks: "List active and recent tasks with their exact ids.",
   get_background_task: "Get one task's exact status or retained result.",

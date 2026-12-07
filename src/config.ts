@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { z } from "zod/v3";
 import { VoiceDeviceIdSchema } from "./domain/protocol/voice-lifecycle.js";
+import { readSpeakerConfig, type SpeakerConfig } from "./speaker-config.js";
 
 export const MAX_COMPATIBLE_AUDIO_FRAME_BYTES = 5_900_000;
 export const MAX_COMPATIBLE_TEXT_CHARS = 1_000_000;
@@ -166,6 +167,7 @@ export interface MusicAssistantConnectionConfig {
 }
 
 export interface AppConfig {
+  speakerId?: SpeakerConfig;
   audioDucking?: {
     music: MusicAssistantConnectionConfig;
     players: Readonly<Record<string, string>>;
@@ -276,8 +278,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     ? { url: musicUrl.href, token: musicToken || undefined, timeoutMs: parsed.DIRECT_MCP_TIMEOUT_MS }
     : undefined;
   const duckingPlayers = parseBool(parsed.AUDIO_DUCKING_ENABLED) && readDuckingPlayers(parsed.AUDIO_DUCKING_PLAYERS);
+  const speakerId = readSpeakerConfig(env, parseBool);
 
   return {
+    ...(speakerId ? { speakerId } : {}),
     ...(musicConnection && duckingPlayers ? {
       audioDucking: {
         music: musicConnection,

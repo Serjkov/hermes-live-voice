@@ -1,4 +1,5 @@
 import type { TaskExecutionMode, TaskRecord, TaskVoiceDelivery, TaskVoiceDisposition } from "../../../domain/tasks/index.js";
+import type { SpeakerContext } from "../../../domain/speaker.js";
 
 export interface SubmitBackgroundTaskInput {
   ownerIdentity: string;
@@ -11,6 +12,7 @@ export interface SubmitBackgroundTaskInput {
   voiceDelivery?: TaskVoiceDelivery;
   submissionId?: string;
   musicFallbackTargets?: readonly string[];
+  speakerContext?: SpeakerContext;
 }
 
 export interface FollowUpBackgroundTaskInput {
@@ -23,6 +25,7 @@ export interface FollowUpBackgroundTaskInput {
   originConversationId?: string;
   voiceDelivery?: TaskVoiceDelivery;
   submissionId?: string;
+  speakerContext?: SpeakerContext;
 }
 
 export type TaskRecordListener = (record: TaskRecord) => void;

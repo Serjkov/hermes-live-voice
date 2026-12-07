@@ -10,6 +10,7 @@ export interface LiveToolCall {
 export type HermesLiveToolName =
   | "continue_hermes_conversation"
   | "get_agent_turn_status"
+  | "get_current_speaker"
   | "start_background_task"
   | "list_background_tasks"
   | "get_background_task"
@@ -84,6 +85,7 @@ export type LiveModelEvent =
   | { type: "tool_call_cancelled"; callIds: string[] }
   | { type: "conversation_input_started" }
   | { type: "conversation_input_stopped" }
+  | { type: "speaker_input_activity"; activity: "ACTIVITY_START" | "ACTIVITY_END"; audioOffsetMs?: number }
   | { type: "ducking_speech_activity"; activity: "ACTIVITY_START" | "ACTIVITY_END"; audioOffsetMs?: number }
   | { type: "input_speech_started"; provider: "openai" | "local"; itemId?: string; audioStartMs?: number }
   | { type: "input_speech_stopped"; provider: "openai" | "local"; itemId?: string; audioEndMs?: number };
@@ -138,6 +140,7 @@ export interface LiveModelConnectParams {
   conversationalDelegation?: boolean;
   streamingConversation?: boolean;
   observeDuckingSpeech?: boolean;
+  observeSpeakerSpeech?: boolean;
   resumePoint?: LiveModelResumePoint;
   enableDeviceResumption?: boolean;
   silentMusicSuccess?: boolean;

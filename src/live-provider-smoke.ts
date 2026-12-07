@@ -276,6 +276,8 @@ function summarizeLiveEvent(event: LiveModelEvent): Record<string, unknown> {
       return { type: event.type };
     case "ducking_speech_activity":
       return { type: event.type, activity: event.activity, audioOffsetMs: event.audioOffsetMs };
+    case "speaker_input_activity":
+      return { type: event.type, activity: event.activity };
     case "input_speech_started":
       return { type: "input_speech_started", provider: event.provider };
     case "input_speech_stopped":

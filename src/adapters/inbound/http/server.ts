@@ -15,6 +15,7 @@ import type { HermesRunsPort } from "../../../application/live-gateway/ports/her
 import type { TaskSupervisorPort } from "../../../application/live-gateway/ports/task-supervisor.port.js";
 import { buildVoiceTaskInstructions } from "../../../application/live-gateway/hermes-voice-instructions.js";
 import { LiveGatewaySession } from "../../../application/live-gateway/live-gateway-session.js";
+import type { SpeakerAudio } from "../../../application/live-gateway/speaker-session.js";
 import { AudioDuckingController } from "../../../application/live-gateway/audio-ducking-controller.js";
 import { GeminiDeviceContextCache } from "../../../application/live-gateway/gemini-device-context.js";
 import { watchMusicHandoff } from "../../../application/live-gateway/music-handoff.js";
@@ -27,6 +28,7 @@ import { MusicAssistantAdapter } from "../../outbound/mcp/music-assistant.adapte
 import { FileDuckingJournal } from "../../outbound/mcp/file-ducking-journal.js";
 import { createLiveModelAdapter } from "../../outbound/realtime/factory.js";
 import { FileTaskStore } from "../../outbound/task-store/file-task-store.js";
+import { SpeakerProcess } from "../../outbound/speaker-id/speaker-process.js";
 import type { Logger } from "../../../logger.js";
 import { buildReadinessReport } from "../../../readiness.js";
 import { WebSocketClientConnection } from "./websocket-client-connection.js";
@@ -54,6 +56,7 @@ export interface StartServerOptions {
   hermes?: HermesRunsPort;
   liveModel?: LiveModelAdapter;
   taskSupervisor?: TaskSupervisorRuntime;
+  speakerAudio?: SpeakerAudio;
   signal?: AbortSignal;
 }
 
@@ -70,6 +73,7 @@ export async function startServer({
   hermes: providedHermes,
   liveModel: providedLiveModel,
   taskSupervisor: providedTaskSupervisor,
+  speakerAudio: providedSpeakerAudio,
   signal,
 }: StartServerOptions): Promise<{
   close(): Promise<void>;
@@ -147,6 +151,9 @@ export async function startServer({
     throw error;
   }
   const sessions = new Set<LiveGatewaySession>();
+  const speakerProcess = !providedSpeakerAudio && config.speakerId && config.realtime.provider === "gemini"
+    ? new SpeakerProcess(config.speakerId, config.server.maxSessions * 2, logger) : undefined;
+  const speakerAudio = providedSpeakerAudio ?? speakerProcess;
   const unsettledConversationStops = new Map<string, Set<string>>();
   const unconfirmedTaskReceipts = new Set<string>();
   const directMusic = config.realtime.provider === "gemini" ? config.directMusic : undefined;
@@ -243,6 +250,7 @@ export async function startServer({
         liveModel,
         taskSupervisor,
         logger,
+        ...(speakerAudio ? { speakerAudio } : {}),
         unsettledConversationStops,
         unconfirmedTaskReceipts,
         ...(directMusic && music ? { directMusic: music.createSession(audioDucking) } : {}),
@@ -288,6 +296,7 @@ export async function startServer({
   const port = address?.port ?? config.server.port;
   const url = `http://${config.server.host}:${port}`;
   logger.info("hermes-live listening", { url });
+  speakerProcess?.start();
   voiceHistory?.start();
   audioDucking?.recover();
 
@@ -298,6 +307,7 @@ export async function startServer({
         // Stop accepting HTTP requests and WebSocket upgrades before waiting
         // for any client/provider cleanup.
         const httpClosing = closeHttpServer(server);
+        const speakerClosing = speakerProcess?.close();
         contextCache?.close();
         voiceHistory?.stop();
         // Session cleanup may take several seconds. Attach a rejection handler
@@ -305,6 +315,12 @@ export async function startServer({
         // an unhandled rejection before the ordered aggregation below awaits it.
         void httpClosing.catch(() => undefined);
         const shutdownFailures: unknown[] = [];
+        try {
+          if (speakerClosing) await withServerDeadline(speakerClosing, SERVER_EXTERNAL_CLOSE_TIMEOUT_MS,
+            "Speaker ID worker did not exit before the shutdown deadline.");
+        } catch (error) {
+          shutdownFailures.push(error);
+        }
         try {
           server.closeIdleConnections();
         } catch (error) {

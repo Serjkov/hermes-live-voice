@@ -37,4 +37,12 @@ __pycache__/
 .DS_Store
 .idea/
 .vscode/
+speaker-id-report*.json
+speaker-profiles*.json
+profiles.json
+profiles.json.lock
+profiles.json.*.tmp
+*.onnx
+*.wav
+*.pcm
 *.log

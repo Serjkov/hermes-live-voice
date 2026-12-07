@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod/v3";
+import { SpeakerContextSchema, type SpeakerContext } from "../speaker.js";
 
 export const TASK_RECORD_SCHEMA_VERSION = 1 as const;
 export const MAX_TASK_TITLE_CHARS = 256;
@@ -134,6 +135,7 @@ export const TaskRecordSchema = z.object({
   originConversationId: TaskHermesSessionIdSchema.optional(),
   voiceDelivery: TaskVoiceDeliverySchema.optional(),
   musicFallbackTargets: z.array(TaskResourceKeySchema).min(1).max(3).optional(),
+  speakerContext: SpeakerContextSchema.optional(),
   input: TaskInputSchema,
   title: TaskTitleSchema,
   hermesSessionId: TaskHermesSessionIdSchema,
@@ -280,6 +282,7 @@ export interface CreateTaskRecordInput {
   originConversationId?: string;
   voiceDelivery?: TaskVoiceDelivery;
   musicFallbackTargets?: readonly string[];
+  speakerContext?: SpeakerContext;
 }
 
 export function createTaskId(): string {
@@ -326,6 +329,7 @@ export function createTaskRecord(input: CreateTaskRecordInput): TaskRecord {
       : {}),
     ...(input.voiceDelivery ? { voiceDelivery: input.voiceDelivery } : {}),
     ...(input.musicFallbackTargets ? { musicFallbackTargets: [...new Set(input.musicFallbackTargets)] } : {}),
+    ...(input.speakerContext ? { speakerContext: input.speakerContext } : {}),
     input: taskInput,
     title,
     hermesSessionId: hermesSessionIdForTask(taskId),

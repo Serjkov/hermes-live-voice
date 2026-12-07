@@ -54,6 +54,8 @@ try {
     "assets/live-voice-dashboard.jpg",
     "dist/index.js",
     "dist/cli.js",
+    "dist/adapters/outbound/speaker-id/speaker-worker.js",
+    "dist/adapters/outbound/speaker-id/embedding.mjs",
     "clients/browser/hermes-live-client.js",
     "clients/browser/hermes-live-client.d.ts",
     "clients/browser/mic-worklet.js",
@@ -64,6 +66,7 @@ try {
     "docs/provider-compatibility-receipt-template.md",
     "docs/security.md",
     "docs/setup.md",
+    "docs/speaker-id.md",
     "docs/ui-integration.md",
     "examples/docker-compose.yml",
     "examples/nginx.conf",
@@ -108,6 +111,9 @@ try {
         file.startsWith("src/") ||
         file.startsWith("scripts/") ||
         file.startsWith("test/") ||
+        file.startsWith("experiments/") ||
+        /(?:^|\/)(?:speaker-id-report[^/]*|profiles)\.json$/u.test(file) ||
+        /\.(?:onnx|wav|pcm)$/iu.test(file) ||
         (/(^|\/)\.[^/]+/.test(file) && file !== ".env.example") ||
         / \d+\.[^/]+$/.test(file) ||
         file.includes("__pycache__") ||
@@ -164,6 +170,22 @@ try {
     throw new Error(
       `Installed CLI version failed with status ${version.status ?? "null"}; expected ${packageJson.version}.\n${version.stdout}\n${version.stderr}`,
     );
+  }
+
+  const speakerProfiles = spawnSync(bin, ["speaker-id", "list"], {
+    encoding: "utf8",
+    env: { ...process.env, SPEAKER_ID_PROFILES: join(workDir, "missing-speaker-profiles.json") },
+  });
+  if (speakerProfiles.status !== 0 || speakerProfiles.stdout.trim() !== "[]") {
+    throw new Error("Installed speaker-id command could not read an empty catalog.");
+  }
+
+  if (process.platform === "linux" && process.arch === "x64" && process.report.getReport().header.glibcVersionRuntime) {
+    const addon = spawnSync(process.execPath, ["-e", `
+      const sherpa = require("sherpa-onnx-node");
+      if (sherpa.version !== ${JSON.stringify(packageJson.optionalDependencies["sherpa-onnx-node"])}) process.exit(1);
+    `], { cwd: installDir, encoding: "utf8" });
+    if (addon.status !== 0) throw new Error(`Packed Speaker ID native addon failed to load.\n${addon.stderr}`);
   }
 
   const activation = spawnSync(process.execPath, [

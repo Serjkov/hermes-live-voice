@@ -1,0 +1,16 @@
+{
+  "name": "hlv-speaker-id-lab",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "engines": { "node": ">=22.12" },
+  "scripts": {
+    "models": "node models.mjs --download",
+    "start": "node server.mjs",
+    "test": "node --test lab.test.mjs",
+    "smoke": "node smoke.mjs"
+  },
+  "dependencies": {
+    "sherpa-onnx-node": "2.0.3"
+  }
+}

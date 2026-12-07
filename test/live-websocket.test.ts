@@ -6,7 +6,8 @@ import { basename, dirname, join } from "node:path";
 import WebSocket, { WebSocketServer } from "ws";
 import { GoogleGenAI, type LiveConnectParameters, type LiveServerMessage } from "@google/genai";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { makeSessionKey, type AppConfig } from "../src/config.js";
+import { loadConfig, makeSessionKey, type AppConfig } from "../src/config.js";
+import type { SpeakerAudio, SpeakerEvent } from "../src/application/live-gateway/speaker-session.js";
 import type { Logger } from "../src/logger.js";
 import type { ApprovalChoice } from "../src/domain/protocol/client-protocol.js";
 import { VOICE_LIFECYCLE_HEADER, VOICE_LIFECYCLE_VERSION } from "../src/domain/protocol/voice-lifecycle.js";
@@ -71,6 +72,86 @@ afterEach(async () => {
 });
 
 describe("live gateway WebSocket", () => {
+  it("forwards audio before attribution and sends a per-turn snapshot only to Gemini and Hermes", async () => {
+    const config = testConfig();
+    config.realtime.provider = "gemini";
+    config.speakerId = loadConfig({ SPEAKER_ID_ENABLED: "true" }).speakerId;
+    config.gemini.apiKey = "fixture";
+    const hermes = new HermesHarness();
+    const provider = new GeminiLiveAdapter(config.gemini, undefined, config.sunny);
+    const sendRealtimeInput = vi.fn();
+    const sendToolResponse = vi.fn();
+    let transport!: LiveConnectParameters;
+    vi.spyOn(provider as any, "createClient").mockReturnValue({ live: { connect: async (params: LiveConnectParameters) => {
+      transport = params;
+      params.callbacks.onopen?.();
+      return { sendRealtimeInput, sendToolResponse, close: () => params.callbacks.onclose?.({} as CloseEvent) };
+    } } });
+    const listeners = new Map<string, { event: (event: SpeakerEvent) => void; fail: () => void }>();
+    const push = vi.fn(() => true);
+    const speakerAudio: SpeakerAudio = { open(id, event, fail) {
+      listeners.set(id, { event, fail });
+      return { push, reset: () => {}, close: () => { listeners.delete(id); } };
+    } };
+    const server = await startTestServer({ config, hermes, provider, speakerAudio });
+    const client = await connectClient(server.url);
+    send(client.socket, { type: "session.start", protocolVersion: 6, conversation: { mode: "new" } });
+    await client.messages.wait("session.ready");
+    expect(transport.config?.tools?.[0]).toMatchObject({
+      functionDeclarations: expect.arrayContaining([expect.objectContaining({ name: "get_current_speaker" })]),
+    });
+    const [sessionId, lane] = [...listeners][0]!;
+    const emit = (message: unknown) => transport.callbacks.onmessage(message as LiveServerMessage);
+    const callTool = async (id: string, name: string, args = {}) => {
+      const responseIndex = sendToolResponse.mock.calls.length;
+      emit({ toolCall: { functionCalls: [{ id, name, args }] } });
+      await vi.waitFor(() => expect(sendToolResponse).toHaveBeenCalledTimes(responseIndex + 1));
+      return sendToolResponse.mock.calls[responseIndex]?.[0].functionResponses[0].response;
+    };
+    const pcm = { data: Buffer.alloc(1920).toString("base64"), mimeType: "audio/pcm;rate=16000" };
+    const person = { status: "identified", id: "ab200937-48df-4955-84af-c2f737812d80", name: "Voice fixture" } as const;
+    expect(await callTool("speaker-initial", "get_current_speaker")).toEqual({ speaker_status: "unknown" });
+
+    const framesForCheckpoint = 25;
+    for (let frame = 0; frame < framesForCheckpoint; frame++) send(client.socket, { type: "audio.input", ...pcm });
+    await waitUntil(() => sendRealtimeInput.mock.calls.length === framesForCheckpoint);
+    expect(push).toHaveBeenCalledTimes(framesForCheckpoint);
+    emit({ voiceActivity: { type: "ACTIVITY_START", audioOffset: "0s" } });
+    lane.event({ type: "start", utterance: 1, startSample: 0 });
+    lane.event({ type: "checkpoint", utterance: 1, endSample: 24000, speechSeconds: 1.5, embeddingMs: 20, context: person, reason: "accepted" });
+    emit({ voiceActivity: { type: "ACTIVITY_END", audioOffset: "1.5s" } });
+    expect(await callTool("speaker-confirmed", "get_current_speaker")).toEqual({
+      speaker_status: "identified", speaker_id: person.id, display_name: person.name,
+    });
+    expect(await callTool("speaker-repeat", "get_current_speaker")).toMatchObject({ speaker_id: person.id });
+    expect(await callTool("speaker-confirmed", "get_current_speaker")).toEqual({ speaker_status: "unknown" });
+    await callTool("speaker-chat", "continue_hermes_conversation", { message: "Check saved chat." });
+    expect(hermes.chatCalls[0]?.instructions).toContain(person.id);
+    await callTool("speaker-task", "start_background_task", { message: "Run the fixture task." });
+    await waitUntil(() => hermes.startCalls.length === 1);
+    expect(hermes.startCalls[0]?.instructions).toContain(person.name);
+    expect(hermes.startCalls[0]?.input).not.toContain(person.name);
+
+    lane.fail();
+    send(client.socket, { type: "audio.input", ...pcm });
+    await waitUntil(() => sendRealtimeInput.mock.calls.length === framesForCheckpoint + 1);
+    expect(await callTool("speaker-failed", "get_current_speaker")).toEqual({ speaker_status: "unknown" });
+    expect(sendRealtimeInput.mock.calls.every(([input]) => "audio" in input)).toBe(true);
+    client.socket.close();
+    await waitUntil(() => !listeners.has(sessionId));
+  });
+
+  it("does not construct a speaker lane or advertise the tool when disabled", async () => {
+    const config = testConfig();
+    config.realtime.provider = "gemini";
+    const speakerAudio = { open: vi.fn() } as SpeakerAudio;
+    const provider = new RecordingLiveAdapter();
+    const server = await startTestServer({ config, hermes: new HermesHarness(), provider, speakerAudio });
+    await readyClient(server.url, { protocolVersion: 6 });
+    expect(speakerAudio.open).not.toHaveBeenCalled();
+    expect(provider.latest.params.availableTools).not.toContain("get_current_speaker");
+  });
+
   it("closes a negotiated Xiaozhi relay without ducking, resumes the same device, and leaves tasks in the inbox", async () => {
     const config = testConfig({ server: {
       authToken: "fixture-household-bearer", xiaozhiListenIdleMs: 1_100, geminiContextTtlMs: 300_000,
@@ -4175,12 +4256,14 @@ async function startTestServer(options: {
   hermes: HermesRunsPort;
   provider: LiveModelAdapter;
   logger?: Logger;
+  speakerAudio?: SpeakerAudio;
 }): Promise<TestServer> {
   const server = await startServer({
     config: options.config,
     hermes: options.hermes,
     liveModel: options.provider,
     logger: options.logger ?? fakeLogger(),
+    speakerAudio: options.speakerAudio,
   });
   openServers.push(server);
   return server;

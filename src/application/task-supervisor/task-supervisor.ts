@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { buildSpeakerInstructions } from "../../domain/speaker.js";
 import type {
   FollowUpBackgroundTaskInput,
   SubmitBackgroundTaskInput,
@@ -234,6 +235,7 @@ export class TaskSupervisor implements TaskSupervisorPort {
         originConversationId: input.originConversationId,
         voiceDelivery: input.voiceDelivery,
         musicFallbackTargets: input.musicFallbackTargets,
+        speakerContext: input.speakerContext,
         now: this.nextCreationTimestamp(),
       });
       if (created.ownerId !== ownerId) throw new Error("Task owner registration mismatch.");
@@ -265,6 +267,7 @@ export class TaskSupervisor implements TaskSupervisorPort {
         originConversationId: input.originConversationId,
         voiceDelivery: input.voiceDelivery,
         executionMode: "exclusive",
+        speakerContext: input.speakerContext,
         now: this.nextCreationTimestamp(),
       });
       return this.acceptSubmission(created, input.submissionId);
@@ -692,13 +695,14 @@ export class TaskSupervisor implements TaskSupervisorPort {
       return;
     }
     let started: Awaited<ReturnType<HermesRunsPort["startRun"]>>;
+    const instructions = buildSpeakerInstructions(this.runInstructions, task.speakerContext);
     try {
       started = await this.hermes.startRun({
         input: task.input,
         sessionId: task.hermesSessionId,
         sessionKey,
         idempotencyKey: task.taskId,
-        ...(this.runInstructions ? { instructions: this.runInstructions } : {}),
+        ...(instructions ? { instructions } : {}),
       }, this.abortController.signal);
     } catch (error) {
       await this.persistDispatchFailure(task, error);

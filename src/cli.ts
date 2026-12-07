@@ -12,6 +12,7 @@ import { LOCAL_FUNCTIONAL_PROVIDER_SMOKE_TIMEOUT_MS, runLiveProviderSmoke } from
 import { errorToMessage } from "./domain/error-message.js";
 import { normalizeGatewayWebSocketUrl, runInteractiveTerminal, sanitizeTerminalText } from "./cli/terminal-session.js";
 import { runOfflineTaskCommand, taskCommandHelp } from "./cli/task-operator.js";
+import { runSpeakerCommand } from "./cli/speaker-id.js";
 import {
   installHermesPlugin,
   pluginInstallStatus,
@@ -99,6 +100,10 @@ async function main(): Promise<void> {
 
   if (command === "tasks") {
     await runOfflineTaskCommand(process.argv.slice(3), loadConfig());
+    return;
+  }
+  if (command === "speaker-id") {
+    await runSpeakerCommand(commandArgs);
     return;
   }
 
@@ -286,6 +291,7 @@ function usesManagedRuntimeConfig(command: string): boolean {
     "provider-smoke",
     "check-live-provider",
     "tasks",
+    "speaker-id",
     "local",
     "print-config",
   ].includes(command);
@@ -413,6 +419,7 @@ Advanced:
   hermes-live serve         Run the gateway in the foreground
   hermes-live client "..."  Submit one prompt and wait for its exact task
   hermes-live tasks --help  Offline task recovery
+  hermes-live speaker-id --help  Local voice profile management
   hermes-live plugin <status|install|path>
 
 Setup manages the normal local Hermes bridge, its private credential, the

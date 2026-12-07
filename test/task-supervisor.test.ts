@@ -46,6 +46,7 @@ describe("TaskSupervisor", () => {
       ownerIdentity: "alice",
       sessionKey: "session-a",
       input: "Audit the release",
+      speakerContext: { status: "identified", id: "ab200937-48df-4955-84af-c2f737812d80", name: "Original speaker" },
     });
     await waitFor(() => hermes.startCalls.length === 1);
     const rootRunId = (await store.load(root.taskId))?.runId!;
@@ -64,6 +65,7 @@ describe("TaskSupervisor", () => {
       parentTaskId: root.taskId,
       input: "Add the missing entry and verify it.",
       originConversationId: "saved_chat",
+      speakerContext: { status: "unknown" },
     });
     expect(followUp).toMatchObject({
       kind: "follow_up",
@@ -75,6 +77,27 @@ describe("TaskSupervisor", () => {
     await waitFor(() => hermes.startCalls.length === 2);
     expect(hermes.startCalls[1]?.input).toContain("The audit found one missing changelog entry.");
     expect(hermes.startCalls[1]?.input).toContain("Add the missing entry and verify it.");
+    expect(hermes.startCalls[0]?.instructions).toContain("Original speaker");
+    expect(hermes.startCalls[1]?.instructions).toContain('"speaker_status":"unknown"');
+    expect(hermes.startCalls[1]?.instructions).not.toContain("Original speaker");
+    await supervisor.close();
+  });
+
+  it("uses the persisted speaker of queued work after a restart without changing its owner", async () => {
+    const store = new MemoryTaskStore();
+    const hermes = new HermesHarness();
+    const speakerContext = { status: "identified", id: "ae7dbd62-2edd-4af0-8213-3e75b242a890", name: "Queued speaker" } as const;
+    const task = createTaskRecord({ ownerIdentity: "alice", input: "Resume the queued request", speakerContext });
+    await store.put(parseTaskRecord(JSON.parse(JSON.stringify(task))));
+    const supervisor = new TaskSupervisor({ store, hermes, runInstructions: "Existing gateway guidance." });
+    await supervisor.initialize();
+    expect(supervisor.registerOwner("alice", "same-session-key")).toBe(task.ownerId);
+    await waitFor(() => hermes.startCalls.length === 1);
+    expect(hermes.startCalls[0]).toMatchObject({
+      sessionKey: "same-session-key", sessionId: task.hermesSessionId, idempotencyKey: task.taskId,
+    });
+    expect(hermes.startCalls[0]?.instructions).toContain("Existing gateway guidance.");
+    expect(hermes.startCalls[0]?.instructions).toContain(speakerContext.id);
     await supervisor.close();
   });
 
