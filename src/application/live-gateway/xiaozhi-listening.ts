@@ -193,6 +193,11 @@ export class XiaozhiListening {
     this.silenceSince = Date.now();
   }
 
+  cancelCompletedPlayback(): void {
+    this.clearPlayback();
+    this.refresh();
+  }
+
   resetInput(): void {
     this.hasInput = false;
     this.hasInputEvidence = false;

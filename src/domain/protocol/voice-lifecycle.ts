@@ -2,6 +2,7 @@ import { z } from "zod/v3";
 
 export const VOICE_LIFECYCLE_HEADER = "x-hermes-live-voice-lifecycle";
 export const VOICE_LIFECYCLE_VERSION = "1";
+export const RELAY_RESPONSE_FENCING_HEADER = "x-hermes-live-response-fencing";
 export const VoiceDeviceIdSchema = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._:-]{0,255}$/u);
 export const VoiceGenerationSchema = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
 

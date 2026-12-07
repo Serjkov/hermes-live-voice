@@ -35,7 +35,9 @@ import {
   HERMES_LIVE_PROTOCOL_VERSION,
   HERMES_LIVE_SUPPORTED_PROTOCOL_VERSIONS,
 } from "../../../domain/protocol/version.js";
-import { VOICE_LIFECYCLE_HEADER, VOICE_LIFECYCLE_VERSION } from "../../../domain/protocol/voice-lifecycle.js";
+import {
+  RELAY_RESPONSE_FENCING_HEADER, VOICE_LIFECYCLE_HEADER, VOICE_LIFECYCLE_VERSION,
+} from "../../../domain/protocol/voice-lifecycle.js";
 import { realtimeClientCapabilities } from "../../../application/live-gateway/client-capabilities.js";
 import { negotiateHermesApprovalCompatibility } from "../../../application/live-gateway/hermes-approval-compatibility.js";
 import { HERMES_LIVE_SERVICE_ID } from "../../../service-identity.js";
@@ -200,8 +202,12 @@ export async function startServer({
   const supportsVoiceLifecycle = (req: IncomingMessage) =>
     req.headers[VOICE_LIFECYCLE_HEADER] === VOICE_LIFECYCLE_VERSION
     && (audioDucking !== undefined || useXiaozhiListening(req));
+  const supportsRelayResponseFencing = (req: IncomingMessage) =>
+    config.realtime.provider === "gemini" && !req.headers.origin && supportsVoiceLifecycle(req) &&
+    req.headers[RELAY_RESPONSE_FENCING_HEADER] === VOICE_LIFECYCLE_VERSION;
   wss.on("headers", (headers, req) => {
     if (supportsVoiceLifecycle(req)) headers.push(`${VOICE_LIFECYCLE_HEADER}: ${VOICE_LIFECYCLE_VERSION}`);
+    if (supportsRelayResponseFencing(req)) headers.push(`${RELAY_RESPONSE_FENCING_HEADER}: ${VOICE_LIFECYCLE_VERSION}`);
   });
   server.on("upgrade", (req, socket, head) => {
     let url: URL;
@@ -245,6 +251,7 @@ export async function startServer({
         logger,
         unsettledConversationStops,
         unconfirmedTaskReceipts,
+        ...(supportsRelayResponseFencing(req) ? { relayResponseFencing: true } : {}),
         ...(directMusic && music ? { directMusic: music.createSession(audioDucking) } : {}),
         ...(audioDucking && supportsVoiceLifecycle(req) ? { audioDucking } : {}),
         ...(supportsVoiceLifecycle(req) && useXiaozhiListening(req) ? { xiaozhiListening: true } : {}),

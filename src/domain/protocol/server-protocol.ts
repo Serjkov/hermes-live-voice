@@ -247,6 +247,7 @@ const AudioOutputMessageSchema = z
     mimeType: z.string().min(1).max(PUBLIC_MIME_TYPE_MAX_CHARS),
     itemId: PublicIdSchema.optional(),
     contentIndex: z.number().int().nonnegative().max(100).optional(),
+    playbackGeneration: VoiceGenerationSchema.optional(),
   })
   .strict();
 
@@ -256,6 +257,7 @@ const TranscriptDeltaMessageSchema = z
     speaker: z.enum(["user", "assistant", "system"]),
     text: z.string().min(1).max(PUBLIC_TRANSCRIPT_MAX_CHARS),
     final: z.boolean().optional(),
+    playbackGeneration: VoiceGenerationSchema.optional(),
   })
   .strict();
 
@@ -276,18 +278,28 @@ const InputPauseRequestedMessageSchema = z
   .strict();
 
 const ResponseStartedMessageSchema = z
-  .object({ type: z.literal("response.started"), responseId: PublicIdSchema.optional(), playbackGeneration: VoiceGenerationSchema.optional() })
+  .object({
+    type: z.literal("response.started"), responseId: PublicIdSchema.optional(),
+    playbackGeneration: VoiceGenerationSchema.optional(), playbackInteraction: VoiceGenerationSchema.optional(),
+  })
   .strict();
 const ResponseCompletedMessageSchema = z
-  .object({ type: z.literal("response.completed"), responseId: PublicIdSchema.optional(), playbackGeneration: VoiceGenerationSchema.optional() })
+  .object({
+    type: z.literal("response.completed"), responseId: PublicIdSchema.optional(),
+    playbackGeneration: VoiceGenerationSchema.optional(), playbackInteraction: VoiceGenerationSchema.optional(),
+  })
   .strict();
 const ResponseCancelledMessageSchema = z
-  .object({ type: z.literal("response.cancelled"), responseId: PublicIdSchema.optional() })
+  .object({
+    type: z.literal("response.cancelled"), responseId: PublicIdSchema.optional(),
+    playbackGeneration: VoiceGenerationSchema.optional(), requestId: RequestIdSchema.optional(),
+  })
   .strict();
 const ResponseFailedMessageSchema = z
   .object({
     type: z.literal("response.failed"),
     responseId: PublicIdSchema.optional(),
+    playbackGeneration: VoiceGenerationSchema.optional(),
     error: z.string().min(1).max(PUBLIC_TASK_ERROR_MAX_CHARS),
   })
   .strict();
